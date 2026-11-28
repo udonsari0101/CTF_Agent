@@ -198,6 +198,8 @@ CREATE TABLE IF NOT EXISTS solver_jobs (
     writeup_locale TEXT NOT NULL DEFAULT 'ko' CHECK(writeup_locale IN ('ko','en')),
     source_writeup_sha256 TEXT,
     source_solver_job_id TEXT,
+    followup_source_job_id TEXT,
+    followup_prompt TEXT NOT NULL DEFAULT '',
     challenge_input_sha256 TEXT,
     challenge_base_sha256 TEXT,
     challenge_description TEXT,
@@ -974,6 +976,10 @@ class SolverExchangeCoordinator:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN source_writeup_sha256 TEXT")
             if "source_solver_job_id" not in columns:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN source_solver_job_id TEXT")
+            if "followup_source_job_id" not in columns:
+                db.execute("ALTER TABLE solver_jobs ADD COLUMN followup_source_job_id TEXT")
+            if "followup_prompt" not in columns:
+                db.execute("ALTER TABLE solver_jobs ADD COLUMN followup_prompt TEXT NOT NULL DEFAULT ''")
             if "max_reasoning_available" not in columns:
                 db.execute(
                     "ALTER TABLE solver_jobs ADD COLUMN max_reasoning_available "
@@ -1183,6 +1189,8 @@ class SolverExchangeCoordinator:
         writeup_instruction: str | None = None,
         writeup_locale: str = "ko",
         confirm_no_remote: bool = False,
+        followup_source_job_id: str | None = None,
+        followup_prompt: str | None = None,
     ) -> dict[str, Any]:
         _require_id(workspace_id, "workspace")
         _require_id(challenge_id, "challenge")
@@ -1192,6 +1200,14 @@ class SolverExchangeCoordinator:
                 "작업 유형을 확인할 수 없습니다.",
                 category="safety",
             )
+        if (followup_source_job_id is None) != (followup_prompt is None):
+            raise ExchangeError("invalid_followup", "후속 질문의 원본과 내용을 확인할 수 없습니다.", category="input")
+        if followup_source_job_id is not None:
+            if job_mode != "solve" or not _JOB_ID.fullmatch(followup_source_job_id):
+                raise ExchangeError("invalid_followup", "후속 질문의 원본을 확인할 수 없습니다.", category="input")
+            followup_prompt = normalize_solver_guidance(followup_prompt)
+            if ultra_source_job_id is not None or confirm_no_remote:
+                raise ExchangeError("invalid_followup", "후속 질문 설정이 다른 실행 설정과 충돌합니다.", category="input")
         if writeup_locale not in {"ko", "en"}:
             raise ExchangeError("invalid_writeup_locale", "지원하지 않는 write-up 언어입니다.", category="output")
         if type(confirm_no_remote) is not bool or (confirm_no_remote and job_mode != "solve"):
@@ -1300,8 +1316,18 @@ class SolverExchangeCoordinator:
                 ).fetchone()
                 if not challenge:
                     raise ExchangeError("challenge_not_found", "문제를 찾을 수 없습니다.")
-                if job_mode == "solve" and challenge["status"] == "solved":
+                if job_mode == "solve" and followup_source_job_id is None and challenge["status"] == "solved":
                     raise ExchangeError("challenge_completed", "완료를 취소한 뒤 다시 풀이를 시작해 주세요.")
+                followup_source = None
+                if followup_source_job_id is not None:
+                    followup_source = db.execute(
+                        """SELECT * FROM solver_jobs WHERE id=? AND owner_user_id=?
+                           AND workspace_id=? AND challenge_id=? AND job_mode='solve'
+                           AND imported_historical=0 AND released_ingested=1""",
+                        (followup_source_job_id, owner_user_id, workspace_id, challenge_id),
+                    ).fetchone()
+                    if not followup_source or followup_source["status"] not in _TERMINAL_STATUSES:
+                        raise ExchangeError("followup_unavailable", "종료된 원본 풀이를 확인할 수 없습니다.", category="input")
                 source_writeup_sha256 = None
                 source_solver_job_id = None
                 source_private_notes = None
@@ -1375,6 +1401,12 @@ class SolverExchangeCoordinator:
                 challenge_base_sha256 = _challenge_base_sha256(
                     db, owner_user_id, workspace_id, challenge_id
                 )
+                if followup_source is not None and followup_source["challenge_input_sha256"] != challenge_input_sha256:
+                    raise ExchangeError(
+                        "followup_input_changed",
+                        "이 세션 이후 문제 입력이 변경됐습니다. 변경된 입력으로 새 풀이를 시작해 주세요.",
+                        category="input",
+                    )
                 remote_mode = "none" if job_mode == "writeup_refine" else challenge["remote_mode"]
                 if remote_mode not in {"unknown", "none", "endpoint"}:
                     raise ExchangeError(
@@ -1492,6 +1524,16 @@ class SolverExchangeCoordinator:
                     except ValueError as exc:
                         raise ExchangeError("model_configuration_required", "모델과 추론 수준을 먼저 선택해 주세요.", category="model") from exc
                 configuration = configuration_override or selected.configuration
+                if followup_source is not None and (
+                    followup_source["account_id"] != selected.account_id
+                    or followup_source["provider"] != configuration.provider
+                    or followup_source["model"] != configuration.model
+                    or followup_source["reasoning_effort"] != configuration.reasoning_effort
+                    or followup_source["service_tier"] != configuration.service_tier
+                    or bool(followup_source["ultracode"]) != bool(configuration.ultracode)
+                    or followup_source["auth_kind"] != auth_kind
+                ):
+                    raise ExchangeError("followup_configuration_changed", "이전 세션의 계정과 모델 설정이 달라졌습니다.", category="model")
                 effective_subagents_enabled = bool(
                     job_mode == "solve" and provider == "codex" and (
                         configuration.reasoning_effort == "ultra"
@@ -1533,7 +1575,7 @@ class SolverExchangeCoordinator:
                         category="input",
                     )
                 retry_checkpoint_json = None
-                if checkpoint_row and job_mode == "solve":
+                if checkpoint_row and job_mode == "solve" and followup_source is None:
                     try:
                         checkpoint = decode_checkpoint(checkpoint_row["checkpoint_json"])
                     except (TypeError, ValueError) as exc:
@@ -1678,16 +1720,32 @@ class SolverExchangeCoordinator:
                                     challenge_id,
                                 ),
                             )
+                if followup_source is not None:
+                    try:
+                        source_artifact = decode_solver_artifact(followup_source["solver_artifact_json"])
+                        followup_notes = followup_source["private_notes"] or _activity_checkpoint_summary(
+                            db, followup_source["id"]
+                        )
+                        checkpoint = merge_continuation(
+                            None, followup_notes, "completed",
+                            solver_artifact=source_artifact,
+                        )
+                        retry_checkpoint_json = encode_checkpoint(checkpoint)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise ExchangeError("invalid_followup_context", "이전 풀이 문맥을 확인할 수 없습니다.", category="safety") from exc
                 continuation_mode = "checkpoint" if retry_checkpoint_json else "fresh"
                 continuation_source_job_id = (
                     checkpoint_row["source_job_id"] if retry_checkpoint_json and checkpoint_row else None
                 )
+                if followup_source is not None:
+                    continuation_source_job_id = followup_source["id"]
                 if (
                     job_mode == "solve"
                     and retry_checkpoint_json
                     and checkpoint is not None
                     and checkpoint.reason in {"cancelled", "timeout", "provider_failure", "turn_limit"}
                     and continuation_source_job_id
+                    and followup_source is None
                     and challenge["status"] == "flag_found"
                     and isinstance(challenge["flag"], str)
                 ):
@@ -1713,7 +1771,9 @@ class SolverExchangeCoordinator:
                            WHERE owner_user_id=? AND workspace_id=? AND challenge_id=?""",
                         (owner_user_id, workspace_id, challenge_id),
                     ).fetchone()
-                    if saved and _ID.fullmatch(saved["source_job_id"]):
+                    if saved and _ID.fullmatch(saved["source_job_id"]) and (
+                        followup_source is None or saved["source_job_id"] == followup_source["id"]
+                    ):
                         source = db.execute(
                             """SELECT * FROM solver_jobs
                                WHERE id=? AND owner_user_id=? AND workspace_id=?
@@ -1795,13 +1855,13 @@ class SolverExchangeCoordinator:
                     """INSERT INTO solver_jobs
                        (id,job_mode,owner_user_id,workspace_id,challenge_id,account_id,account_label,provider,auth_kind,model,
                          reasoning_effort,subagents_enabled,ultra_escalation_mode,ultra_source_job_id,ultracode,max_reasoning_available,service_tier,codex_version,codex_runtime_sha256,claude_version,claude_runtime_sha256,
-                         retry_checkpoint_json,continuation_mode,continuation_source_job_id,writeup_instruction,writeup_locale,source_writeup_sha256,source_solver_job_id,
+                         retry_checkpoint_json,continuation_mode,continuation_source_job_id,writeup_instruction,writeup_locale,source_writeup_sha256,source_solver_job_id,followup_source_job_id,followup_prompt,
                         challenge_input_sha256,challenge_base_sha256,challenge_description,remote_mode,remote_absence_confirmed,status,previous_challenge_status,flag,private_notes,
                         solver_artifact_json,flag_hooked,created_at,updated_at)
                        VALUES(:id,:job_mode,:owner_user_id,:workspace_id,:challenge_id,:account_id,
                                 :account_label,:provider,:auth_kind,:model,:reasoning_effort,:subagents_enabled,:ultra_escalation_mode,:ultra_source_job_id,:ultracode,:max_reasoning_available,:service_tier,:codex_version,
                                :codex_runtime_sha256,:claude_version,:claude_runtime_sha256,:retry_checkpoint_json,:continuation_mode,:continuation_source_job_id,
-                              :writeup_instruction,:writeup_locale,:source_writeup_sha256,:source_solver_job_id,
+                               :writeup_instruction,:writeup_locale,:source_writeup_sha256,:source_solver_job_id,:followup_source_job_id,:followup_prompt,
                               :challenge_input_sha256,:challenge_base_sha256,:challenge_description,:remote_mode,:remote_absence_confirmed,'queued',:previous_challenge_status,:flag,
                               :private_notes,:solver_artifact_json,:flag_hooked,:created_at,:updated_at)""",
                     {
@@ -1836,13 +1896,15 @@ class SolverExchangeCoordinator:
                         "writeup_locale": writeup_locale,
                         "source_writeup_sha256": source_writeup_sha256,
                         "source_solver_job_id": source_solver_job_id,
+                        "followup_source_job_id": followup_source_job_id,
+                        "followup_prompt": followup_prompt or "",
                         "challenge_input_sha256": challenge_input_sha256,
                         "challenge_base_sha256": challenge_base_sha256,
                         "challenge_description": challenge["description"],
                         "remote_mode": remote_mode,
                         "remote_absence_confirmed": int(confirm_no_remote),
                         "previous_challenge_status": (
-                            challenge["status"] if job_mode == "solve" else None
+                            challenge["status"] if job_mode == "solve" and followup_source is None else None
                         ),
                         "flag": verified_flag,
                         "private_notes": source_private_notes,
@@ -1852,7 +1914,7 @@ class SolverExchangeCoordinator:
                         "updated_at": timestamp,
                     },
                 )
-                if job_mode == "solve":
+                if job_mode == "solve" and followup_source is None:
                     db.execute(
                         """UPDATE challenges
                            SET previous_status=status,status='running',updated_at=?
@@ -2578,7 +2640,7 @@ class SolverExchangeCoordinator:
                        WHERE job_id=? AND status IN ('queued','staged')""",
                     (timestamp, job_id),
                 )
-                if row["job_mode"] == "solve":
+                if row["job_mode"] == "solve" and not row["followup_source_job_id"]:
                     previous = row["previous_challenge_status"]
                     if previous not in _RESTORABLE_CHALLENGE_STATUSES:
                         previous = "pending"
@@ -3565,7 +3627,9 @@ class SolverExchangeCoordinator:
             release_event.get("flag") if release_event is not None else job.get("flag")
         )
         reason = None
-        if status != "completed":
+        if status == "completed" and job["job_mode"] == "solve":
+            reason = "completed"
+        else:
             if status == "needs_input" and not flag:
                 code = error.get("code") if isinstance(error, Mapping) else None
                 reason = "ultra_escalation" if code == "ultra_escalation_requested" else "needs_remote"
@@ -3602,8 +3666,6 @@ class SolverExchangeCoordinator:
                 (notes, artifact_json, timestamp, job["id"]),
             )
             if reason is None:
-                if status == "completed":
-                    db.execute("DELETE FROM solver_continuations WHERE challenge_id=?", (job["challenge_id"],))
                 return
             input_sha256 = job.get("challenge_input_sha256")
             base_sha256 = job.get("challenge_base_sha256")
@@ -3910,7 +3972,9 @@ class SolverExchangeCoordinator:
             db.execute(
                 """UPDATE solver_jobs SET continuation_mode=?,continuation_source_job_id=?,
                    continuation_confirmed=0,updated_at=? WHERE id=?""",
-                (fallback, source["source_job_id"] if fallback == "checkpoint" and source else None,
+                (fallback, job["followup_source_job_id"] if job.get("followup_source_job_id") else (
+                    source["source_job_id"] if fallback == "checkpoint" and source else None
+                ),
                  self.clock(), job["id"]),
             )
 
@@ -4100,6 +4164,8 @@ class SolverExchangeCoordinator:
                     "network_enabled": not is_refinement,
                     "network_policy": "offline" if is_refinement else "general_internet",
                     "retry_checkpoint": retry_checkpoint.payload() if retry_checkpoint else None,
+                    "followup_prompt": job["followup_prompt"],
+                    "followup_source_job_id": job["followup_source_job_id"],
                     "challenge_input_sha256": job["challenge_input_sha256"],
                 }
             if not is_refinement and job.get("flag") is not None:
@@ -4720,8 +4786,10 @@ class SolverExchangeCoordinator:
                     updates.update(
                         continuation_mode="checkpoint" if current["retry_checkpoint_json"] else "fresh",
                         continuation_source_job_id=(
-                            checkpoint_source["source_job_id"]
-                            if current["retry_checkpoint_json"] and checkpoint_source else None
+                            current["followup_source_job_id"] if current["followup_source_job_id"] else (
+                                checkpoint_source["source_job_id"]
+                                if current["retry_checkpoint_json"] and checkpoint_source else None
+                            )
                         ),
                         continuation_confirmed=0,
                     )
@@ -5087,13 +5155,13 @@ class SolverExchangeCoordinator:
                     raise ExchangeError("worker_result_order", "released 전에 flag 이벤트가 저장되지 않았습니다.", category="safety")
                 if is_refinement:
                     pass
-                elif status_value in {"cancelled", "failed", "refused", "needs_input"} and not current["flag"]:
+                elif status_value in {"cancelled", "failed", "refused", "needs_input"} and not current["flag"] and not current["followup_source_job_id"]:
                     challenge_status = "stopped" if status_value in {"cancelled", "needs_input"} else "failed"
                     db.execute(
                         "UPDATE challenges SET status=?,updated_at=? WHERE id=? AND workspace_id=? AND status!='solved'",
                         (challenge_status, _utc_stamp(timestamp), job["challenge_id"], job["workspace_id"]),
                     )
-                elif current["flag"] and current["flag_rejected_at"] is None and status_value != "completed":
+                elif current["flag"] and current["flag_rejected_at"] is None and status_value != "completed" and not current["followup_source_job_id"]:
                     db.execute(
                         "UPDATE challenges SET status='flag_found',updated_at=? WHERE id=? AND workspace_id=? AND status!='solved'",
                         (_utc_stamp(timestamp), job["challenge_id"], job["workspace_id"]),
@@ -5270,10 +5338,11 @@ class SolverExchangeCoordinator:
                         job_id,
                     ),
                 )
-                db.execute(
-                    "UPDATE challenges SET status=?,updated_at=? WHERE id=? AND workspace_id=? AND status!='solved'",
-                    (challenge_status, _utc_stamp(timestamp), row["challenge_id"], row["workspace_id"]),
-                )
+                if not row["followup_source_job_id"]:
+                    db.execute(
+                        "UPDATE challenges SET status=?,updated_at=? WHERE id=? AND workspace_id=? AND status!='solved'",
+                        (challenge_status, _utc_stamp(timestamp), row["challenge_id"], row["workspace_id"]),
+                    )
             if status_value == "cleanup_blocked":
                 db.execute(
                     "INSERT OR IGNORE INTO solver_slots(slot_id,job_id) VALUES(?,?)",
@@ -6681,6 +6750,8 @@ def _public_job(
         "source_solver_job_id": (
             row["source_solver_job_id"] if row["job_mode"] == "writeup_refine" else None
         ),
+        "followup_source_job_id": row["followup_source_job_id"],
+        "followup_prompt": row["followup_prompt"] if row["followup_source_job_id"] else None,
         "supported_challenge_mode": "static_attachments_and_open_internet",
         "flag": row["flag"],
         "flag_rejected": row["flag_rejected_at"] is not None,

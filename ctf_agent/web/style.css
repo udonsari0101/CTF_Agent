@@ -25,7 +25,7 @@ body .shell.sidebar-collapsed{grid-template-columns:76px minmax(0,1fr)}
 .challenge-status-strip .filter i{width:6px;height:6px;border-radius:50%;background:#53656e;box-shadow:0 0 8px currentColor}
 .challenge-status-strip .status-filter-running i{background:#35cfff}.challenge-status-strip .status-filter-stopped i{background:#ffc35d}.challenge-status-strip .status-filter-failed i{background:#ff5f75}.challenge-status-strip .status-filter-flag_found i{background:#b678ff}.challenge-status-strip .status-filter-solved i{background:#45f4b4}
 .challenge-status-strip .filter.active{background:#071820;border-color:#235a68;color:#d9fbff;box-shadow:inset 0 -2px #42daf7}
-.challenge-card-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.challenge-card-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-rows:1fr;gap:12px}
 .challenge-card{position:relative;min-width:0;display:flex;flex-direction:column;gap:10px;padding:15px;border:1px solid #142a35;border-radius:9px;background:linear-gradient(145deg,#070c11fa,#020507fa);box-shadow:inset 0 1px #ffffff08,0 13px 28px #0008;overflow:hidden;transition:transform .16s ease,border-color .16s ease,box-shadow .16s ease}
 .challenge-card::before{content:"";position:absolute;inset:0 auto 0 0;width:2px;background:#43545c}
 .challenge-card:hover{transform:translateY(-2px);border-color:#245268;box-shadow:0 16px 38px #000b,0 0 22px #1cbbd40c}

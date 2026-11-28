@@ -89,6 +89,7 @@ let solverConfirmDialog = null;
 let solverConsoleAgentId = 'root', solverConsoleFollowLatest = true;
 const solverCollapsedAgentIds = new Set();
 const solverConsoleCardStates = new Map();
+let solverConsoleHistory = [], solverConsoleHistoryFor = '', solverConsoleHistoryGeneration = 0;
 const noteDrafts = new Map();
 let challengeListing = null, adminView = null, resourceMeterSnapshot = null;
 const MAX_SOLVER_VARIANTS = 12;
@@ -477,6 +478,11 @@ function solverIsActive(job) {
   return !solverTerminalPhases.has(job.phase);
 }
 
+function solverCanFollowup(job) {
+  return Boolean(job && job.job_mode === 'solve' && job.read_only_history !== true
+    && solverTerminalPhases.has(job.phase) && job.released_at != null);
+}
+
 function solverHasMoreEvents(job) {
   const last = Number(job?.last_event_sequence);
   return Number.isInteger(last) && last > solverEventCursor;
@@ -731,7 +737,7 @@ function solverConsoleBareAnalysis(entry) {
   return first.kind === 'activity' && first.tool === 'analysis' && first.phase === 'started' && !solverConsoleActivityId(first);
 }
 
-function solverConsoleEntries(events) {
+function solverConsoleEntries(events, job = currentSolverJob) {
   const entries = [], paired = new Map(), newest = new Map();
   for (const [index,event] of events.entries()) {
     if (!event || typeof event !== 'object' || solverConsoleHiddenEvent(event)) continue;
@@ -746,14 +752,14 @@ function solverConsoleEntries(events) {
     let entry = groupKey ? paired.get(groupKey) : null;
     if (entry) entry.events.push(event);
     else {
-      entry = {key:groupKey || `event:${solverEventSequence(event) || index + 1}`,events:[event]};
+      entry = {key:groupKey || (event.kind === 'owner_message' ? `owner:${event.guidance_id}` : `event:${solverEventSequence(event) || index + 1}`),events:[event]};
       entries.push(entry);
       if (groupKey) paired.set(groupKey,entry);
     }
     newest.set(agentId,entry);
   }
   // A reasoning start means something only while it is that agent's newest step.
-  return entries.filter(entry => !solverConsoleBareAnalysis(entry) || (solverIsActive(currentSolverJob)
+  return entries.filter(entry => !solverConsoleBareAnalysis(entry) || (solverIsActive(job)
     && newest.get(typeof entry.events[0].agent_id === 'string' ? entry.events[0].agent_id : 'root') === entry));
 }
 
@@ -779,12 +785,12 @@ function solverConsoleAgentStatus(events) {
   return status;
 }
 
-function solverConsoleEntryState(entry) {
+function solverConsoleEntryState(entry, job = currentSolverJob) {
   const events = entry.events, first = events[0], latest = events[events.length - 1];
-  const live = solverIsActive(currentSolverJob);
+  const live = solverIsActive(job);
   if (entry.key.startsWith('agent:')) {
     // A child's own view has no agent events, so the job's record decides there.
-    const reported = (Array.isArray(currentSolverJob?.agents) ? currentSolverJob.agents : []).find(agent => agent?.id === first.agent_id)?.status;
+    const reported = (Array.isArray(job?.agents) ? job.agents : []).find(agent => agent?.id === first.agent_id)?.status;
     const status = solverConsoleAgentStatus(events) || reported;
     if (status === 'failed') return 'failed';
     if (status === 'completed') return 'done';
@@ -805,9 +811,9 @@ function solverConsoleEntryState(entry) {
   return 'info';
 }
 
-function solverConsoleEntryRevision(entry, agentLabels) {
+function solverConsoleEntryRevision(entry, agentLabels, job = currentSolverJob) {
   const first = entry.events[0];
-  return `${i18n.locale}:${entry.events.map(event => solverEventSequence(event)).join(',')}:${entry.events.map(event => event.phase || event.status || '').join(',')}:${agentLabels.get(first.agent_id) || ''}:${solverConsoleEntryState(entry)}`;
+  return `${i18n.locale}:${entry.events.map(event => solverEventSequence(event)).join(',')}:${entry.events.map(event => event.phase || event.status || '').join(',')}:${agentLabels.get(first.agent_id) || ''}:${solverConsoleEntryState(entry,job)}`;
 }
 
 // Worker summaries are fixed literals. A title follows the card's state, so a
@@ -839,12 +845,18 @@ function solverConsoleFirstLine(value) {
   return (solverConsoleText(value).split('\n').find(line => line.trim()) || '').trim().slice(0,240);
 }
 
-function solverConsoleEntryMarkup(entry, agentLabels) {
+function solverConsoleEntryMarkup(entry, agentLabels, job = currentSolverJob) {
   const events = entry.events;
   const first = events[0], latest = events[events.length - 1];
+  if (first.kind === 'owner_message') {
+    const message = solverConsoleText(first.message);
+    const status = i18n.t(solverGuidanceStates[first.status] || first.status || '');
+    const scope = job === currentSolverJob ? '' : `${solverJobId(job)}:`;
+    return `<div class="solver-console-owner-message solver-console-card" data-log-key="${esc(scope + entry.key)}"><div class="solver-console-owner-head"><strong>${tr('내 메시지')}</strong><small>${esc(status)}</small><time>${esc(solverEventTime(first))}</time></div><div data-i18n-ignore>${esc(message)}</div></div>`;
+  }
   const agent = entry.key.startsWith('agent:');
   const activity = !agent && first.kind === 'activity';
-  const state = solverConsoleEntryState(entry);
+  const state = solverConsoleEntryState(entry,job);
   const running = state === 'running', failed = state === 'failed', stopped = state === 'stopped';
   const delegation = agent || (activity && first.tool === 'agent');
   const agentLabel = agentLabels.get(first.agent_id) || '';
@@ -862,7 +874,10 @@ function solverConsoleEntryMarkup(entry, agentLabels) {
   const output = [...events].reverse().find(event => solverConsoleText(event.output));
   const messages = events.filter(event => event.phase === 'completed' || delegation)
     .map(event => solverConsoleText(event.message)).filter(Boolean);
-  const distinctMessages = [...new Set(messages)];
+  const chunkedFollowup = ['Model response','User follow-up'].includes(first.summary);
+  const distinctMessages = chunkedFollowup
+    ? [solverConsoleText(events.map(event => typeof event.message === 'string' ? event.message : '').join(''))].filter(Boolean)
+    : [...new Set(messages)];
   const detail = !activity && !agent && ['error','flag','writeup','guidance'].includes(latest.kind)
     ? solverConsoleText(latest.error?.message || solverEventDetail(latest)) : '';
   // A completed model response carries only text. Show it in the timeline
@@ -870,13 +885,14 @@ function solverConsoleEntryMarkup(entry, agentLabels) {
   const reply = activity && first.tool === 'analysis' && !command && !output && distinctMessages.length > 0;
   const previewSource = command?.command || (delegation ? distinctMessages[0] : '') || (latest.kind === 'error' ? detail : '');
   const previewLine = reply ? '' : solverConsoleFirstLine(previewSource);
-  // A short command or task is fully readable on the card and needs no disclosure.
+  // A short task is fully readable on the card. Completed shell calls still
+  // disclose their exact command and result, even when the output is empty.
   const previewComplete = solverConsoleText(previewSource) === previewLine && previewLine.length <= 120;
   // A child named after its task would only repeat the title.
   const preview = agent && previewLine.startsWith(title) ? '' : previewLine;
   const expandable = !reply && (agent || activity
     ? Boolean(output || (delegation ? distinctMessages.length && !previewComplete : distinctMessages.length)
-      || (command && !running && !previewComplete))
+      || (command && !running && (first.tool === 'shell' || !previewComplete)))
     : Boolean(detail && !previewComplete));
   const body = agent || activity
     ? `${solverConsoleField(first.tool === 'web_search' ? '검색어' : '명령',command?.command,events.some(event => event.command_truncated))}
@@ -884,47 +900,67 @@ function solverConsoleEntryMarkup(entry, agentLabels) {
        ${distinctMessages.map(message => solverConsoleField(delegation ? '위임 내용' : '내용',message)).join('')}`
     : solverConsoleField('내용',detail);
   const classes = `solver-console-card${running ? ' running' : ''}${failed ? ' failed' : ''}${stopped ? ' stopped' : ''}${state === 'info' ? ' info' : ''}${expandable ? '' : ' static'}${reply ? ' message' : ''}`;
-  const attributes = `class="${classes}" data-log-key="${esc(entry.key)}" data-log-revision="${esc(solverConsoleEntryRevision(entry,agentLabels))}"`;
-  const icon = reply ? '›' : {running:'◌',failed:'×',stopped:'■',info:'·'}[state] || '✓';
+  const scopedKey = job === currentSolverJob ? entry.key : `${solverJobId(job)}:${entry.key}`;
+  const attributes = `class="${classes}" data-log-key="${esc(scopedKey)}" data-log-revision="${esc(solverConsoleEntryRevision(entry,agentLabels,job))}"`;
+  const icon = reply ? '●' : {running:'◌',failed:'×',stopped:'■',info:'·'}[state] || '✓';
   const heading = `<span class="solver-console-card-icon" aria-hidden="true">${icon}</span><span class="solver-console-card-title"><strong${agent ? ' data-i18n-ignore' : ''}>${agent ? esc(title) : tr(title)}</strong><small data-i18n-ignore>${esc([i18n.t(toolLabel),...meta].join(' · '))}</small>${preview ? `<code class="solver-console-card-preview" title="${esc(preview)}">${esc(preview)}</code>` : ''}</span><span class="solver-console-card-state">${reply ? '' : tr(stateLabel)}</span><time>${esc(solverEventTime(latest))}</time>`;
   if (reply) return `<div ${attributes}><div class="solver-console-card-summary">${heading}</div><div class="solver-console-reply" data-i18n-ignore>${distinctMessages.map(message => `<p>${esc(message)}</p>`).join('')}</div></div>`;
   if (!expandable) return `<div ${attributes}><div class="solver-console-card-summary">${heading}</div></div>`;
-  return `<details ${attributes}${solverConsoleCardStates.get(entry.key) === true ? ' open' : ''}>
+  return `<details ${attributes}${solverConsoleCardStates.get(scopedKey) === true ? ' open' : ''}>
     <summary>${heading}</summary><div class="solver-console-card-body">${body}</div>
   </details>`;
 }
 
-function solverConsoleTimelineMarkup(events, job = null) {
-  if (!events.length) return `<p class="solver-log-empty">${tr('아직 기록이 없습니다.')}</p>`;
-  const agentLabels = solverAgentDisplayNames(job,currentSolverEvents);
-  return `<div class="solver-console-timeline">${solverConsoleEntries(events).map(entry => solverConsoleEntryMarkup(entry,agentLabels)).join('')}</div>`;
+function solverConsoleDisplayEvents(events, guidance = [], job = currentSolverJob) {
+  const ledger = new Map((Array.isArray(guidance) ? guidance : [])
+    .filter(item => item && typeof item.id === 'string' && typeof item.message === 'string')
+    .map(item => [item.id,item]));
+  const rendered = events.filter(event => !(event.kind === 'guidance' && ledger.has(event.guidance_id))
+    && !(job?.followup_prompt && event.kind === 'activity' && event.summary === 'User follow-up'));
+  for (const item of ledger.values()) rendered.push({
+    kind:'owner_message', guidance_id:item.id, message:item.message,
+    status:item.status, created_at:item.created_at,
+  });
+  if (typeof job?.followup_prompt === 'string' && job.followup_prompt) {
+    rendered.push({kind:'owner_message',guidance_id:`followup-${solverJobId(job)}`,
+      message:job.followup_prompt,status:'delivered',created_at:job.created_at});
+  }
+  return rendered.sort((a,b) => Number(a.created_at || 0) - Number(b.created_at || 0)
+    || solverEventSequence(a) - solverEventSequence(b));
 }
 
-function reconcileSolverConsoleTimeline(stream, events, job = null) {
-  const entries = solverConsoleEntries(events);
+function solverConsoleTimelineMarkup(events, job = currentSolverJob) {
+  if (!events.length) return `<p class="solver-log-empty">${tr('아직 기록이 없습니다.')}</p>`;
+  const agentLabels = solverAgentDisplayNames(job,events);
+  return `<div class="solver-console-timeline">${solverConsoleEntries(events,job).map(entry => solverConsoleEntryMarkup(entry,agentLabels,job)).join('')}</div>`;
+}
+
+function reconcileSolverConsoleTimeline(stream, events, job = currentSolverJob) {
+  const entries = solverConsoleEntries(events,job);
   if (!entries.length) {
-    if (!stream.querySelector('.solver-log-empty')) stream.innerHTML = `<p class="solver-log-empty">${tr('아직 기록이 없습니다.')}</p>`;
+    stream.querySelector(':scope > .solver-console-timeline')?.remove();
+    if (!stream.querySelector(':scope > .solver-log-empty')) stream.insertAdjacentHTML('beforeend',`<p class="solver-log-empty">${tr('아직 기록이 없습니다.')}</p>`);
     return;
   }
-  stream.querySelector('.solver-log-empty')?.remove();
+  stream.querySelector(':scope > .solver-log-empty')?.remove();
   let timeline = stream.querySelector(':scope > .solver-console-timeline');
   if (!timeline) {
     timeline = document.createElement('div');
     timeline.className = 'solver-console-timeline';
-    stream.replaceChildren(timeline);
+    stream.append(timeline);
   }
-  const agentLabels = solverAgentDisplayNames(job,currentSolverEvents);
+  const agentLabels = solverAgentDisplayNames(job,events);
   const existing = new Map([...timeline.children].filter(card => card.dataset?.logKey)
     .map(card => [card.dataset.logKey,card]));
   const keep = new Set(entries.map(entry => entry.key));
   // Remove first: a stale head would otherwise make every kept card move and blur.
   for (const [key,card] of existing) if (!keep.has(key)) card.remove();
   for (const [index, entry] of entries.entries()) {
-    const revision = solverConsoleEntryRevision(entry,agentLabels);
+    const revision = solverConsoleEntryRevision(entry,agentLabels,job);
     let card = existing.get(entry.key);
     if (!card || card.dataset.logRevision !== revision) {
       const template = document.createElement('template');
-      template.innerHTML = solverConsoleEntryMarkup(entry,agentLabels);
+      template.innerHTML = solverConsoleEntryMarkup(entry,agentLabels,job);
       const replacement = template.content.firstElementChild;
       replacement.dataset.logRevision = revision;
       if (card) {
@@ -1160,6 +1196,14 @@ function toggleSolverLogSize(button) {
     });
     solverConsoleDialog.addEventListener('toggle', event => {
       const card = event.target;
+      if (card?.matches?.('details.solver-console-history-job')) {
+        if (card.open) {
+          solverConsoleFollowLatest = false;
+          paintSolverConsoleBottomButton();
+          loadSolverConsoleHistoryEvents(card.dataset.historyJobId);
+        }
+        return;
+      }
       if (card?.matches?.('details.solver-console-card') && card.dataset.logKey) {
         solverConsoleCardStates.set(card.dataset.logKey,card.open);
         // Expanding grows the stream without a scroll event, and the reader is
@@ -1173,7 +1217,8 @@ function toggleSolverLogSize(button) {
     }, true);
   }
   const agentTree = solverAgentTreeMarkup(currentSolverJob,currentSolverEvents);
-  solverConsoleDialog.innerHTML = solverConsoleMarkup(agentTree,solverConsoleTimelineMarkup(solverConsoleEvents(currentSolverJob,currentSolverEvents),solverConsoleAgentId === 'root' ? currentSolverJob : null));
+  solverConsoleDialog.innerHTML = solverConsoleMarkup(agentTree,solverConsoleTimelineMarkup(
+    solverConsoleDisplayEvents(solverConsoleEvents(currentSolverJob,currentSolverEvents),currentSolverGuidance,currentSolverJob),currentSolverJob));
   solverConsolePaintKey = '';
   solverConsoleDialog.showModal();
   solverLogExpanded = true;
@@ -1187,6 +1232,7 @@ function toggleSolverLogSize(button) {
   const stream = solverConsoleDialog.querySelector('.solver-console-stream');
   solverConsoleFollowLatest = true;
   if (stream) {
+    paintSolverConsoleHistory(stream);
     stream.addEventListener('scroll', () => {
       solverConsoleFollowLatest = solverConsoleAtBottom(stream);
       paintSolverConsoleBottomButton();
@@ -1195,6 +1241,7 @@ function toggleSolverLogSize(button) {
     stream.scrollTop = stream.scrollHeight;
   }
   paintSolverConsoleControls();
+  loadSolverConsoleHistory(currentSolverJob);
   if (currentWorkspace?.id && currentChallenge?.id) paintUploads([],currentWorkspace.id,currentChallenge.id);
 }
 
@@ -1219,17 +1266,114 @@ function paintLiveNotices() {
 function solverConsoleMarkup(agentTree, timeline) {
   const provider = currentSolverJob.provider || currentSolverJob.configuration?.provider;
   const active = solverIsActive(currentSolverJob) && currentSolverJob.guidance_allowed !== false;
+  const followup = solverCanFollowup(currentSolverJob);
   return `<header class="solver-console-head"><div><strong data-i18n-ignore>${esc(currentChallenge?.name || i18n.t('세션 로그'))}</strong><small data-i18n-ignore>${esc(solverConsoleSubtitle(currentSolverJob))}</small>${solverContextUsageMarkup(currentSolverJob)}</div><div class="solver-console-head-actions"><button type="button" class="small ghost solver-console-bottom hidden" data-action="solver-console-bottom" aria-label="${tr('맨 아래로 이동')}">${tr('↓ 맨 아래')}</button><button type="button" class="small ghost" data-action="close-solver-console" aria-label="${tr('세션 로그 닫기')}">${tr('닫기')}</button></div></header>
     ${liveNoticeMarkup()}
-    <div class="solver-console-body"><aside class="solver-agent-tree${agentTree ? '' : ' hidden'}" aria-label="에이전트 활동" data-morph-keep>${agentTree}</aside><div class="solver-console-stream" role="log" aria-live="polite" data-morph-keep>${timeline}</div></div>
-    <div class="solver-console-controls"><form id="solver-console-guidance-form" class="solver-console-guidance${active ? '' : ' hidden'}" data-job-id="${esc(solverJobId(currentSolverJob))}">
-      <label for="solver-console-message">${tr('메인 세션 추가 명령')}</label><textarea id="solver-console-message" name="message" maxlength="16384" rows="3" placeholder="${tr('풀이 방향이나 확인할 내용을 입력')}" required>${esc(solverGuidanceDraft)}</textarea>
-      <div class="solver-console-send"><select name="requested_delivery" aria-label="${tr('명령 전달 방식')}" ${provider === 'claude' ? 'disabled' : ''}><option value="same_turn">${tr('현재 턴에 개입')}</option><option value="next_turn" ${provider === 'claude' ? 'selected' : ''}>${tr('다음 턴에 전달')}</option></select><button type="submit" class="primary">${tr('전송')}</button></div>
+    <div class="solver-console-body"><aside class="solver-agent-tree${agentTree ? '' : ' hidden'}" aria-label="에이전트 활동" data-morph-keep>${agentTree}</aside><div class="solver-console-stream" role="log" aria-live="polite" data-morph-keep><div class="solver-console-history"></div>${timeline}</div></div>
+    <div class="solver-console-controls"><form id="solver-console-guidance-form" class="solver-console-guidance${active || followup ? '' : ' hidden'}" data-job-id="${esc(solverJobId(currentSolverJob))}">
+      <label for="solver-console-message">${tr(followup ? '종료된 세션에 후속 질문' : '메인 세션 추가 명령')}</label><textarea id="solver-console-message" name="message" maxlength="16384" rows="3" placeholder="${tr('풀이 방향이나 확인할 내용을 입력')}" required>${esc(solverGuidanceDraft)}</textarea>
+      <div class="solver-console-send"><select name="requested_delivery" aria-label="${tr('명령 전달 방식')}" ${followup ? 'hidden' : ''} ${provider === 'claude' ? 'disabled' : ''}><option value="same_turn">${tr('현재 턴에 개입')}</option><option value="next_turn" ${provider === 'claude' ? 'selected' : ''}>${tr('다음 턴에 전달')}</option></select><button type="submit" class="primary">${tr(followup ? '이어서 질문' : '전송')}</button></div>
     </form><div class="solver-console-upload-row"><label class="solver-console-upload">${tr('문제 파일 추가')}<input id="solver-console-files" type="file" multiple></label><small></small></div><div class="solver-console-uploads file-list" data-morph-keep></div></div>`;
 }
 
 function solverConsoleSubtitle(job) {
   return `${solverJobId(job)}${job?.read_only_history ? ` · ${i18n.t('가져온 기록 · 읽기 전용')}` : ''}`;
+}
+
+function solverConsoleHistorySource(job) {
+  const id = job?.continuation_source_job_id || job?.followup_source_job_id;
+  return typeof id === 'string' && /^[0-9a-f]{32}$/.test(id) ? id : '';
+}
+
+function paintSolverConsoleHistory(stream) {
+  const holder = stream?.querySelector(':scope > .solver-console-history');
+  if (!holder) return;
+  const currentId = solverJobId(currentSolverJob);
+  if (holder.dataset.forJob !== currentId) {
+    holder.replaceChildren();
+    holder.dataset.forJob = currentId;
+  }
+  for (const item of solverConsoleHistory) {
+    const id = solverJobId(item.job);
+    if (item === solverConsoleHistory[0]) item.sameSession = currentSolverJob?.continuation_confirmed && currentSolverJob?.continuation_mode === 'session';
+    const existing = holder.querySelector(`[data-history-job-id="${id}"]`);
+    if (existing) {
+      const label = existing.querySelector('summary strong');
+      if (label) label.textContent = i18n.t(item.sameSession ? '이전 CLI 세션 기록' : '이전 풀이 기록');
+      continue;
+    }
+    const node = document.createElement('details');
+    node.className = 'solver-console-history-job';
+    node.dataset.historyJobId = id;
+    node.innerHTML = `<summary><strong>${tr(item.sameSession ? '이전 CLI 세션 기록' : '이전 풀이 기록')}</strong><small>${esc(id.slice(0,8))} · ${esc(item.job.configuration?.model || '')}</small></summary><div class="solver-console-history-body">${tr('펼치면 이전 기록을 불러옵니다.')}</div>`;
+    holder.prepend(node);
+  }
+}
+
+async function loadSolverConsoleHistory(job) {
+  const currentId = solverJobId(job);
+  if (!currentId || solverConsoleHistoryFor === currentId) return;
+  solverConsoleHistoryFor = currentId;
+  const generation = ++solverConsoleHistoryGeneration;
+  solverConsoleHistory = [];
+  paintSolverConsoleHistory(solverConsoleDialog?.querySelector('.solver-console-stream'));
+  const seen = new Set([currentId]);
+  let source = solverConsoleHistorySource(job);
+  let child = job;
+  for (let depth = 0; source && depth < 12 && !seen.has(source); depth++) {
+    seen.add(source);
+    try {
+      const payload = await api(`/api/solver/jobs/${source}?after=0&limit=1`);
+      if (generation !== solverConsoleHistoryGeneration || solverJobId(currentSolverJob) !== currentId) return;
+      const previous = normalizeSolverPayload(payload).job;
+      if (!previous || previous.workspace_id !== job.workspace_id || previous.challenge_id !== job.challenge_id) break;
+      solverConsoleHistory.push({job:previous,events:null,guidance:payload.guidance || [],loading:false,
+        sameSession:child.continuation_confirmed && child.continuation_mode === 'session'});
+      paintSolverConsoleHistory(solverConsoleDialog?.querySelector('.solver-console-stream'));
+      child = previous;
+      source = solverConsoleHistorySource(previous);
+    } catch {
+      const holder = solverConsoleDialog?.querySelector('.solver-console-history');
+      if (holder && generation === solverConsoleHistoryGeneration) {
+        const warning = document.createElement('p');
+        warning.className = 'solver-console-history-error';
+        warning.textContent = i18n.t('이전 기록을 불러오지 못했습니다.');
+        holder.prepend(warning);
+      }
+      break;
+    }
+  }
+}
+
+async function loadSolverConsoleHistoryEvents(id) {
+  const item = solverConsoleHistory.find(record => solverJobId(record.job) === id);
+  const node = solverConsoleDialog?.querySelector(`.solver-console-history-job[data-history-job-id="${id}"]`);
+  if (!item || !node || item.loading) return;
+  const body = node.querySelector('.solver-console-history-body');
+  if (item.events) {
+    body.innerHTML = solverConsoleTimelineMarkup(solverConsoleDisplayEvents(item.events,item.guidance,item.job),item.job);
+    return;
+  }
+  item.loading = true;
+  const generation = solverConsoleHistoryGeneration;
+  body.textContent = i18n.t('이전 기록을 불러오는 중입니다.');
+  try {
+    const events = [];
+    let cursor = 0;
+    for (let page = 0; page < 80; page++) {
+      const payload = await api(`/api/solver/jobs/${id}?after=${cursor}&limit=500`);
+      if (generation !== solverConsoleHistoryGeneration || !node.isConnected) return;
+      const normalized = normalizeSolverPayload(payload);
+      events.push(...normalized.events);
+      const next = Number(payload.event_cursor || 0);
+      if (next <= cursor || next >= Number(normalized.job?.last_event_sequence || 0)) break;
+      cursor = next;
+    }
+    item.events = events;
+    body.innerHTML = solverConsoleTimelineMarkup(solverConsoleDisplayEvents(events,item.guidance,item.job),item.job);
+  } catch {
+    body.textContent = i18n.t('이전 기록을 불러오지 못했습니다.');
+  } finally { item.loading = false; }
 }
 
 function solverConsoleAtBottom(stream) {
@@ -1301,10 +1445,16 @@ function paintSolverConsoleControls() {
   const job = currentSolverJob, active = solverIsActive(job);
   const form = solverConsoleDialog?.querySelector('#solver-console-guidance-form');
   if (form) {
-    form.classList.toggle('hidden', !active || job?.guidance_allowed === false);
+    const followup = solverCanFollowup(job);
+    form.classList.toggle('hidden', !(active && job?.guidance_allowed !== false) && !followup);
     form.dataset.jobId = solverJobId(job);
+    const label = form.querySelector('label[for="solver-console-message"]');
+    if (label) label.textContent = i18n.t(followup ? '종료된 세션에 후속 질문' : '메인 세션 추가 명령');
+    const submit = form.querySelector('button[type="submit"]');
+    if (submit) submit.textContent = i18n.t(followup ? '이어서 질문' : '전송');
     const delivery = form.querySelector('select[name="requested_delivery"]');
     if (delivery) {
+      delivery.hidden = followup;
       delivery.disabled = (job?.provider || job?.configuration?.provider || job?.model?.provider) === 'claude';
       if (delivery.disabled) delivery.value = 'next_turn';
     }
@@ -1359,9 +1509,12 @@ function paintSolverConsole() {
   paintSolverConsoleControls();
   const stream = solverConsoleDialog.querySelector('.solver-console-stream');
   if (!stream) return;
+  if (solverConsoleHistoryFor !== solverJobId(currentSolverJob)) loadSolverConsoleHistory(currentSolverJob);
+  paintSolverConsoleHistory(stream);
   const lastEvent = currentSolverEvents[currentSolverEvents.length - 1];
   // An idle poll must not touch the DOM: everything below depends only on these.
-  const paintKey = [solverJobId(currentSolverJob),solverConsoleAgentId,[...solverCollapsedAgentIds].join(),currentSolverEvents.length,lastEvent ? solverEventSequence(lastEvent) : 0,solverIsActive(currentSolverJob),JSON.stringify(currentSolverJob?.agents ?? null)].join('|');
+  const guidanceKey = currentSolverGuidance.map(item => `${item.id}:${item.status}`).join(',');
+  const paintKey = [solverJobId(currentSolverJob),solverConsoleAgentId,[...solverCollapsedAgentIds].join(),currentSolverEvents.length,lastEvent ? solverEventSequence(lastEvent) : 0,solverIsActive(currentSolverJob),JSON.stringify(currentSolverJob?.agents ?? null),guidanceKey].join('|');
   if (paintKey === solverConsolePaintKey) { paintSolverConsoleCurrentStep(stream); return; }
   solverConsolePaintKey = paintKey;
   const tree = solverConsoleDialog.querySelector('.solver-agent-tree');
@@ -1377,7 +1530,8 @@ function paintSolverConsole() {
   for (const card of stream.querySelectorAll('details.solver-console-card[data-log-key]')) {
     solverConsoleCardStates.set(card.dataset.logKey,card.open);
   }
-  reconcileSolverConsoleTimeline(stream,solverConsoleEvents(currentSolverJob,currentSolverEvents),solverConsoleAgentId === 'root' ? currentSolverJob : null);
+  reconcileSolverConsoleTimeline(stream,solverConsoleDisplayEvents(
+    solverConsoleEvents(currentSolverJob,currentSolverEvents),solverConsoleAgentId === 'root' ? currentSolverGuidance : [],currentSolverJob),currentSolverJob);
   paintSolverConsoleCurrentStep(stream);
   if (solverConsoleFollowLatest) stream.scrollTop = stream.scrollHeight;
   else restoreSolverReadingAnchors(stream,cardSelector,'data-log-key',anchors);
@@ -1582,7 +1736,8 @@ function solverPanelMarkup(job, events = [], loading = false) {
     ${solverProviderSelector()}
     <button class="primary" data-action="start-solver" ${solverStartAttributes()}>풀이 시작</button>
     ${solverAttachmentHold() ? solverAttachmentHoldMarkup() : ''}`;
-  const active = solverIsActive(job), model = job.model || job.configuration || {};
+  const active = solverIsActive(job), followup = Boolean(job.followup_source_job_id);
+  const model = job.model || job.configuration || {};
   const progress = job.progress || {};
   const progressCode = progress.code || job.progress_code;
   const percent = Number(progress.percent ?? job.percent);
@@ -1603,7 +1758,7 @@ function solverPanelMarkup(job, events = [], loading = false) {
       ? '<p class="form-hint">다시 실행하려면 먼저 위의 완료 취소를 눌러 미완료 상태로 되돌리세요.</p>'
       : `<button class="primary" data-action="start-solver" ${solverStartAttributes()}>다시 풀기</button>`;
   const elapsed = active ? solverElapsedMarkup(job) : '';
-  return `<div class="solver-panel-head"><h3>문제 풀이</h3><div class="solver-panel-state"><span class="solver-phase solver-phase-${esc(job.phase)}">${esc(active && job.cancel_requested ? '중단 요청 중' : (solverPhases[job.phase] || '상태 변경'))}</span>${elapsed}</div></div>
+  return `<div class="solver-panel-head"><h3>${tr(followup ? '세션 후속 질문' : '문제 풀이')}</h3><div class="solver-panel-state"><span class="solver-phase solver-phase-${esc(job.phase)}">${esc(active && job.cancel_requested ? '중단 요청 중' : (solverPhases[job.phase] || '상태 변경'))}</span>${elapsed}</div></div>
     ${modelText ? `<p class="solver-model" data-i18n-ignore>${esc(modelText)}</p>` : ''}
     ${job.network_policy === 'general_internet' ? '<p class="form-hint solver-limit">인터넷 사용 가능</p>' : ''}
     ${solverContinuationMarkup(job)}
@@ -4647,7 +4802,7 @@ function paintSolver(job, events, workspaceId, challengeId, generation, guidance
   const completedStatus = currentChallenge.status === 'solved' || currentChallenge.completion_source === 'agent'
     ? 'solved' : job.flag ? 'flag_found' : null;
   const manual = currentChallenge.completion_source === 'manual' && !solverIsActive(job);
-  const status = manual || job.flag_rejected ? null : job.phase === 'completed' ? completedStatus : job.flag ? 'flag_found'
+  const status = job.followup_source_job_id || manual || job.flag_rejected ? null : job.phase === 'completed' ? completedStatus : job.flag ? 'flag_found'
     : ['cancelled','needs_input'].includes(job.phase) ? 'stopped' : ['failed','refused'].includes(job.phase) ? 'failed'
       : ['queued','staging','awaiting_credential','validating','running','writing','cleanup_blocked'].includes(job.phase) ? 'running' : null;
   if (status) {
@@ -5148,15 +5303,16 @@ async function cancelSolver(button) {
 async function sendSolverGuidance(value, requestedDelivery = 'same_turn', {expectedJobId = '', keepDraft = false} = {}) {
   const job = currentSolverJob, jobId = solverJobId(job);
   if (expectedJobId && expectedJobId !== jobId) throw new Error(i18n.t('풀이 실행이 바뀌었습니다. 내용을 확인한 뒤 다시 보내세요.'));
-  if (!jobId || !solverIsActive(job)) throw new Error(i18n.t('진행 중인 풀이 세션이 없습니다.'));
-  if (job.guidance_allowed === false) throw new Error(i18n.t('현재 풀이 단계에는 추가 명령을 보낼 수 없습니다.'));
+  const followup = solverCanFollowup(job);
+  if (!jobId || (!solverIsActive(job) && !followup)) throw new Error(i18n.t('진행 중이거나 이어갈 수 있는 풀이 세션이 없습니다.'));
+  if (!followup && job.guidance_allowed === false) throw new Error(i18n.t('현재 풀이 단계에는 추가 명령을 보낼 수 없습니다.'));
   const message = String(value ?? '').replace(/\r\n?/g,'\n').trim();
   if (!message) throw new Error(i18n.t('추가 명령을 입력하세요.'));
   if (new TextEncoder().encode(message).byteLength > 16 * 1024) throw new Error(i18n.t('추가 명령은 UTF-8 기준 16 KiB 이하여야 합니다.'));
   const workspaceId = currentWorkspace?.id, challengeId = currentChallenge?.id, generation = solverRendering;
   if (!workspaceId || !challengeId || !solverContext(workspaceId,challengeId,generation)) throw new Error(i18n.t('풀이 화면을 다시 열어 주세요.'));
   if (!keepDraft) solverGuidanceDraft = message;
-  const payload = await api(`/api/solver/jobs/${encodeURIComponent(jobId)}/guidance`,{method:'POST',body:{message,requested_delivery:requestedDelivery}});
+  const payload = await api(`/api/solver/jobs/${encodeURIComponent(jobId)}/${followup ? 'followup' : 'guidance'}`,{method:'POST',body:followup ? {message} : {message,requested_delivery:requestedDelivery}});
   if (!solverContext(workspaceId,challengeId,generation) || solverJobId(currentSolverJob) !== jobId) return;
   // A system-generated message leaves what the user is still typing alone.
   if (!keepDraft) {
@@ -5164,6 +5320,17 @@ async function sendSolverGuidance(value, requestedDelivery = 'same_turn', {expec
     for (const input of document.querySelectorAll('#solver-guidance-message,#solver-console-message')) input.value = '';
   }
   const normalized = normalizeSolverPayload(payload);
+  if (followup) {
+    if (!normalized.job) throw new Error(i18n.t('후속 질문 작업을 시작했지만 상태를 확인할 수 없습니다.'));
+    if (solverPollTimer) clearTimeout(solverPollTimer);
+    solverPollTimer = null; solverEventCursor = 0;
+    solverConsoleAgentId = 'root'; solverCollapsedAgentIds.clear(); solverConsoleCardStates.clear();
+    const nextGeneration = ++solverRendering;
+    paintSolver(normalized.job,normalized.events,workspaceId,challengeId,nextGeneration,normalized.guidance);
+    scheduleSolverPoll(normalized.job,workspaceId,challengeId,nextGeneration,100);
+    toast('후속 질문을 시작했습니다.');
+    return;
+  }
   if (normalized.job) paintSolver(normalized.job,normalized.events,workspaceId,challengeId,generation,normalized.guidance);
   else {
     currentSolverGuidance = mergeSolverGuidance(currentSolverGuidance,normalized.guidance);

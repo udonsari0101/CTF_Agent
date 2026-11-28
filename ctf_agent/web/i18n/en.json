@@ -703,6 +703,9 @@
     "↓ 맨 아래": "↓ Latest",
     "맨 아래로 이동": "Jump to latest",
     "메인 세션 추가 명령": "Instruction for the main session",
+    "종료된 세션에 후속 질문": "Follow up on the ended session",
+    "세션 후속 질문": "Session follow-up",
+    "이어서 질문": "Continue conversation",
     "명령 전달 방식": "Delivery timing",
     "현재 턴에 개입": "Deliver in current turn",
     "다음 턴에 전달": "Deliver in next turn",
@@ -1332,6 +1335,9 @@
     "추가 명령은 UTF-8 기준 16 KiB 이하여야 합니다.": "Instructions must be 16 KiB or less in UTF-8.",
     "추가 명령을 입력하세요.": "Enter an instruction.",
     "추가 명령을 전달했습니다.": "Instruction sent.",
+    "후속 질문을 시작했습니다.": "Follow-up started.",
+    "후속 질문 작업을 시작했지만 상태를 확인할 수 없습니다.": "The follow-up started, but its status could not be read.",
+    "진행 중이거나 이어갈 수 있는 풀이 세션이 없습니다.": "No active or resumable solver session is available.",
     "추가 요청은 UTF-8 기준 12 KiB 이하로 입력하세요.": "Keep the request to 12 KiB or less in UTF-8.",
     "추론 max 자동 승격": "Reasoning raised to max",
     "클립보드 응답이 지연되었습니다.": "The clipboard did not respond in time.",
@@ -1713,6 +1719,12 @@
     "설정을 추가하면 각 설정마다 문제를 하나씩 만듭니다. 설정 없이 저장하면 문제 하나만 만듭니다.": "Each configuration creates one challenge. Save without configurations to create just one.",
     "계정, 모델, 추론 수준은 복제본마다 다르게 지정할 수 있습니다. 원본은 변경되지 않습니다.": "Choose a separate account, model, and reasoning level for each clone. The original is unchanged.",
     "원격 정보 없음 확인 후 계속 풀기": "Confirm no remote and continue solving",
-    "확인할 원격 정보 요청이 없습니다. 문제 상태를 다시 불러와 주세요.": "There is no remote request to confirm. Reload the challenge status."
+    "확인할 원격 정보 요청이 없습니다. 문제 상태를 다시 불러와 주세요.": "There is no remote request to confirm. Reload the challenge status.",
+    "내 메시지": "Your message",
+    "이전 CLI 세션 기록": "Earlier CLI session",
+    "이전 풀이 기록": "Earlier solve",
+    "펼치면 이전 기록을 불러옵니다.": "Expand to load earlier activity.",
+    "이전 기록을 불러오는 중입니다.": "Loading earlier activity…",
+    "이전 기록을 불러오지 못했습니다.": "Could not load earlier activity."
   }
 }

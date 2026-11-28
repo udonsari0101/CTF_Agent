@@ -25,6 +25,7 @@ RESUME_REASONS = {
     "provider_failure",
     "turn_limit",
     "ultra_escalation",
+    "completed",
 }
 MAX_REJECTED_FLAGS = 32
 # Together these can expand to at most about 100 KiB when JSON escaping is
@@ -317,7 +318,7 @@ def merge_continuation(
     older_notes = previous.private_notes if previous else ""
     if latest_notes and older_notes and latest_notes != older_notes:
         notes = (
-            f"# Most recent interrupted attempt ({reason})\n\n{latest_notes}"
+            f"# Most recent attempt ({reason})\n\n{latest_notes}"
             f"\n\n# Earlier attempts\n\n{older_notes}"
         )
     else:

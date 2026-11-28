@@ -65,6 +65,11 @@ class SolverGuidanceInput(BaseModel):
     requested_delivery: Literal["same_turn", "next_turn"] = "same_turn"
 
 
+class SolverFollowupInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=MAX_SOLVER_GUIDANCE_BYTES)
+
+
 class SolverPeerEvidenceInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_job_id: str = Field(pattern=r"^[A-Za-z0-9_-]{20,100}$")
@@ -1157,9 +1162,16 @@ def register_solver(app, require_auth, require_admin, settings, database):
             _raise_exchange(exc)
 
     @router.get("/solver/jobs/{job_id}")
-    async def solver_job(job_id: str, after: int = Query(0, ge=0), user=Depends(require_auth)):
+    async def solver_job(
+        job_id: str,
+        after: int = Query(0, ge=0),
+        limit: int = Query(200, ge=1, le=500),
+        user=Depends(require_auth),
+    ):
         try:
-            return await asyncio.to_thread(service.coordinator.get, job_id, user["id"], after=after)
+            return await asyncio.to_thread(
+                service.coordinator.get, job_id, user["id"], after=after, limit=limit,
+            )
         except ExchangeError as exc:
             _raise_exchange(exc)
 
@@ -1178,6 +1190,53 @@ def register_solver(app, require_auth, require_admin, settings, database):
             result = await asyncio.to_thread(service.coordinator.cancel, job_id, user["id"])
             service.notify()
             return result
+        except ExchangeError as exc:
+            _raise_exchange(exc)
+
+    @router.post("/solver/jobs/{job_id}/followup", status_code=202)
+    async def followup_solver(
+        job_id: str,
+        payload: SolverFollowupInput,
+        user=Depends(require_auth),
+    ):
+        try:
+            message = normalize_solver_guidance(payload.message)
+            source = await asyncio.to_thread(service.coordinator.get, job_id, user["id"])
+            configuration = source["configuration"]
+            choice = SolveInput(
+                provider=configuration["provider"], account_id=source["account_id"],
+                model=configuration["model"], reasoning_effort=configuration["reasoning_effort"],
+                service_tier=configuration.get("service_tier"),
+                ultracode=configuration.get("ultracode", False),
+                subagents_enabled=configuration.get("subagents_enabled", False),
+                ultra_escalation_mode="off", writeup_locale=source["writeup_locale"],
+            )
+            await asyncio.to_thread(sync_solver_input, user["id"], source["workspace_id"], source["challenge_id"])
+            async with service.accounts.lifecycle_lock:
+                if service.accounts.runtime.busy or service.accounts.claude_runtime.busy:
+                    raise ExchangeError("runtime_busy", "CLI 업데이트가 끝난 뒤 시작해 주세요.", retryable=True)
+                override, account_id, max_reasoning, _ = await _validated_configuration_override(
+                    service.accounts, user["id"], choice,
+                )
+                if choice.provider == "codex":
+                    runtime = await service.runtime_snapshot()
+                    runtime_args = {"codex_version": runtime["version"], "codex_runtime_sha256": runtime["sha256"]}
+                else:
+                    runtime = await service.claude_runtime_snapshot()
+                    runtime_args = {"claude_version": runtime["version"], "claude_runtime_sha256": runtime["sha256"]}
+                result = await asyncio.to_thread(
+                    service.coordinator.enqueue,
+                    user["id"], source["workspace_id"], source["challenge_id"],
+                    provider=choice.provider, configuration_override=override,
+                    expected_account_id=account_id, max_reasoning_available=max_reasoning,
+                    subagents_enabled=choice.subagents_enabled if choice.provider == "codex" else None,
+                    writeup_locale=choice.writeup_locale,
+                    followup_source_job_id=job_id, followup_prompt=message,
+                    **runtime_args,
+                )
+            service.notify()
+            capacity = await asyncio.to_thread(service.capacity_snapshot)
+            return {**result, "capacity": capacity}
         except ExchangeError as exc:
             _raise_exchange(exc)
 

@@ -896,6 +896,18 @@ html:has(#content > .live-notice:not(:empty)) { scroll-padding-bottom: 112px; }
 .solver-console-stream .solver-events li { min-width:0; }
 .solver-console-stream .solver-events li > span { min-width:0; }
 .solver-console-timeline { display:grid; align-content:start; gap:0; min-width:0; }
+.solver-console-history { display:grid; gap:5px; margin-bottom:8px; }
+.solver-console-history:empty { display:none; }
+.solver-console-history-job { min-width:0; border:1px solid #245063; border-radius:6px; background:#061117; }
+.solver-console-history-job > summary { display:flex; align-items:center; gap:10px; padding:9px 11px; color:#a9d9e5; cursor:pointer; }
+.solver-console-history-job > summary small { margin-left:auto; color:#7798a3; overflow-wrap:anywhere; }
+.solver-console-history-body { padding:8px 11px 12px; border-top:1px solid #17313c; color:#8caab5; }
+.solver-console-history-error { margin:0; padding:8px 10px; color:#f58a99; font-size:11px; }
+.solver-console-owner-message { margin:8px 0; padding:10px 12px; border:1px solid #2b6275; border-radius:6px; background:#09202a; color:#e2f3f7; }
+.solver-console-owner-head { display:flex; align-items:center; gap:10px; margin-bottom:6px; color:#91dce8; font-size:11px; }
+.solver-console-owner-head small { color:#8caab5; }
+.solver-console-owner-head time { margin-left:auto; color:#8caab5; }
+.solver-console-owner-message > div:last-child { overflow-wrap:anywhere; white-space:pre-wrap; font:12px/1.6 ui-monospace,"Cascadia Code",Consolas,monospace; }
 .solver-console-card { min-width:0; border:0; border-top:1px solid #14242d; border-radius:0; background:transparent; }
 .solver-console-card:first-child { border-top:0; }
 .solver-console-card > summary,.solver-console-card-summary { display:grid; grid-template-columns:20px minmax(0,1fr) auto auto; align-items:center; gap:9px; min-width:0; padding:8px 0; list-style:none; }
@@ -926,8 +938,9 @@ details.solver-console-card[open] .solver-console-card-preview { display:none; }
 .solver-console-timeline > details.solver-console-card { margin:4px 0; padding:0 10px; border:1px solid #17313c; border-radius:6px; background:#020b10; }
 .solver-console-timeline > details.solver-console-card:hover,.solver-console-timeline > details.solver-console-card[open] { border-color:#245d6e; }
 details.solver-console-card > summary { grid-template-columns:20px minmax(0,1fr) auto auto 12px; }
-details.solver-console-card > summary::after { content:'▸'; color:#729eac; font-size:10px; text-align:center; }
-details.solver-console-card[open] > summary::after { content:'▾'; }
+details.solver-console-card > summary::after { content:''; display:block; width:6px; height:6px; border-right:2px solid #91c7d4; border-bottom:2px solid #91c7d4; transform:rotate(-45deg); transition:transform .15s ease; justify-self:center; }
+details.solver-console-card[open] > summary::after { transform:rotate(45deg); }
+.solver-console-card.message .solver-console-card-icon { font-size:9px; color:#8fd7ea; }
 .solver-console-card.static .solver-console-card-title strong { color:#a9c4cd; font-weight:500; }
 .solver-console-timeline > .solver-console-card.message { margin:4px 0; padding-left:10px; border-left:2px solid #2d7c92; }
 .solver-console-card.message .solver-console-card-title strong { color:#8fd7ea; }

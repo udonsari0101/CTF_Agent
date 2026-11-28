@@ -740,6 +740,8 @@ class JobManifest:
     source_solver_artifact: SolverArtifact | None = field(default=None, repr=False)
     source_writeup_sha256: str | None = field(default=None, repr=False)
     source_solver_job_id: str | None = None
+    followup_source_job_id: str | None = None
+    followup_prompt: str = field(default="", repr=False)
     challenge_input_sha256: str = ""
 
     @classmethod
@@ -781,6 +783,8 @@ class JobManifest:
             "retry_checkpoint",
             "resume_flag",
             "refinement_context",
+            "followup_source_job_id",
+            "followup_prompt",
             "challenge_input_sha256",
         }
         if set(payload) - allowed or payload.get("protocol") != EXCHANGE_PROTOCOL:
@@ -811,6 +815,19 @@ class JobManifest:
             raise WorkerRefusal("invalid_manifest", "작업 식별자를 확인할 수 없습니다.")
         if job_mode not in {"solve", "writeup_refine"}:
             raise WorkerRefusal("invalid_manifest", "작업 유형을 확인할 수 없습니다.")
+        followup_source_job_id = payload.get("followup_source_job_id")
+        followup_prompt = payload.get("followup_prompt", "")
+        if (
+            not isinstance(followup_prompt, str)
+            or len(followup_prompt.encode("utf-8")) > 16 * 1024
+            or _CONTROL.search(followup_prompt)
+            or bool(followup_prompt) != bool(followup_source_job_id)
+            or (followup_source_job_id is not None and (
+                job_mode != "solve" or not isinstance(followup_source_job_id, str)
+                or not _JOB_ID.fullmatch(followup_source_job_id)
+            ))
+        ):
+            raise WorkerRefusal("invalid_manifest", "후속 질문 문맥을 확인할 수 없습니다.")
         if writeup_locale not in {"ko", "en"}:
             raise WorkerRefusal("invalid_manifest", "write-up 언어를 확인할 수 없습니다.")
         if (not isinstance(related_context, str) or len(related_context.encode("utf-8")) > 32_768
@@ -1083,6 +1100,8 @@ class JobManifest:
             source_solver_artifact=source_solver_artifact,
             source_writeup_sha256=source_writeup_sha256,
             source_solver_job_id=source_solver_job_id,
+            followup_source_job_id=followup_source_job_id,
+            followup_prompt=followup_prompt,
             challenge_input_sha256=challenge_input_sha256,
         )
 
@@ -7323,6 +7342,22 @@ class EventWriter:
         )
 
 
+def _emit_text_activity(writer: EventWriter, *, tool: str, summary: str, value: str) -> None:
+    """Split UTF-8 text on the public activity event's four KiB boundary."""
+
+    remaining = value.encode("utf-8")
+    activity_id = uuid.uuid4().hex
+    while remaining:
+        part = remaining[:4096].decode("utf-8", errors="ignore")
+        if not part:
+            raise ValueError("activity text cannot be split on a UTF-8 boundary")
+        writer.emit(
+            "activity", phase="completed", tool=tool, summary=summary,
+            message=part, activity_id=activity_id, agent_id="root",
+        )
+        remaining = remaining[len(part.encode("utf-8")):]
+
+
 def _visible_job_pids() -> list[int]:
     """Return every process in the worker's private PID namespace except self."""
 
@@ -7997,7 +8032,7 @@ class SolverWorker:
             self._publish_worker()
             prior = _load_optional_state(active, manifest.job_id)
             notes = prior.get("private_notes") if isinstance(prior.get("private_notes"), str) else ""
-            if manifest.resume_flag and not notes and manifest.retry_checkpoint:
+            if (manifest.resume_flag or manifest.followup_prompt) and not notes and manifest.retry_checkpoint:
                 notes = manifest.retry_checkpoint.private_notes
             solver_artifact_payload = _canonical_solver_artifact_payload(
                 prior.get("solver_artifact")
@@ -8314,6 +8349,34 @@ class SolverWorker:
             driver.agent_reporter = agent
             driver.context_reporter = context
 
+            if manifest.followup_prompt:
+                writer.emit("status", status="running")
+                writer.state(status="running", terminal=False, private_notes=notes)
+                _emit_text_activity(
+                    writer, tool="tool", summary="User follow-up", value=manifest.followup_prompt,
+                )
+                schema = {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["response"],
+                    "properties": {"response": {"type": "string", "minLength": 1, "maxLength": 16384}},
+                }
+                instruction = (
+                    "Continue the previous challenge session when its saved provider session is available. "
+                    "The user is asking a follow-up question after that run ended. "
+                    "Use the restored workspace and historical notes as evidence; verify claims before answering. "
+                    f"Historical notes from the previous run (may be incomplete):\n{notes or 'No saved notes'}\n\n"
+                    "Respond to the user's instruction in the response field. This turn does not publish "
+                    "a Flag, change the challenge status, or replace its write-up.\n\n"
+                    "<user_instruction>\n" + manifest.followup_prompt + "\n</user_instruction>"
+                )
+                result = await driver._turn(manifest, instruction, schema, cancel_event, progress)
+                response = result.get("response") if isinstance(result, dict) else None
+                if not isinstance(response, str) or not response.strip() or _CONTROL.search(response):
+                    raise WorkerRefusal("invalid_followup_response", "후속 질문 응답을 확인할 수 없습니다.", category="output")
+                _emit_text_activity(writer, tool="analysis", summary="Model response", value=response)
+                writer.state(status="releasing", outcome="completed", terminal=False, private_notes=notes)
+                release_status = "completed"
+                return True
             flag = prior.get("flag") if isinstance(prior.get("flag"), str) else manifest.resume_flag
             if manifest.job_mode == "writeup_refine":
                 if flag is not None and flag != manifest.verified_flag:
@@ -8766,8 +8829,8 @@ class SolverWorker:
                             if current_artifact is not None:
                                 solver_artifact_payload = current_artifact.payload()
                         if (
-                            release_status != "completed"
-                            and manifest is not None
+                            manifest is not None
+                            and manifest.job_mode == "solve"
                             and job_root is not None
                             and driver is not None
                         ):

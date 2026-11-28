@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -81,6 +82,7 @@ def main() -> int:
         print("SKIP: Chrome/Chromium is not installed")
         return 0
     implementation = "\n".join((
+        section("function solverCanFollowup(", "function solverHasMoreEvents("),
         section("function solverEventLabel(", "function solverAgentNodes("),
         section("function solverAgentNodes(", "function solverGuidanceHistoryMarkup("),
         section("function toggleSolverLogSize(", "function solverWriteup("),
@@ -95,12 +97,25 @@ const translations=""" + translations + """;
 const i18n={locale:'en',t:x=>translations[x]||x};
 const tr=value=>esc(i18n.t(value));
 const solverProgress={},solverPhases={};
+const solverGuidanceStates={queued:'대기 중',delivered:'전달됨'};
 const solverEventSequence=e=>Number(e.sequence)||0;
 const solverIsActive=()=>true;
+const solverTerminalPhases=new Set(['completed','cancelled','failed','refused','needs_input']);
 const solverJobId=j=>j?.id||'';
+const normalizeSolverPayload=p=>({job:p.job,events:p.events||[]});
+const historyId='a'.repeat(32), continuationId='b'.repeat(32);
+const api=async url=>{
+  if(!url.includes(historyId)) throw new Error('unexpected history request');
+  const job={id:historyId,workspace_id:'w',challenge_id:'c',phase:'completed',configuration:{model:'gpt-6-sol'},last_event_sequence:2,agents:[]};
+  return {job,events:[
+    {kind:'activity',sequence:1,activity_id:'c'.repeat(32),phase:'started',tool:'shell',command:'echo previous',created_at:1},
+    {kind:'activity',sequence:2,activity_id:'c'.repeat(32),phase:'completed',tool:'shell',output:'previous output',created_at:2},
+  ],event_cursor:2,guidance:[]};
+};
 const solverCollapsedAgentIds=new Set(),solverConsoleCardStates=new Map();
+let solverConsoleHistory=[],solverConsoleHistoryFor='',solverConsoleHistoryGeneration=0;
 let solverConsoleAgentId='root',solverConsoleFollowLatest=true,solverLogExpanded=false;
-let solverConsoleDialog=null,solverGuidanceDraft='',currentWorkspace=null;
+let solverConsoleDialog=null,solverGuidanceDraft='',currentWorkspace=null,currentSolverGuidance=[];
 const paintUploads=()=>{};
 let currentChallenge={name:'Example'},currentSolverJob={id:'job-1',provider:'claude',phase:'running',agents:[]};
 let currentSolverEvents=[
@@ -160,7 +175,7 @@ try {
   const expandableCard=stream.querySelector('details.solver-console-card');
   const plainCard=stream.querySelector('.solver-console-card.static:not(.message)');
   const distinct=!!expandableCard&&!!plainCard
-    &&getComputedStyle(expandableCard.querySelector('summary'),'::after').content.includes('▸')
+    &&getComputedStyle(expandableCard.querySelector('summary'),'::after').borderRightWidth==='2px'
     &&getComputedStyle(expandableCard).borderLeftWidth!=='0px'
     &&getComputedStyle(plainCard).borderLeftWidth==='0px';
   currentSolverJob.agents=[{id:'agent-a',parent_id:'root',label:'Worker',status:'running'}];
@@ -192,6 +207,17 @@ try {
   reconcileSolverConsoleTimeline(pending,[{kind:'activity',sequence:60,activity_id:'b'.repeat(32),
     phase:'started',tool:'shell',summary:'Working',command:'echo pending',message:'still running',created_at:60}]);
   const noEmptyExpand=pending.querySelectorAll('details').length===0;
+  reconcileSolverConsoleTimeline(pending,[{kind:'activity',sequence:61,activity_id:'c'.repeat(32),
+    phase:'completed',tool:'shell',summary:'Completed command',command:'true',created_at:61}]);
+  const completedCommandExpands=!!pending.querySelector('details.solver-console-card');
+  const chunked=document.createElement('div');
+  chunked.className='solver-console-stream'; document.body.append(chunked);
+  reconcileSolverConsoleTimeline(chunked,[
+    {kind:'activity',sequence:62,activity_id:'d'.repeat(32),phase:'completed',tool:'analysis',summary:'Model response',message:'Hello ',created_at:62},
+    {kind:'activity',sequence:63,activity_id:'d'.repeat(32),phase:'completed',tool:'analysis',summary:'Model response',message:'world',created_at:63},
+  ]);
+  const chunkedReply=chunked.querySelectorAll('.solver-console-card').length===1
+    &&chunked.querySelector('.solver-console-reply')?.textContent==='Hello world';
   const compact=document.createElement('details');
   const compactEvents=[{kind:'progress',sequence:50,code:'step',created_at:50},
     {kind:'progress',sequence:51,code:'step',created_at:51}];
@@ -204,14 +230,49 @@ try {
     &&compact.querySelectorAll('li').length===3
     &&compact.querySelector('summary b').textContent==='3'
     &&compact.querySelector('.solver-live-state').textContent==='END';
+  const guidanceId='f'.repeat(32);
+  currentSolverGuidance=[{id:guidanceId,message:'Please verify the remote result',status:'queued',created_at:73}];
+  paintSolverConsole();
+  const userMessage=stream.querySelector(`[data-log-key="owner:${guidanceId}"]`);
+  const guidanceVisible=!!userMessage&&!userMessage.matches('details')
+    &&userMessage.textContent.includes('Please verify the remote result')
+    &&userMessage.querySelector('strong')?.textContent==='Your message';
+  currentSolverEvents.push({kind:'guidance',sequence:73,guidance_id:guidanceId,message:'Please verify the remote result',state:'delivered',created_at:74});
+  currentSolverGuidance[0].status='delivered';
+  paintSolverConsole();
+  const guidanceDeduplicated=stream.querySelectorAll(`[data-log-key="owner:${guidanceId}"]`).length===1
+    &&!stream.querySelector('[data-log-key="event:73"]');
+  currentSolverGuidance=[];
   currentSolverJob={id:'job-2',provider:'codex',phase:'running',agents:[]};
   currentSolverEvents=[];
   paintSolverConsole();
   const changed=solverConsoleDialog.querySelector('.solver-console-head small').textContent==='job-2'
     &&!solverConsoleDialog.querySelector('[name="requested_delivery"]').disabled
     &&!solverConsoleDialog.querySelector('.solver-console-card');
-  document.querySelector('#result').textContent=initial&&openRetained&&retained&&retainedNode&&paused&&resumed&&readable&&englishLabels&&draftKept&&distinct&&agentKept&&backfill&&noEmptyExpand&&compactIncremental&&changed?'PASS'
-    :'FAIL '+JSON.stringify({initial,openRetained,retained,retainedNode,paused,resumed,readable,englishLabels,draftKept,distinct,agentKept,backfill,noEmptyExpand,compactIncremental,changed,count:stream.querySelectorAll('.solver-console-card').length});
+  currentSolverJob={id:'job-3',job_mode:'solve',provider:'codex',phase:'completed',released_at:42,agents:[]};
+  paintSolverConsole();
+  const followupForm=solverConsoleDialog.querySelector('#solver-console-guidance-form');
+  const endedPrompt=solverCanFollowup(currentSolverJob)&&!followupForm.classList.contains('hidden')
+    &&followupForm.querySelector('[name="requested_delivery"]').hidden;
+  currentSolverJob={...currentSolverJob,id:'job-4',read_only_history:true};
+  paintSolverConsole();
+  const importedReadOnly=!solverCanFollowup(currentSolverJob);
+  currentSolverJob={id:continuationId,workspace_id:'w',challenge_id:'c',provider:'codex',phase:'running',agents:[],
+    continuation_source_job_id:historyId,continuation_mode:'session',continuation_confirmed:true};
+  currentSolverEvents=[];
+  paintSolverConsole();
+  setTimeout(async()=>{
+    const previous=stream.querySelector(`.solver-console-history-job[data-history-job-id="${historyId}"]`);
+    const historyListed=!!previous&&previous.querySelector('summary')?.textContent.includes('Earlier CLI session');
+    if(previous){ previous.open=true; await loadSolverConsoleHistoryEvents(historyId); }
+    const historyLoaded=!!previous?.querySelector('.solver-console-timeline')
+      &&previous.textContent.includes('echo previous')&&previous.textContent.includes('previous output');
+    toggleSolverLogSize(); toggleSolverLogSize();
+    const historyAfterReopen=!!solverConsoleDialog.querySelector(`.solver-console-history-job[data-history-job-id="${historyId}"]`);
+    const passed=initial&&openRetained&&retained&&retainedNode&&paused&&resumed&&readable&&englishLabels&&draftKept&&distinct&&agentKept&&backfill&&noEmptyExpand&&completedCommandExpands&&chunkedReply&&compactIncremental&&guidanceVisible&&guidanceDeduplicated&&changed&&endedPrompt&&importedReadOnly&&historyListed&&historyLoaded&&historyAfterReopen;
+    document.querySelector('#result').textContent=passed?'PASS'
+      :'FAIL '+JSON.stringify({initial,openRetained,retained,retainedNode,paused,resumed,readable,englishLabels,draftKept,distinct,agentKept,backfill,noEmptyExpand,completedCommandExpands,chunkedReply,compactIncremental,guidanceVisible,guidanceDeduplicated,changed,endedPrompt,importedReadOnly,historyListed,historyLoaded,historyAfterReopen});
+  },20);
 } catch(error) { document.querySelector('#result').textContent='ERROR '+error.stack; }
 </script></body></html>"""
     with tempfile.TemporaryDirectory(prefix="ctf-agent-solver-console-") as temp:
@@ -226,7 +287,8 @@ try {
         result = subprocess.run(command, capture_output=True, text=True, timeout=30,
                                 encoding="utf-8", errors="replace")
         if result.returncode != 0 or '<pre id="result">PASS</pre>' not in result.stdout:
-            print(result.stdout[-3000:])
+            match = re.search(r'<pre id="result">(.*?)</pre>', result.stdout, re.S)
+            print(match.group(1) if match else result.stdout[-3000:])
             print(result.stderr[-1000:])
             return 1
     print("PASS: expanded timeline shows model replies inline, marks only real details as expandable, "
