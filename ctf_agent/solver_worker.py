@@ -8032,7 +8032,7 @@ class SolverWorker:
             self._publish_worker()
             prior = _load_optional_state(active, manifest.job_id)
             notes = prior.get("private_notes") if isinstance(prior.get("private_notes"), str) else ""
-            if (manifest.resume_flag or manifest.followup_prompt) and not notes and manifest.retry_checkpoint:
+            if (manifest.resume_flag or getattr(manifest, "followup_prompt", "")) and not notes and manifest.retry_checkpoint:
                 notes = manifest.retry_checkpoint.private_notes
             solver_artifact_payload = _canonical_solver_artifact_payload(
                 prior.get("solver_artifact")
@@ -8349,7 +8349,7 @@ class SolverWorker:
             driver.agent_reporter = agent
             driver.context_reporter = context
 
-            if manifest.followup_prompt:
+            if getattr(manifest, "followup_prompt", ""):
                 writer.emit("status", status="running")
                 writer.state(status="running", terminal=False, private_notes=notes)
                 _emit_text_activity(
