@@ -85,6 +85,7 @@ except ImportError:  # pragma: no cover - Windows development host
 
 
 EXCHANGE_PROTOCOL = 1
+MAX_SOLVER_NOTES_BYTES = 1_000_000
 WORKER_ATTACHMENT_ACTIVITY_SOURCE = "worker_attachment"
 REQUIRED_CODEX_VERSION = os.environ.get("CTF_IMAGE_CODEX_VERSION", "0.172.0")
 if not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", REQUIRED_CODEX_VERSION):
@@ -1862,7 +1863,7 @@ def _restore_solver_artifact(workdir: Path, artifact: SolverArtifact) -> Path:
 
 def _solver_notes(
     workdir: Path,
-    maximum: int = 1_000_000,
+    maximum: int = MAX_SOLVER_NOTES_BYTES,
     *,
     names: tuple[str, ...] = ("ANALYSIS.md", "VULN.md", "NEXT.md"),
     scaffold_challenge_name: str | None = None,
@@ -1969,7 +1970,7 @@ def _max_reasoning_requested(workdir: Path) -> bool:
     """Accept only the agent's explicit, standalone MAX_REQUIRED handoff."""
 
     note = _read_solver_text(
-        workdir / "notes" / "NEXT.md", MAX_CHECKPOINT_NOTES_BYTES
+        workdir / "notes" / "NEXT.md", MAX_SOLVER_NOTES_BYTES
     )
     if note is None:
         return False
@@ -2045,7 +2046,7 @@ def _consume_max_reasoning_request(workdir: Path) -> bool:
             stage="solve",
         ) from exc
     path = notes / "NEXT.md"
-    note = _read_solver_text(path, MAX_CHECKPOINT_NOTES_BYTES)
+    note = _read_solver_text(path, MAX_SOLVER_NOTES_BYTES)
     if note is None or not any(
         line.strip() == "MAX_REQUIRED" for line in note.splitlines()
     ):
