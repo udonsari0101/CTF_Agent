@@ -6468,6 +6468,23 @@ def _only_remote_endpoint_changed(old: str, new: str, remote: str) -> bool:
     return changed
 
 
+def _additional_remote_details_appended(old: str, new: str) -> bool:
+    """Keep the same solve session when a brief gains a bounded endpoint note.
+
+    The original challenge text must remain byte-for-byte intact. This covers
+    multi-service VMs whose remaining public ports are supplied after a solver
+    requests them, while an unrelated edit still invalidates the continuation.
+    """
+
+    if not old or not new.startswith(old) or len(new) <= len(old):
+        return False
+    added = new[len(old):]
+    if len(added) > 4000 or not added.startswith(("\n", "\r")):
+        return False
+    _literals, endpoints = _description_endpoint_tokens(added)
+    return any(kind in {"url", "nc", "host_port"} for kind, *_rest in endpoints)
+
+
 def _remote_description_resume(
     db: sqlite3.Connection,
     source: Mapping[str, Any],
@@ -6496,7 +6513,10 @@ def _remote_description_resume(
     old_base_payload = {**current_base, "description": old_description}
     return bool(
         secrets.compare_digest(hashlib.sha256(_json_bytes(old_base_payload)).hexdigest(), old_base)
-        and _only_remote_endpoint_changed(old_description, current_description, payload["remote"])
+        and (
+            _only_remote_endpoint_changed(old_description, current_description, payload["remote"])
+            or _additional_remote_details_appended(old_description, current_description)
+        )
     )
 
 
