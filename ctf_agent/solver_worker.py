@@ -2097,12 +2097,12 @@ async def _watch_remote_request(
         await asyncio.sleep(FLAG_WATCH_INTERVAL_SECONDS)
 
 
-def _offline_remote_review_has_new_evidence(driver: object, challenge: Path) -> bool:
-    """A repeat request needs a new local probe and a changed handoff note.
+def _remote_request_review_has_new_evidence(driver: object, challenge: Path) -> bool:
+    """A repeat request needs a new probe and a changed handoff note.
 
     The request-remote command itself is counted as a tool, hence the +2.
     This does not prove that an endpoint exists; it prevents an unchanged
-    missing-device assumption from immediately ending an offline solve.
+    unsupported missing-endpoint assumption from immediately ending a solve.
     """
 
     previous = getattr(driver, "remote_request_review_tool_count", None)
@@ -5308,7 +5308,7 @@ is a fresh isolated job; do not repeat completed work.
         self.same_session_retry_attempted = False
         recovery_prompt = ""
         remote_request_reviewed = getattr(self, "remote_request_reviewed", None)
-        if remote_mode == "none" and remote_request_reviewed is None:
+        if remote_mode in {"none", "endpoint"} and remote_request_reviewed is None:
             remote_request_reviewed = asyncio.Event()
             self.remote_request_reviewed = remote_request_reviewed
         if remote_mode == "none" and getattr(manifest, "remote_absence_confirmed", False) and remote_request_reviewed is not None:
@@ -5427,7 +5427,7 @@ is a fresh isolated job; do not repeat completed work.
             if candidate is None:
                 request_path = challenge / ".remote-request"
                 if (
-                    remote_mode == "none"
+                    remote_mode in {"none", "endpoint"}
                     and remote_request_reviewed is not None
                     and not remote_request_reviewed.is_set()
                     and _validated_remote_request(request_path) is not None
@@ -5440,44 +5440,66 @@ is a fresh isolated job; do not repeat completed work.
                     self.remote_request_review_tool_count = self._solve_tool_count
                     self.remote_request_review_notes = written_notes
                     attempt -= 1
-                    recovery_prompt = (
-                        "Your request for missing remote input is provisional: "
-                        "this challenge is explicitly configured without a remote. "
-                        "Before requesting it again, verify a concrete behavior "
-                        "in the supplied files that makes an external resource "
-                        "indispensable, and test one plausible offline path. "
-                        "A missing device in local emulation, an absent flag, "
-                        "or an untested guess is insufficient. Record the observed "
-                        "behavior, the local test and the exact missing input "
-                        "in notes/NEXT.md. If that evidence holds, run "
-                        "request-remote once more; otherwise continue solving "
-                        "locally without repeating the previous work."
-                    )
+                    if remote_mode == "none":
+                        recovery_prompt = (
+                            "Your request for missing remote input is provisional: "
+                            "this challenge is explicitly configured without a remote. "
+                            "Before requesting it again, verify a concrete behavior "
+                            "in the supplied files that makes an external resource "
+                            "indispensable, and test one plausible offline path. "
+                            "A missing device in local emulation, an absent flag, "
+                            "or an untested guess is insufficient. Record the observed "
+                            "behavior, the local test and the exact missing input "
+                            "in notes/NEXT.md. If that evidence holds, run "
+                            "request-remote once more; otherwise continue solving "
+                            "locally without repeating the previous work."
+                        )
+                    else:
+                        recovery_prompt = (
+                            "Your request for an additional remote endpoint is provisional: "
+                            "the supplied endpoint is responding. A component named in "
+                            "documentation is not proof that the user has its separate "
+                            "address or that it is indispensable. Continue in this same "
+                            "session. Test one distinct behavior at the supplied target "
+                            "or in the supplied artifacts, and record the observed result, "
+                            "why a second endpoint is required, and the exact missing "
+                            "input in notes/NEXT.md. Request it again only if the new "
+                            "evidence shows the current target cannot support the step."
+                        )
                     continue
                 if (
-                    remote_mode == "none"
+                    remote_mode in {"none", "endpoint"}
                     and remote_request_reviewed is not None
                     and remote_request_reviewed.is_set()
                     and _validated_remote_request(request_path) is not None
-                    and not _offline_remote_review_has_new_evidence(self, challenge)
+                    and not _remote_request_review_has_new_evidence(self, challenge)
                 ):
                     request_path.unlink(missing_ok=True)
                     unsupported_remote_repeats += 1
                     if unsupported_remote_repeats >= 3:
                         raise WorkerRefusal(
                             "unsupported_remote_request",
-                            "원격 대상이 없는 문제에서 추가 입력이 반드시 필요하다는 새 근거를 확인하지 못했습니다.",
+                            "A second remote endpoint was requested without enough new evidence that it is indispensable.",
                             category="solver", retryable=False, stage="solve",
                         )
                     attempt -= 1
-                    recovery_prompt = (
-                        "The repeated request still has no new local test and "
-                        "updated evidence in notes/NEXT.md. The missing local "
-                        "device or emulator behavior alone does not establish "
-                        "an indispensable external endpoint. Continue from "
-                        "the existing analysis, run a distinct offline test, "
-                        "and record its observation before requesting input."
-                    )
+                    if remote_mode == "none":
+                        recovery_prompt = (
+                            "The repeated request still has no new local test and "
+                            "updated evidence in notes/NEXT.md. The missing local "
+                            "device or emulator behavior alone does not establish "
+                            "an indispensable external endpoint. Continue from "
+                            "the existing analysis, run a distinct offline test, "
+                            "and record its observation before requesting input."
+                        )
+                    else:
+                        recovery_prompt = (
+                            "The repeated request still has no new test and updated "
+                            "evidence in notes/NEXT.md. A named but unobserved "
+                            "component alone does not establish an indispensable second "
+                            "endpoint. Continue at the supplied target, run a distinct "
+                            "test, and record its result before requesting input."
+                        )
                     continue
                 # Additional model turns alone do not prove the agent has
                 # tested anything. Only a completed root tool can authorize
@@ -8446,7 +8468,7 @@ class SolverWorker:
                 flag = manifest.verified_flag
             if not flag:
                 remote_request_reviewed = asyncio.Event()
-                if manifest.remote_mode != "none":
+                if manifest.remote_mode == "unknown":
                     remote_request_reviewed.set()
                 driver.remote_request_reviewed = remote_request_reviewed
                 remote_request_watcher = asyncio.create_task(
@@ -8457,8 +8479,8 @@ class SolverWorker:
                         remote_request_result,
                         remote_request_reviewed,
                         lambda: (
-                            manifest.remote_mode != "none"
-                            or _offline_remote_review_has_new_evidence(driver, scratch)
+                            manifest.remote_mode == "unknown"
+                            or _remote_request_review_has_new_evidence(driver, scratch)
                         ),
                     )
                 )
