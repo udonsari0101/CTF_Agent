@@ -65,7 +65,8 @@ _RESERVED_TOP_LEVEL = {
 # flag provenance follows the challenge evidence and configured remote mode.
 INITIAL_GOAL = (
     "Solve this CTF challenge. Read AGENTS.md or CLAUDE.md and the read-only "
-    "brief ../chal_desc.md. Start with the cheapest decisive test and follow "
+    "brief ../chal_desc.md. Treat official hints in the brief as unverified "
+    "leads and revisit them after a path fails. Start with the cheapest decisive test and follow "
     "the evidence, even if the category label is missing or misleading. Open a "
     "relevant ../../skills/<cat>.md only when a tactic or tool is needed. "
     "If exploitation is required, verify the primitive and write a replayable "
@@ -93,7 +94,8 @@ NUDGE = (
     "Retry-After and contest limits, and pause instead of hammering the target. "
     "For a falsified hypothesis, record the discriminating result in "
     "notes/NEXT.md and choose the single cheapest test that separates the "
-    "remaining explanations. Reuse verified primitives; switch a vulnerability "
+    "remaining explanations. Recheck any official hints in the brief that have "
+    "not yet been connected to observations. Reuse verified primitives; switch a vulnerability "
     "class, tool, or primitive only when evidence warrants it. Keep going when "
     "a test has a clear expected result."
 )
