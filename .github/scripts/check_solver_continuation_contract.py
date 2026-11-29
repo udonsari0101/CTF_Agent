@@ -267,6 +267,56 @@ class ContinuationContractTests(unittest.TestCase):
         job["challenge_base_sha256"] = "e" * 64
         self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
 
+    def test_endpoint_rotation_after_unfinished_run_keeps_session(self) -> None:
+        meta = self._capture("codex")
+        source_id = "d" * 32
+        store = self.root / "continuations"
+        store.mkdir()
+        shutil.copytree(self.active / "continuation", store / source_id)
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE solver_continuations(
+              source_job_id TEXT, owner_user_id TEXT, workspace_id TEXT,
+              challenge_id TEXT, input_sha256 TEXT, archive_sha256 TEXT,
+              archive_size INTEGER, session_id TEXT);
+            CREATE TABLE solver_jobs(
+              id TEXT, owner_user_id TEXT, workspace_id TEXT, challenge_id TEXT,
+              released_ingested INTEGER, challenge_input_sha256 TEXT,
+              challenge_base_sha256 TEXT, remote_mode TEXT, provider TEXT,
+              challenge_description TEXT);
+        """)
+        db.execute("INSERT INTO solver_jobs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (source_id, "owner", "workspace", "challenge", 1,
+                    INPUT_SHA256, "b" * 64, "endpoint", "codex", None))
+        db.execute("INSERT INTO solver_continuations VALUES(?,?,?,?,?,?,?,?)",
+                   (source_id, "owner", "workspace", "challenge", INPUT_SHA256,
+                    meta["archive_sha256"], meta["archive_size"], SESSION_ID))
+        coordinator = SimpleNamespace(_connect=lambda: db, continuations_dir=store)
+        job = {
+            "continuation_source_job_id": source_id, "job_mode": "solve",
+            "owner_user_id": "owner", "workspace_id": "workspace",
+            "challenge_id": "challenge", "challenge_base_sha256": "b" * 64,
+            "challenge_input_sha256": "c" * 64, "remote_mode": "endpoint",
+            "continuation_mode": "session",
+        }
+        for reason in ("cancelled", "timeout", "provider_failure", "turn_limit"):
+            with self.subTest(reason=reason):
+                job["retry_checkpoint_json"] = encode_checkpoint(RetryCheckpoint(
+                    revision=1, rejected_flags=(), private_notes="", prior_writeup="",
+                    reason=reason,
+                ))
+                continuation = SolverExchangeCoordinator._continuation_for_stage(coordinator, job)
+                self.assertIsNotNone(continuation)
+                self.assertEqual(continuation[3], "session")
+                self.assertEqual(continuation[1]["input_sha256"], "c" * 64)
+        job["challenge_base_sha256"] = "e" * 64
+        self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
+        job["challenge_base_sha256"] = "b" * 64
+        job["remote_mode"] = "none"
+        self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
+
     def test_cross_provider_handoff_carries_work_but_not_session_history(self) -> None:
         meta = self._capture("codex")
         staged = self._stage(meta, "workspace", "codex")
