@@ -381,28 +381,30 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertEqual(len(prompts), 2)
         self.assertIn("provisional", prompts[1])
 
-    def test_additional_endpoint_request_gets_one_same_session_review(self) -> None:
+    def test_supplied_endpoint_can_request_missing_companion_service(self) -> None:
         self.manifest.remote_mode = "endpoint"
-        self.manifest.remote = "https://supplied.example/challenge"
-        self.driver.thread_id = "existing-thread"
-        self.driver.remote_request_reviewed = asyncio.Event()
-        prompts: list[str] = []
 
-        async def turn(_manifest, prompt, _schema, _cancelled, _progress):
-            prompts.append(prompt)
-            if len(prompts) == 1:
-                record_request("Need an undocumented companion service.", self.challenge)
-                return {}
-            self.assertTrue(self.driver.remote_request_reviewed.is_set())
-            self.assertFalse((self.challenge / ".remote-request").exists())
-            self.assertEqual(self.driver.thread_id, "existing-thread")
-            return {"flag": "CTF{verified}"}
+        async def scenario() -> tuple[bool, str]:
+            requested, cancelled, reviewed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            reviewed.set()
+            result: dict[str, object] = {}
+            watcher = asyncio.create_task(worker._watch_remote_request(
+                self.challenge / ".remote-request",
+                requested, cancelled, result, reviewed,
+                lambda: True,
+            ))
+            try:
+                record_request("A second public service port is required.", self.challenge)
+                await asyncio.wait_for(requested.wait(), 1)
+                await watcher
+                return cancelled.is_set(), str(result["note"])
+            finally:
+                watcher.cancel()
 
-        result, error = self._run(turn, nudges=0)
-        self.assertIsNone(error)
-        self.assertEqual(result["flag"], "CTF{verified}")
-        self.assertEqual(len(prompts), 2)
-        self.assertIn("supplied endpoint is responding", prompts[1])
+        self.assertEqual(
+            asyncio.run(scenario()),
+            (True, "A second public service port is required."),
+        )
 
     def test_second_offline_remote_request_stops_the_watcher(self) -> None:
         async def scenario() -> tuple[bool, bool, str]:
@@ -411,7 +413,7 @@ class ProgressNudgeTests(unittest.TestCase):
             request_path = self.challenge / ".remote-request"
             watcher = asyncio.create_task(worker._watch_remote_request(
                 request_path, requested, cancelled, result, reviewed,
-                lambda: worker._remote_request_review_has_new_evidence(self.driver, self.challenge),
+                lambda: worker._offline_remote_review_has_new_evidence(self.driver, self.challenge),
             ))
             try:
                 record_request("First unverified request", self.challenge)
@@ -461,14 +463,14 @@ class ProgressNudgeTests(unittest.TestCase):
         self.driver.remote_request_review_tool_count = 1
         (self.challenge / "notes" / "NEXT.md").write_text("old finding", encoding="utf-8")
         self.driver.remote_request_review_notes = worker._solver_notes(self.challenge)
-        self.assertFalse(worker._remote_request_review_has_new_evidence(self.driver, self.challenge))
+        self.assertFalse(worker._offline_remote_review_has_new_evidence(self.driver, self.challenge))
         self.driver._solve_tool_count = 3
-        self.assertFalse(worker._remote_request_review_has_new_evidence(self.driver, self.challenge))
+        self.assertFalse(worker._offline_remote_review_has_new_evidence(self.driver, self.challenge))
         (self.challenge / "notes" / "NEXT.md").write_text(
             "The supplied verifier calls a documented network-only oracle; local parser test returned no key.",
             encoding="utf-8",
         )
-        self.assertTrue(worker._remote_request_review_has_new_evidence(self.driver, self.challenge))
+        self.assertTrue(worker._offline_remote_review_has_new_evidence(self.driver, self.challenge))
 
     def test_offline_remote_confirmation_reaches_terminal_handoff(self) -> None:
         async def scenario() -> tuple[int, str]:
@@ -504,53 +506,6 @@ class ProgressNudgeTests(unittest.TestCase):
                 await asyncio.gather(watcher, return_exceptions=True)
 
         self.assertEqual(asyncio.run(scenario()), (2, "Missing endpoint check 2"))
-
-    def test_additional_endpoint_request_needs_new_evidence_before_handoff(self) -> None:
-        async def scenario() -> tuple[int, str]:
-            self.manifest.remote_mode = "endpoint"
-            self.manifest.remote = "https://supplied.example/challenge"
-            self.driver.remote_request_reviewed = asyncio.Event()
-            self.driver._solve_tool_count = 0
-            requested, cancelled = asyncio.Event(), asyncio.Event()
-            result: dict[str, object] = {}
-            watcher = asyncio.create_task(worker._watch_remote_request(
-                self.challenge / ".remote-request", requested, cancelled, result,
-                self.driver.remote_request_reviewed,
-                lambda: worker._remote_request_review_has_new_evidence(self.driver, self.challenge),
-            ))
-            calls = 0
-
-            async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
-                nonlocal calls
-                calls += 1
-                if calls == 1:
-                    self.driver._solve_tool_count = 1
-                    record_request("Unobserved companion origin", self.challenge)
-                    return {}
-                self.assertTrue(self.driver.remote_request_reviewed.is_set())
-                self.assertFalse((self.challenge / ".remote-request").exists())
-                self.driver._solve_tool_count = 3
-                (self.challenge / "notes" / "NEXT.md").write_text(
-                    "A distinct target probe verified that the documented second service is required.",
-                    encoding="utf-8",
-                )
-                record_request("Verified second service origin required", self.challenge)
-                await cancelled.wait()
-                raise asyncio.CancelledError
-
-            self.driver._turn = turn
-            try:
-                with self.assertRaises(asyncio.CancelledError):
-                    await asyncio.wait_for(self.driver.run_discovery(
-                        self.manifest, self.challenge, cancelled, self._progress,
-                    ), 2)
-                self.assertTrue(requested.is_set())
-                return calls, result["note"]
-            finally:
-                watcher.cancel()
-                await asyncio.gather(watcher, return_exceptions=True)
-
-        self.assertEqual(asyncio.run(scenario()), (2, "Verified second service origin required"))
 
     def _run(self, turn, *, nudges: int = 1, extra: int = 2) -> tuple[dict[str, str] | None, str | None]:
         self.driver._turn = turn
