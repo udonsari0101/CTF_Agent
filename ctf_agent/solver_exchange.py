@@ -1629,7 +1629,9 @@ class SolverExchangeCoordinator:
                                 category="input",
                             )
                     description_resume = False
-                    if checkpoint and checkpoint.reason == "needs_remote" and not same_base:
+                    if checkpoint and checkpoint.reason in {
+                        "needs_remote", "cancelled", "timeout", "provider_failure", "turn_limit",
+                    } and not same_base:
                         checkpoint_source = db.execute(
                             """SELECT * FROM solver_jobs
                                WHERE id=? AND owner_user_id=? AND workspace_id=?
@@ -1645,15 +1647,30 @@ class SolverExchangeCoordinator:
                                 challenge_id, challenge_base_sha256,
                             )
                         )
+                    # A rotated endpoint is still the same challenge material.
+                    # Keep the previous work after a timeout or unfinished run,
+                    # while treating observations from the old instance as
+                    # historical data that must be checked again.
+                    endpoint_rotation = bool(
+                        checkpoint
+                        and checkpoint.reason in {
+                            "cancelled", "timeout", "provider_failure", "turn_limit",
+                        }
+                        and (same_base or description_resume)
+                        and checkpoint_row["source_remote_mode"] == "endpoint"
+                        and remote_mode == "endpoint"
+                    )
                     remote_resume = bool(
                         checkpoint
-                        and checkpoint.reason == "needs_remote"
-                        and (same_base or description_resume)
-                        and remote_mode in {"none", "endpoint"}
                         and (
-                            checkpoint_row["source_remote_mode"] == "unknown"
-                            or checkpoint_row["source_remote_mode"]
-                            in {"none", "endpoint"}
+                            endpoint_rotation
+                            or (
+                                checkpoint.reason == "needs_remote"
+                                and (same_base or description_resume)
+                                and remote_mode in {"none", "endpoint"}
+                                and checkpoint_row["source_remote_mode"]
+                                in {"unknown", "none", "endpoint"}
+                            )
                         )
                     )
                     if not exact_input and not remote_resume:
@@ -1786,7 +1803,7 @@ class SolverExchangeCoordinator:
                             and saved["input_sha256"] == challenge_input_sha256
                         )
                         saved_remote = bool(
-                            source and remote_resume and checkpoint and checkpoint.reason == "needs_remote"
+                            source and remote_resume and checkpoint
                             and checkpoint_row and checkpoint_row["input_sha256"] == saved["input_sha256"]
                             and saved["input_sha256"] == source["challenge_input_sha256"]
                             and (

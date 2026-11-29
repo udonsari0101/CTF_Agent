@@ -317,6 +317,8 @@ jobs:
         run: python .github/scripts/check_solver_progress_nudges.py
       - name: Check explicit offline continuation
         run: python .github/scripts/check_solver_no_remote_continue.py
+      - name: Check endpoint rotation continuation
+        run: python .github/scripts/check_solver_endpoint_rotation.py
       - name: Check flag handoff options
         run: python .github/scripts/check_submit_flag_sentinels.py
       - name: Check source-literal flag feedback
