@@ -125,6 +125,15 @@ MAX_TERMINAL_PROVIDER_SIGNAL_EVENTS = 32
 # completed tools and updated work notes; zero remains unlimited.
 MAX_SOLVE_NUDGES = _nonnegative_int_setting("CTF_SOLVER_MAX_NUDGES", 3)
 MAX_PROGRESS_NUDGES = _nonnegative_int_setting("CTF_SOLVER_PROGRESS_NUDGES", 2)
+WEB_ROUTE_MISS_ADVISORY = (
+    "The worker observed at least three recent shell results reporting HTTP 404 "
+    "or a missing route. Different guessed URL strings do not by themselves "
+    "establish a new hypothesis or progress. Compare the responses with a known "
+    "route and each other. If they are the same default route miss, stop this "
+    "route family; return to links, scripts, documented actions, or an observed "
+    "response difference. Do not request a new remote solely because guessed "
+    "routes are absent."
+)
 CODEX_ULTRA_MAX_SUBAGENTS = _nonnegative_int_setting("CTF_CODEX_ULTRA_MAX_SUBAGENTS", 2)
 if not 1 <= CODEX_ULTRA_MAX_SUBAGENTS <= 16:
     raise RuntimeError("CTF_CODEX_ULTRA_MAX_SUBAGENTS must be between 1 and 16")
@@ -3259,6 +3268,8 @@ class CodexAppServer:
         self._exec_create_failure_keys: set[tuple[object, object]] = set()
         self.exec_launch_probe: dict[str, dict[str, bool | str | None]] | None = None
         self._solve_repeat_observer = SolveRepeatObserver()
+        self._route_hint_ready = asyncio.Event()
+        self._route_hint_steer_attempted = False
         self.guidance_mailbox: GuidanceMailbox | None = None
         self.activity_reporter: Callable[..., Awaitable[None]] | None = None
         self.evidence_reporter: Callable[..., Awaitable[None]] | None = None
@@ -3310,6 +3321,13 @@ class CodexAppServer:
                     repeat_observer.started(activity_id, command)
                 elif phase == "completed":
                     repeat_observer.completed(activity_id, output, exit_code)
+                    route_hint_ready = getattr(self, "_route_hint_ready", None)
+                    if (
+                        route_hint_ready is not None
+                        and not getattr(self, "_route_hint_steer_attempted", False)
+                        and repeat_observer.has_route_hint()
+                    ):
+                        route_hint_ready.set()
         # This phase measures the first observable root tool result, not merely
         # a provider's completed marker. A silent command still has its exit
         # code; web/file completion markers without output do not qualify.
@@ -4563,6 +4581,8 @@ print(json.dumps(result,separators=(",",":")))
         self._last_turn_soft_outcome = None
         self._last_refresh_account_match = None
         self._deferred_guidance_ids.clear()
+        self._route_hint_steer_attempted = False
+        self._route_hint_ready.clear()
         thread_id = await self._thread(manifest)
         if cancelled.is_set():
             raise asyncio.CancelledError
@@ -4629,6 +4649,7 @@ print(json.dumps(result,separators=(",",":")))
             cancel_task = asyncio.create_task(cancelled.wait())
             reader_stopped_task = asyncio.create_task(self.reader_stopped.wait())
             flag_interrupt_task = asyncio.create_task(self._flag_interrupt_ready.wait())
+            route_hint_task = asyncio.create_task(self._route_hint_ready.wait())
             guidance_task = (
                 asyncio.create_task(
                     self.guidance_mailbox.next(
@@ -4644,6 +4665,7 @@ print(json.dumps(result,separators=(",",":")))
                 cancel_task,
                 reader_stopped_task,
                 flag_interrupt_task,
+                route_hint_task,
                 *((guidance_task,) if guidance_task is not None else ()),
             )
             done, pending = await asyncio.wait(
@@ -4716,6 +4738,39 @@ print(json.dumps(result,separators=(",",":")))
                         self.guidance_mailbox.release(guidance)
                         raise AppServerFailure({"code": "invalid_response"})
                     self.guidance_mailbox.delivered(guidance, "same_turn")
+                continue
+            if (
+                route_hint_task in done
+                and notification_task not in done
+                and reader_stopped_task not in done
+                and flag_interrupt_task not in done
+                and self.notifications.empty()
+                and not cancelled.is_set()
+                and not self._flag_interrupt_ready.is_set()
+            ):
+                # A long model turn can issue many shell calls before the
+                # next-turn nudge. Steer once in this exact turn, while keeping
+                # the observer hint for the next turn if steering is rejected.
+                self._route_hint_ready.clear()
+                self._route_hint_steer_attempted = True
+                observer = self._solve_repeat_observer
+                if observer.has_route_hint():
+                    try:
+                        steered = await self.request(
+                            "turn/steer",
+                            {
+                                "threadId": thread_id,
+                                "expectedTurnId": self.turn_id,
+                                "input": [{"type": "text", "text": WEB_ROUTE_MISS_ADVISORY}],
+                                "clientUserMessageId": secrets.token_hex(16),
+                            },
+                            timeout=10,
+                        )
+                    except (AppServerFailure, TimeoutError):
+                        pass
+                    else:
+                        if steered.get("turnId") == self.turn_id:
+                            observer.take_route_hint()
                 continue
             # A final notification and stdout EOF can race. Drain the queued
             # notification first; on the next iteration an empty, closed
@@ -5283,15 +5338,7 @@ is a fresh isolated job; do not repeat completed work.
                     "remote unavailability or a missing input from repetition alone."
                 )
             if current_attempt > 0 and repeat_observer is not None and repeat_observer.take_route_hint():
-                prompt += (
-                    "\n\nThe worker observed at least three recent shell results reporting "
-                    "HTTP 404 or a missing route. Different guessed URL strings do not "
-                    "by themselves establish a new hypothesis or progress. Compare the "
-                    "responses with a known route and each other. If they are the same "
-                    "default route miss, stop this route family; return to links, scripts, "
-                    "documented actions, or an observed response difference. Do not "
-                    "request a new remote solely because guessed routes are absent."
-                )
+                prompt += "\n\n" + WEB_ROUTE_MISS_ADVISORY
             recovery_prompt = ""
             try:
                 result = await self._turn(

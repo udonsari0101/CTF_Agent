@@ -1,7 +1,8 @@
 """Bounded, private observation of repeated root shell results during a solve.
 
 No command, output, or stable digest leaves this object. A repeated result is
-only a prompt for re-evaluation on the next provider turn, never a stop rule.
+only an advisory for re-evaluation in the active or next provider turn,
+never a stop rule.
 """
 
 from __future__ import annotations
@@ -69,6 +70,13 @@ class SolveRepeatObserver:
         pending = self._route_hint_pending
         self._route_hint_pending = False
         return pending
+
+    def has_route_hint(self) -> bool:
+        """Allow the active turn to deliver the advisory without consuming it.
+
+        A failed or unsupported steer leaves the hint for the next turn.
+        """
+        return self._route_hint_pending
 
     def _digest(self, value: bytes) -> bytes:
         return hashlib.blake2s(value, key=self._key, digest_size=16).digest()
