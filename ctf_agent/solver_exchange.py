@@ -3933,7 +3933,9 @@ class SolverExchangeCoordinator:
                 (source_id, job["owner_user_id"], job["workspace_id"], job["challenge_id"]),
             ).fetchone()
             description_resume = bool(
-                source and checkpoint and checkpoint.reason == "needs_remote"
+                source and checkpoint and checkpoint.reason in {
+                    "needs_remote", "cancelled", "timeout", "provider_failure", "turn_limit",
+                }
                 and source["challenge_base_sha256"] != job["challenge_base_sha256"]
                 and _remote_description_resume(
                     db, source, job["owner_user_id"], job["workspace_id"],
@@ -3944,14 +3946,24 @@ class SolverExchangeCoordinator:
             return None
         exact_input = saved["input_sha256"] == job["challenge_input_sha256"]
         if not exact_input:
-            if not (
+            needs_remote_update = bool(
                 checkpoint and checkpoint.reason == "needs_remote"
+                and source["remote_mode"] in {"unknown", "none", "endpoint"}
+                and job["remote_mode"] in {"none", "endpoint"}
+            )
+            endpoint_rotation = bool(
+                checkpoint and checkpoint.reason in {
+                    "cancelled", "timeout", "provider_failure", "turn_limit",
+                }
+                and source["remote_mode"] == "endpoint"
+                and job["remote_mode"] == "endpoint"
+            )
+            if not (
+                (needs_remote_update or endpoint_rotation)
                 and (
                     source["challenge_base_sha256"] == job["challenge_base_sha256"]
                     or description_resume
                 )
-                and source["remote_mode"] in {"unknown", "none", "endpoint"}
-                and job["remote_mode"] in {"none", "endpoint"}
                 and job["continuation_mode"] in {"workspace", "session"}
             ):
                 return None
