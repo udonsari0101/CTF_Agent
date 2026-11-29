@@ -16,7 +16,7 @@ import secrets
 class SolveRepeatObserver:
     def __init__(self) -> None:
         self._key = secrets.token_bytes(32)
-        self._pending: dict[str, bytes] = {}
+        self._pending: dict[str, tuple[bytes, bool]] = {}
         self._recent: deque[tuple[bytes, bytes]] = deque(maxlen=6)
         self._recent_route_misses: deque[int] = deque(maxlen=6)
         self._hint_pending = False
@@ -30,12 +30,16 @@ class SolveRepeatObserver:
             return
         if len(self._pending) >= 128:
             self._pending.clear()
-        self._pending[activity_id] = self._digest(data)
+        # Browser network logs can include automatic favicon and asset 404s.
+        # Keep only a boolean so the observer never retains the command text.
+        browser_observation = "ctf-browser-act" in command or "ctf-browser " in command
+        self._pending[activity_id] = (self._digest(data), browser_observation)
 
     def completed(self, activity_id: str | None, output: object, exit_code: object) -> None:
-        command = self._pending.pop(activity_id, None) if isinstance(activity_id, str) else None
-        if command is None or not isinstance(output, str):
+        pending = self._pending.pop(activity_id, None) if isinstance(activity_id, str) else None
+        if pending is None or not isinstance(output, str):
             return
+        command, browser_observation = pending
         data = output.encode("utf-8", errors="replace")
         if not data or len(data) > 1024 * 1024:
             return
@@ -48,7 +52,9 @@ class SolveRepeatObserver:
         # A different guessed URL changes both the command and its printed
         # output, although a framework's default 404 answers the same question.
         # Keep only bounded counts; never retain routes or response bodies.
-        route_misses = sum(
+        # A browser trace is evidence about the page, not a batch of guessed
+        # URLs.  Leave its asset misses out of the route-enumeration advisory.
+        route_misses = 0 if browser_observation else sum(
             bool(re.search(r"\b404\b", line))
             and bool(re.search(
                 r"(?:not found|no route|unknown endpoint|cannot (?:get|post)|text/html)",
