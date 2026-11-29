@@ -1,6 +1,6 @@
 # Skill Module: web (web exploitation)
 
-In the first few minutes with supplied source, make a compact path map: attacker-controlled input, route or handler, guard, stateful browser or backend consumer, and possible path to the Flag. Rank two plausible paths by the cheapest test that could disprove each. A challenge title or dependency name is a clue, not evidence of a library bug. Read dependency internals only when the path map makes it the shortest supported test.
+In the first few minutes with supplied source, make a compact path map: attacker-controlled input, route or handler, guard, stateful browser or backend consumer, and possible path to the Flag. Rank two plausible paths by the cheapest test that could disprove each. Map official hints to observed features or mark them unconnected; after a failed path, revisit untested leads without treating hints as proof. A challenge title or dependency name is a clue, not evidence of a library bug. Read dependency internals only when the path map makes it the shortest supported test.
 
 Start with the supplied goal and a normal control request. When source is available, trace the user-controlled input through the reachable route to the relevant sink; compare neighboring handlers where useful. Do not assume there is exactly one vulnerable handler or that every challenge uses a framework deviation. The optional reference recipes are choices, not a sequence to exhaust. base.md owns the solve loop, submission/POISON, belief≠proof, local→remote/PoW, and the `notes/` model.
 
