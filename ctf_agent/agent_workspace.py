@@ -362,6 +362,7 @@ def prepare_agent_workspace(
     categories = normalize_categories(category)
     for item in CATEGORIES:
         _write_readonly(skills / f"{item}.md", _asset_text("prompts", f"skill_{item}.md"))
+    _write_readonly(skills / "web_reference.md", _asset_text("prompts", "skill_web_reference.md"))
     _write_readonly(skills / "remote_only.md", _asset_text("prompts", "remote_only.md"))
 
     brief = challenge_dir / "chal_desc.md"
