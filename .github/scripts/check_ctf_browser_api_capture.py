@@ -102,6 +102,20 @@ class ApiCaptureTests(unittest.TestCase):
         del request.frame
         self.assertNotIn("frame_url_at_request", browser._request_event(request))
 
+    def test_network_url_id_distinguishes_encoded_cache_keys_without_query_leak(self) -> None:
+        response = Response(b"ok")
+        response.url = "https://target.test/preview?text=a%20b"
+        first = Request(response, url=response.url)
+        response.request = first
+        second = Request(response, url="https://target.test/preview?text=a+b")
+        first_event = browser._request_event(first)
+        second_event = browser._request_event(second)
+        self.assertEqual(first_event["url"], second_event["url"])
+        self.assertNotEqual(first_event["url_id"], second_event["url_id"])
+        self.assertEqual(first_event["url_id"], browser._response_event(response)["url_id"])
+        self.assertNotIn("a%20b", str(first_event))
+        self.assertNotIn("a+b", str(second_event))
+
     def test_wait_accepts_short_ms_field_used_by_browser_steps(self) -> None:
         class Page:
             def __init__(self) -> None:
