@@ -726,6 +726,38 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertEqual(self.progress_codes.count("reasoning_escalated"), 1)
         self.assertNotIn("MAX_REQUIRED", (self.challenge / "notes" / "NEXT.md").read_text())
 
+    def test_long_valid_next_note_does_not_break_max_request(self) -> None:
+        @dataclass(frozen=True)
+        class Manifest:
+            configuration: ModelConfiguration
+            remote_mode: str = "none"
+            remote: str = ""
+            retry_checkpoint: object = None
+            max_reasoning_available: bool = True
+            ultra_escalation_mode: str = "off"
+
+        self.manifest = Manifest(ModelConfiguration("codex", "gpt-6-sol", "high"))
+        efforts: list[str] = []
+
+        async def turn(manifest, _prompt, _schema, _cancelled, _progress):
+            efforts.append(manifest.configuration.reasoning_effort)
+            if len(efforts) == 1:
+                self.driver._solve_tool_count += 1
+                (self.challenge / "notes" / "NEXT.md").write_text(
+                    ("Verified negative control and next experiment.\n" * 500)
+                    + "MAX_REQUIRED\n",
+                    encoding="utf-8",
+                )
+                return {}
+            return {"flag": "CTF{verified}"}
+
+        result, error = self._run(turn)
+        self.assertIsNone(error)
+        self.assertEqual(result["flag"], "CTF{verified}")
+        self.assertEqual(efforts, ["high", "max"])
+        self.assertEqual(self.progress_codes.count("reasoning_escalated"), 1)
+        self.assertNotIn("MAX_REQUIRED", (self.challenge / "notes" / "NEXT.md").read_text())
+
     def test_claude_counts_only_paired_root_tool_results(self) -> None:
         async def run() -> int:
             configuration = SimpleNamespace(
