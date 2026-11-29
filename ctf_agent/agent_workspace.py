@@ -72,7 +72,9 @@ INITIAL_GOAL = (
     "solver.py; if a direct artifact or command yields the genuine flag, record "
     "its extraction without making an unnecessary script. On failure, test a "
     "different hypothesis rather than repeating an unchanged experiment. "
-    "Write notes/{ANALYSIS,VULN,NEXT}.md at each cycle end, and keep scratch "
+    "Update notes/{ANALYSIS,VULN,NEXT}.md when evidence changes, at an "
+    "8-10 minute review during long work, and before ending a turn; do not "
+    "spend a tool call rewriting notes after every small probe. Keep scratch "
     "in tmp/. Verify the genuine flag from the brief, supplied artifacts, and "
     "observed target behavior; a local value may be genuine or a placeholder. "
     "When a remote endpoint exists, a flag literal in the supplied files is "
@@ -319,7 +321,7 @@ def assemble_manual(
             "- Interactive tools: keep a debugger, REPL, or network session alive across probes when state matters. Use the CLI's persistent terminal if available; otherwise use a job-local tmux socket under `tmp/`, then capture only the relevant pane lines. Do not reconnect and lose state between every step.",
             "- Before an exploratory command that may run for minutes (large scans, emulation, search, cracking, or bulk extraction), define what result would change the next step and how progress will be checked. Run it so output and partial results survive interruption; if it makes no observable progress, inspect or stop that attempt and try a distinct hypothesis. Do not interrupt a necessary long operation solely because it is slow.",
             "- Raw uploads remain unchanged under `attachments/`; safely prepared archive contents are under `extracted/` and listed in `../chal_desc.md`.",
-            "- Write `notes/ANALYSIS.md`, `notes/VULN.md`, and `notes/NEXT.md` at the end of each solve cycle.",
+            "- Update `notes/ANALYSIS.md`, `notes/VULN.md`, and `notes/NEXT.md` after a material observation or falsified path, at the 8-10 minute review during long work, and before ending a turn. Batch small negative probes into one checkpoint; do not rewrite notes after every request.",
             "- In `notes/NEXT.md`, separate observed facts, untested hypotheses, and ruled-out hypotheses. Record the exact control and changed input for each decisive experiment; an error or timeout alone does not rule out a candidate.",
             "- After proving a useful primitive, map the remaining links to the flag and test the nearest missing link first. Derive bounded candidate probes from observed interfaces, files, formats, and behavior; a short list of guessed names is not evidence that no implementation exists.",
             "- For stateful remote services, keep control requests in independent test identities or sessions. If concurrency is not the hypothesis under test, avoid overlapping requests that share state; if it is, record the baseline and concurrent result separately. Before declaring the service unavailable, compare a normal control request and a fresh session with bounded retries.",
