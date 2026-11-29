@@ -96,6 +96,19 @@ class ProgressNudgeTests(unittest.TestCase):
             observer.completed(activity_id, "status=404 custom application state", 0)
         self.assertFalse(observer.take_route_hint())
 
+    def test_browser_asset_404s_do_not_trigger_route_probe_advice(self) -> None:
+        observer = SolveRepeatObserver()
+        for index in range(3):
+            activity_id = f"browser-{index}"
+            observer.started(activity_id, "ctf-browser-act --steps tmp/flow.json https://example.invalid/")
+            observer.completed(
+                activity_id,
+                '{"url":"https://example.invalid/favicon.ico","status":404,'
+                '"body":"404 Not Found","content_type":"text/html"}',
+                0,
+            )
+        self.assertFalse(observer.take_route_hint())
+
     def test_one_bounded_batch_of_missing_html_routes_is_visible(self) -> None:
         observer = SolveRepeatObserver()
         observer.started("batch", "python tmp/check_routes.py")
