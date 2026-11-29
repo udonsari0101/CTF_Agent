@@ -65,9 +65,70 @@ _SOLVER_ALERT_REASONS = {
     "writeup_source_changed": "보완 중 원본 write-up 또는 Flag가 변경됐습니다. 최신 내용을 확인한 뒤 다시 요청하세요.",
     "writeup_refinement_flag_event": "write-up 보완 결과가 Flag 변경을 포함해 폐기됐습니다. 기존 Flag와 write-up은 유지됩니다.",
 }
+_SOLVER_ALERT_REASONS.update({
+    "premature_progress_response": "풀이 시도를 마쳤지만 검증된 Flag를 제출하지 못했습니다. 기록을 확인하고 이어서 풀 수 있습니다.",
+    "invalid_flag_candidate": "에이전트가 제출한 값이 유효한 Flag로 확인되지 않았습니다. 풀이 기록을 검토하세요.",
+    "flag_handoff_mismatch": "제출한 Flag와 에이전트의 최종 응답이 일치하지 않습니다. 풀이 기록을 검토하세요.",
+    "unverified_flag_handoff": "Flag의 출처를 검증하지 못했습니다. 풀이 기록을 검토하세요.",
+    "unverified_source_flag": "이전 풀이의 Flag를 검증하지 못했습니다. 풀이 기록을 검토하세요.",
+})
 _SYSTEM_CANCEL_ALERT_CODES = frozenset(
     {"writeup_style_invalid", "writeup_source_changed", "writeup_refinement_flag_event"}
 )
+_UNSOLVED_ALERT_CODES = frozenset({"flag_not_submitted", "premature_progress_response"})
+_FLAG_VALIDATION_ALERT_CODES = frozenset({
+    "invalid_flag_candidate", "flag_handoff_mismatch", "unverified_flag_handoff",
+    "unverified_source_flag",
+})
+_ACCOUNT_LIMIT_ALERT_CODES = frozenset({
+    "usage_limit_exceeded", "session_budget_exceeded", "rate_limit_exceeded",
+    "quota_exceeded", "billing_required",
+})
+_ACCOUNT_CONFIGURATION_ALERT_CODES = frozenset({
+    "auth_required", "account_workspace_mismatch", "daybreak_route_rejected",
+    "access_denied", "model_unavailable", "provider_request_rejected",
+})
+_PROVIDER_ALERT_CODES = frozenset({
+    "provider_unavailable", "policy_security", "provider_tools_unavailable",
+    "context_limit",
+})
+_RUNTIME_ALERT_CODES = frozenset({
+    "invalid_runtime", "codex_runtime_unavailable", "remote_resolution_failed",
+    "timeout",
+})
+_KNOWN_SOLVER_ALERT_CODES = frozenset(_SOLVER_ALERT_REASONS).union(
+    _UNSOLVED_ALERT_CODES, _FLAG_VALIDATION_ALERT_CODES, _SYSTEM_CANCEL_ALERT_CODES,
+    _ACCOUNT_LIMIT_ALERT_CODES, _ACCOUNT_CONFIGURATION_ALERT_CODES,
+    _PROVIDER_ALERT_CODES, _RUNTIME_ALERT_CODES,
+)
+
+
+def _solver_alert_title(status: str, code: str, ultra_mode: str | None) -> str:
+    """Name the terminal cause, not the broad database status."""
+
+    if code == "ultra_escalation_requested":
+        return "Ultra 자동 전환 요청" if ultra_mode == "auto" else "Ultra 전환 승인 필요"
+    if code in _UNSOLVED_ALERT_CODES:
+        return "풀이 실패"
+    if code in _FLAG_VALIDATION_ALERT_CODES:
+        return "Flag 검증 실패"
+    if code in _SYSTEM_CANCEL_ALERT_CODES:
+        return "Write-up 처리 실패"
+    if code in _ACCOUNT_LIMIT_ALERT_CODES:
+        return "계정 사용량 확인 필요"
+    if code in _ACCOUNT_CONFIGURATION_ALERT_CODES:
+        return "계정·모델 설정 확인 필요"
+    if code in _PROVIDER_ALERT_CODES:
+        return "공급자 오류"
+    if code in _RUNTIME_ALERT_CODES:
+        return "실행 환경 오류"
+    return {
+        "needs_input": "추가 입력 필요",
+        "refused": "풀이 실행 거부",
+        "failed": "풀이 실행 오류",
+    }.get(status, "풀이 상태 확인 필요")
+
+
 _SOLVER_ALERT_FALLBACK = {
     "needs_input": "추가 입력이 필요합니다. 문제 화면에서 필요한 정보를 보완한 뒤 다시 시작하세요.",
     "refused": "현재 설정으로 풀이를 시작할 수 없습니다. 문제와 계정 설정을 확인하세요.",
@@ -705,7 +766,7 @@ class TelegramService:
         except (ValueError, TypeError):
             value = None
         code = value.get("code") if isinstance(value, dict) else None
-        return code if code in _SOLVER_ALERT_REASONS else f"status_{status}"
+        return code if code in _KNOWN_SOLVER_ALERT_CODES else f"status_{status}"
 
     @staticmethod
     def _solver_alert_key(job_id: str, status: str) -> str:
@@ -1284,14 +1345,8 @@ class TelegramService:
                 ])
         else:
             status = row.get("solver_status")
-            title = {
-                "needs_input": "추가 입력 필요",
-                "refused": "풀이 실행 거부",
-                "failed": "풀이 실패",
-            }.get(status, "풀이 상태 확인 필요")
             code = row.get("solver_error_code")
-            if code == "ultra_escalation_requested":
-                title = "Ultra 자동 전환 요청" if row.get("solver_ultra_mode") == "auto" else "Ultra 전환 승인 필요"
+            title = _solver_alert_title(status, code, row.get("solver_ultra_mode"))
             reason = _SOLVER_ALERT_REASONS.get(code, _SOLVER_ALERT_FALLBACK.get(status, "문제 화면에서 상태를 확인하세요."))
             if code == "ultra_escalation_requested" and row.get("solver_ultra_mode") == "auto":
                 reason = "기록된 분석을 보존하고 Codex Ultra 자동 전환을 시도합니다. 시작되지 않으면 문제 화면에서 직접 승인하세요."

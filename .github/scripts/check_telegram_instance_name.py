@@ -102,6 +102,34 @@ class TelegramInstanceNameTests(unittest.TestCase):
         self.assertEqual(kwargs["token"], "test-bot-token")
         self.assertIsNotNone(self.service.settings_for("owner-a")["last_success_at"])
 
+    def test_solver_alert_names_the_actual_outcome(self) -> None:
+        base = {
+            "event_type": "solver_alert", "instance_name": "Local", "chat_id": 123,
+            "workspace_id": "w", "challenge_id": "c", "workspace_name": "Demo",
+            "challenge_name": "Question", "created_at": "2026-11-03",
+            "solver_provider": None,
+        }
+        cases = (
+            ("refused", "flag_not_submitted", "풀이 실패"),
+            ("refused", "premature_progress_response", "풀이 실패"),
+            ("refused", "invalid_flag_candidate", "Flag 검증 실패"),
+            ("refused", "usage_limit_exceeded", "계정 사용량 확인 필요"),
+            ("refused", "invalid_runtime", "실행 환경 오류"),
+            ("refused", "status_refused", "풀이 실행 거부"),
+            ("needs_input", "remote_input_required", "추가 입력 필요"),
+            ("failed", "status_failed", "풀이 실행 오류"),
+        )
+        for status, code, title in cases:
+            with self.subTest(status=status, code=code):
+                _, payload = self.service._notification({
+                    **base, "solver_status": status, "solver_error_code": code,
+                })
+                self.assertIn(f"<b>{title}</b>", payload["text"])
+        self.assertEqual(
+            self.service._solver_alert_code('{"code":"invalid_flag_candidate"}', "refused"),
+            "invalid_flag_candidate",
+        )
+
     def test_test_alert_requires_link_and_reports_api_failure(self) -> None:
         with self.assertRaises(HTTPException) as unlinked:
             asyncio.run(self.service.send_test("owner-b"))
