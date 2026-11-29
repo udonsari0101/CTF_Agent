@@ -75,11 +75,15 @@ _SOLVER_ALERT_REASONS.update({
 _SYSTEM_CANCEL_ALERT_CODES = frozenset(
     {"writeup_style_invalid", "writeup_source_changed", "writeup_refinement_flag_event"}
 )
+_WRITEUP_ALERT_CODES = _SYSTEM_CANCEL_ALERT_CODES.union({
+    "invalid_writeup_refinement_context", "unexpected_writeup_tool", "writeup_output_invalid",
+})
 _UNSOLVED_ALERT_CODES = frozenset({"flag_not_submitted", "premature_progress_response"})
 _FLAG_VALIDATION_ALERT_CODES = frozenset({
     "invalid_flag_candidate", "flag_handoff_mismatch", "unverified_flag_handoff",
     "unverified_source_flag",
 })
+_FLAG_HANDOFF_ALERT_CODES = frozenset({"flag_interrupt_failed", "flag_watcher_stopped"})
 _ACCOUNT_LIMIT_ALERT_CODES = frozenset({
     "usage_limit_exceeded", "session_budget_exceeded", "rate_limit_exceeded",
     "quota_exceeded", "billing_required",
@@ -87,19 +91,48 @@ _ACCOUNT_LIMIT_ALERT_CODES = frozenset({
 _ACCOUNT_CONFIGURATION_ALERT_CODES = frozenset({
     "auth_required", "account_workspace_mismatch", "daybreak_route_rejected",
     "access_denied", "model_unavailable", "provider_request_rejected",
+    "auth_cleanup_failed", "auth_integrity_failed", "credential_required",
+    "external_auth_failed", "external_auth_unsupported", "invalid_auth_permissions",
+    "invalid_auth_stage", "invalid_manifest", "model_mismatch",
+    "provider_not_supported", "reasoning_mismatch",
 })
 _PROVIDER_ALERT_CODES = frozenset({
     "provider_unavailable", "policy_security", "provider_tools_unavailable",
-    "context_limit",
+    "context_limit", "provider_event_overflow", "provider_session_mismatch",
 })
+_MODEL_OUTPUT_ALERT_CODES = frozenset({
+    "invalid_followup_response", "invalid_solver_output", "provider_prompt_too_large",
+    "provider_response_too_large",
+})
+_REMOTE_REQUEST_ALERT_CODES = frozenset({
+    "remote_input_required", "invalid_remote_request", "unsupported_remote_request",
+})
+_TOOL_POLICY_ALERT_CODES = frozenset({
+    "invalid_retry_checkpoint", "tool_policy_mismatch", "unexpected_multi_agent_tool",
+    "unexpected_remote_tool",
+})
+_CHALLENGE_FILE_ALERT_CODES = frozenset({"invalid_challenge_stage", "too_many_challenge_files"})
 _RUNTIME_ALERT_CODES = frozenset({
-    "invalid_runtime", "codex_runtime_unavailable", "remote_resolution_failed",
-    "timeout",
+    "invalid_runtime", "codex_runtime_unavailable", "codex_attestation_unavailable",
+    "remote_resolution_failed", "timeout", "archive_sandbox_canary_failed",
+    "claude_missing", "claude_runtime_unavailable", "claude_start_failed",
+    "claude_version_mismatch", "codex_missing", "codex_start_failed",
+    "codex_version_mismatch", "input_canary_cleanup_failed",
+    "input_canary_prepare_failed", "invalid_control_file",
+    "invalid_exchange_inventory", "invalid_guidance_delivery",
+    "invalid_guidance_file", "invalid_guidance_path", "invalid_runtime_path",
+    "invalid_runtime_version", "invalid_worker_events", "invalid_worker_state",
+    "missing_control_file", "pid_isolation_unavailable", "process_cleanup_failed",
+    "process_hardening_failed", "residual_processes", "runtime_integrity_failed",
+    "sandbox_canary_failed", "scratch_cleanup_failed", "scratch_isolation_failed",
+    "workspace_prepare_failed",
 })
 _KNOWN_SOLVER_ALERT_CODES = frozenset(_SOLVER_ALERT_REASONS).union(
-    _UNSOLVED_ALERT_CODES, _FLAG_VALIDATION_ALERT_CODES, _SYSTEM_CANCEL_ALERT_CODES,
+    _UNSOLVED_ALERT_CODES, _FLAG_VALIDATION_ALERT_CODES, _WRITEUP_ALERT_CODES,
     _ACCOUNT_LIMIT_ALERT_CODES, _ACCOUNT_CONFIGURATION_ALERT_CODES,
-    _PROVIDER_ALERT_CODES, _RUNTIME_ALERT_CODES,
+    _PROVIDER_ALERT_CODES, _RUNTIME_ALERT_CODES, _FLAG_HANDOFF_ALERT_CODES,
+    _MODEL_OUTPUT_ALERT_CODES, _REMOTE_REQUEST_ALERT_CODES, _TOOL_POLICY_ALERT_CODES,
+    _CHALLENGE_FILE_ALERT_CODES,
 )
 
 
@@ -112,7 +145,9 @@ def _solver_alert_title(status: str, code: str, ultra_mode: str | None) -> str:
         return "풀이 실패"
     if code in _FLAG_VALIDATION_ALERT_CODES:
         return "Flag 검증 실패"
-    if code in _SYSTEM_CANCEL_ALERT_CODES:
+    if code in _FLAG_HANDOFF_ALERT_CODES:
+        return "Flag 처리 오류"
+    if code in _WRITEUP_ALERT_CODES:
         return "Write-up 처리 실패"
     if code in _ACCOUNT_LIMIT_ALERT_CODES:
         return "계정 사용량 확인 필요"
@@ -120,20 +155,52 @@ def _solver_alert_title(status: str, code: str, ultra_mode: str | None) -> str:
         return "계정·모델 설정 확인 필요"
     if code in _PROVIDER_ALERT_CODES:
         return "공급자 오류"
+    if code in _MODEL_OUTPUT_ALERT_CODES:
+        return "모델 출력 오류"
+    if code in _REMOTE_REQUEST_ALERT_CODES:
+        return "추가 입력 필요" if code == "remote_input_required" else "원격 정보 요청 오류"
+    if code in _TOOL_POLICY_ALERT_CODES:
+        return "도구 사용 제한"
+    if code in _CHALLENGE_FILE_ALERT_CODES:
+        return "문제 파일 처리 오류"
     if code in _RUNTIME_ALERT_CODES:
         return "실행 환경 오류"
     return {
         "needs_input": "추가 입력 필요",
-        "refused": "풀이 실행 거부",
+        "refused": "풀이 중단",
         "failed": "풀이 실행 오류",
     }.get(status, "풀이 상태 확인 필요")
 
 
 _SOLVER_ALERT_FALLBACK = {
     "needs_input": "추가 입력이 필요합니다. 문제 화면에서 필요한 정보를 보완한 뒤 다시 시작하세요.",
-    "refused": "현재 설정으로 풀이를 시작할 수 없습니다. 문제와 계정 설정을 확인하세요.",
+    "refused": "풀이를 이어갈 수 없어 중단됐습니다. 문제 화면에서 원인을 확인하세요.",
     "failed": "풀이를 완료하지 못했습니다. 문제 화면에서 상태를 확인한 뒤 다시 시도하세요.",
 }
+
+
+def _solver_alert_reason(status: str, code: str) -> str:
+    if code in _SOLVER_ALERT_REASONS:
+        return _SOLVER_ALERT_REASONS[code]
+    if code in _FLAG_HANDOFF_ALERT_CODES:
+        return "Flag 전달 중 오류가 발생했습니다. 풀이 기록을 확인하고 이어서 풀 수 있습니다."
+    if code in _WRITEUP_ALERT_CODES:
+        return "Write-up 처리 중 오류가 발생했습니다. 기존 풀이 기록을 확인하세요."
+    if code in _ACCOUNT_CONFIGURATION_ALERT_CODES:
+        return "계정 인증 또는 선택한 모델 설정을 확인하세요."
+    if code in _PROVIDER_ALERT_CODES:
+        return "모델 공급자의 응답이나 세션 상태를 확인한 뒤 다시 시도하세요."
+    if code in _MODEL_OUTPUT_ALERT_CODES:
+        return "모델 응답을 처리하지 못했습니다. 기록을 확인한 뒤 다시 시도하세요."
+    if code in _REMOTE_REQUEST_ALERT_CODES:
+        return "원격 정보 요청을 확인하지 못했습니다. 문제에 저장된 접속 정보와 풀이 기록을 확인하세요."
+    if code in _TOOL_POLICY_ALERT_CODES:
+        return "풀이 도구 사용이 제한됐습니다. 문제 화면에서 오류를 확인하세요."
+    if code in _CHALLENGE_FILE_ALERT_CODES:
+        return "문제 파일을 처리하지 못했습니다. 첨부 파일과 저장 공간을 확인하세요."
+    if code in _RUNTIME_ALERT_CODES:
+        return "풀이 실행 환경에서 오류가 발생했습니다. 에이전트 상태와 풀이 기록을 확인하세요."
+    return _SOLVER_ALERT_FALLBACK.get(status, "문제 화면에서 상태를 확인하세요.")
 _OUTBOX_TABLE_SQL = """
 CREATE TABLE notification_outbox (
     id TEXT PRIMARY KEY,
@@ -1347,7 +1414,7 @@ class TelegramService:
             status = row.get("solver_status")
             code = row.get("solver_error_code")
             title = _solver_alert_title(status, code, row.get("solver_ultra_mode"))
-            reason = _SOLVER_ALERT_REASONS.get(code, _SOLVER_ALERT_FALLBACK.get(status, "문제 화면에서 상태를 확인하세요."))
+            reason = _solver_alert_reason(status, code)
             if code == "ultra_escalation_requested" and row.get("solver_ultra_mode") == "auto":
                 reason = "기록된 분석을 보존하고 Codex Ultra 자동 전환을 시도합니다. 시작되지 않으면 문제 화면에서 직접 승인하세요."
             text = (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import sqlite3
 import sys
@@ -17,7 +18,9 @@ from fastapi import FastAPI, HTTPException
 ROOT = Path(__file__).resolve().parents[2] if ".github" in Path(__file__).parts else Path.cwd()
 sys.path.insert(0, str(ROOT))
 
-from ctf_agent.telegram import TelegramAPIError, register_telegram  # noqa: E402
+from ctf_agent.telegram import (  # noqa: E402
+    TelegramAPIError, _KNOWN_SOLVER_ALERT_CODES, register_telegram,
+)
 
 
 class TelegramInstanceNameTests(unittest.TestCase):
@@ -113,9 +116,17 @@ class TelegramInstanceNameTests(unittest.TestCase):
             ("refused", "flag_not_submitted", "풀이 실패"),
             ("refused", "premature_progress_response", "풀이 실패"),
             ("refused", "invalid_flag_candidate", "Flag 검증 실패"),
+            ("refused", "flag_watcher_stopped", "Flag 처리 오류"),
             ("refused", "usage_limit_exceeded", "계정 사용량 확인 필요"),
+            ("refused", "credential_required", "계정·모델 설정 확인 필요"),
+            ("refused", "provider_event_overflow", "공급자 오류"),
+            ("refused", "invalid_solver_output", "모델 출력 오류"),
+            ("refused", "unsupported_remote_request", "원격 정보 요청 오류"),
+            ("refused", "unexpected_remote_tool", "도구 사용 제한"),
+            ("refused", "too_many_challenge_files", "문제 파일 처리 오류"),
             ("refused", "invalid_runtime", "실행 환경 오류"),
-            ("refused", "status_refused", "풀이 실행 거부"),
+            ("refused", "invalid_exchange_inventory", "실행 환경 오류"),
+            ("refused", "status_refused", "풀이 중단"),
             ("needs_input", "remote_input_required", "추가 입력 필요"),
             ("failed", "status_failed", "풀이 실행 오류"),
         )
@@ -127,10 +138,27 @@ class TelegramInstanceNameTests(unittest.TestCase):
                 self.assertIn(f"<b>{title}</b>", payload["text"])
                 if code == "flag_not_submitted":
                     self.assertIn("이어서 풀 수 있습니다", payload["text"])
+                if code == "status_refused":
+                    self.assertNotIn("풀이 실행 거부", payload["text"])
         self.assertEqual(
             self.service._solver_alert_code('{"code":"invalid_flag_candidate"}', "refused"),
             "invalid_flag_candidate",
         )
+
+    def test_worker_refusal_codes_have_named_alert_categories(self) -> None:
+        source = (ROOT / "ctf_agent" / "solver_worker.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        literal_codes = {
+            node.args[0].value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "WorkerRefusal"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        }
+        self.assertEqual(literal_codes - _KNOWN_SOLVER_ALERT_CODES, set())
 
     def test_test_alert_requires_link_and_reports_api_failure(self) -> None:
         with self.assertRaises(HTTPException) as unlinked:
