@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -32,6 +34,9 @@ from ctf_agent.solver_exchange import (  # noqa: E402
     SCHEMA as SOLVER_SCHEMA,
     SolverExchangeCoordinator,
     _activity_checkpoint_summary,
+    _additional_remote_details_appended,
+    _json_bytes,
+    _remote_description_resume,
     _related_evidence_context,
 )
 from ctf_agent.solver_worker import (  # noqa: E402
@@ -46,6 +51,34 @@ SESSION_ID = "12345678-1234-1234-1234-123456789abc"
 
 
 class ContinuationContractTests(unittest.TestCase):
+    def test_added_companion_service_port_preserves_remote_session(self) -> None:
+        original = "Find a way through DreamFlow and read the flag."
+        added = (
+            "\n\nVM exposes three public ports:\n"
+            "- DreamDesk: http://host3.dreamhack.games:23299/\n"
+            "- DreamGate: http://host3.dreamhack.games:10258/\n"
+            "- DreamWeave: http://host3.dreamhack.games:24339/"
+        )
+        self.assertTrue(_additional_remote_details_appended(original, original + added))
+        self.assertFalse(_additional_remote_details_appended(original, original + "\n\nTry something else."))
+        self.assertFalse(_additional_remote_details_appended(original, "Different problem" + added))
+        payload = {
+            "name": "DreamFlow", "category": "web", "description": original + added,
+            "flag_format": "Layer7{...}", "attachments": [],
+            "remote": "http://host3.dreamhack.games:24339/", "remote_mode": "endpoint",
+        }
+        current_base = {key: value for key, value in payload.items() if key not in {"remote", "remote_mode"}}
+        old_base = {**current_base, "description": original}
+        source = {
+            "challenge_description": original,
+            "challenge_base_sha256": hashlib.sha256(_json_bytes(old_base)).hexdigest(),
+        }
+        with patch("ctf_agent.solver_exchange._challenge_input_payload", return_value=payload):
+            self.assertTrue(_remote_description_resume(
+                None, source, "owner", "workspace", "challenge",
+                hashlib.sha256(_json_bytes(current_base)).hexdigest(),
+            ))
+
     def test_progress_only_detection_preserves_observed_facts(self) -> None:
         # Claude's structured private_notes pass through this detector.  A
         # false positive clears the notes before a later retry can inherit them.
