@@ -106,6 +106,68 @@ class ProgressNudgeTests(unittest.TestCase):
         )
         self.assertTrue(observer.take_route_hint())
 
+    def test_missing_route_hint_steers_a_long_codex_turn_once(self) -> None:
+        async def run(reject_steer: bool) -> None:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+            driver._thread = AsyncMock(return_value="thread-1")
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            steers: list[dict[str, object]] = []
+
+            async def report_progress(_code: str) -> None:
+                pass
+
+            async def feed_route_misses() -> None:
+                await asyncio.sleep(0.01)
+                for index in range(3):
+                    activity_id = f"route-{index}"
+                    await driver._report_activity(
+                        "started", "shell", "probe", command=f"curl /guess/{index}",
+                        agent_id="root", activity_id=activity_id,
+                    )
+                    await driver._report_activity(
+                        "completed", "shell", "probe",
+                        output=f"/guess/{index} 404 Not Found", exit_code=0,
+                        agent_id="root", activity_id=activity_id,
+                    )
+
+            async def request(method: str, params: dict[str, object], **_kwargs):
+                if method == "turn/start":
+                    asyncio.create_task(feed_route_misses())
+                    return {"turn": {"id": "turn-1"}}
+                self.assertEqual(method, "turn/steer")
+                steers.append(params)
+                driver.notifications.put_nowait({
+                    "method": "turn/completed",
+                    "params": {"threadId": "thread-1", "turn": {
+                        "id": "turn-1", "status": "completed",
+                    }},
+                })
+                if reject_steer:
+                    raise worker.AppServerFailure({"code": "unsupported_method"})
+                return {"turnId": "turn-1"}
+
+            driver.request = request
+            manifest = SimpleNamespace(
+                configuration=driver.configuration,
+                network_enabled=True,
+            )
+            result = await asyncio.wait_for(
+                driver._turn(manifest, "solve", None, asyncio.Event(), report_progress),
+                2,
+            )
+            self.assertEqual(result, {})
+            self.assertEqual(len(steers), 1)
+            self.assertIn("same default route miss", steers[0]["input"][0]["text"])
+            self.assertEqual(driver._solve_repeat_observer.has_route_hint(), reject_steer)
+
+        for reject_steer in (False, True):
+            with self.subTest(reject_steer=reject_steer):
+                asyncio.run(run(reject_steer))
+
     def test_ultra_limits_concurrent_children_without_disabling_delegation(self) -> None:
         self.driver.command_prefix = ["codex"]
         self.driver.configuration = ModelConfiguration("codex", "gpt-6-sol", "ultra")
