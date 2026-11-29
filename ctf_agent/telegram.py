@@ -60,7 +60,7 @@ _SOLVER_ALERT_REASONS = {
     "provider_unavailable": "일시적인 공급자 오류입니다. 잠시 뒤 다시 시도하세요.",
     "remote_resolution_failed": "문제의 원격 주소를 확인한 뒤 다시 시도하세요.",
     "timeout": "풀이 시간이 초과되었습니다. 문제 상태를 확인한 뒤 다시 시도하세요.",
-    "flag_not_submitted": "제한된 풀이 횟수 안에 Flag를 확인하지 못했습니다. 새 풀이를 시작하세요.",
+    "flag_not_submitted": "제한된 풀이 횟수 안에 Flag를 확인하지 못했습니다. 문제의 풀이 기록을 확인하고 이어서 풀 수 있습니다.",
     "writeup_style_invalid": "write-up 형식을 확인하지 못했습니다. 기존 내용은 유지됐으며 보완을 다시 요청할 수 있습니다.",
     "writeup_source_changed": "보완 중 원본 write-up 또는 Flag가 변경됐습니다. 최신 내용을 확인한 뒤 다시 요청하세요.",
     "writeup_refinement_flag_event": "write-up 보완 결과가 Flag 변경을 포함해 폐기됐습니다. 기존 Flag와 write-up은 유지됩니다.",

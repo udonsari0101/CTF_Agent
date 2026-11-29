@@ -125,6 +125,8 @@ class TelegramInstanceNameTests(unittest.TestCase):
                     **base, "solver_status": status, "solver_error_code": code,
                 })
                 self.assertIn(f"<b>{title}</b>", payload["text"])
+                if code == "flag_not_submitted":
+                    self.assertIn("이어서 풀 수 있습니다", payload["text"])
         self.assertEqual(
             self.service._solver_alert_code('{"code":"invalid_flag_candidate"}', "refused"),
             "invalid_flag_candidate",
