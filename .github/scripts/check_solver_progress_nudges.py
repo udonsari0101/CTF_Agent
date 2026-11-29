@@ -63,6 +63,49 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertIn("three times", prompts[1])
         self.assertFalse(self.driver._solve_repeat_observer.take_hint())
 
+    def test_different_missing_routes_get_one_evidence_hint(self) -> None:
+        observer = self.driver._solve_repeat_observer = SolveRepeatObserver()
+        prompts: list[str] = []
+
+        async def turn(_manifest, prompt, _schema, _cancelled, _progress):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                for index, route in enumerate(("/api/v1/items", "/v2/items", "/items/guess")):
+                    activity_id = f"route-{index}"
+                    observer.started(activity_id, f"curl https://example.invalid{route}")
+                    observer.completed(
+                        activity_id,
+                        f"{route} 404 <title>404 Not Found</title>",
+                        0,
+                    )
+                return {}
+            return {"flag": "CTF{verified}"}
+
+        result, error = self._run(turn)
+        self.assertIsNone(error)
+        self.assertEqual(result["flag"], "CTF{verified}")
+        self.assertNotIn("route-family", prompts[0])
+        self.assertIn("Different guessed URL strings", prompts[1])
+        self.assertFalse(observer.take_route_hint())
+
+    def test_ordinary_404_text_does_not_imply_missing_route(self) -> None:
+        observer = SolveRepeatObserver()
+        for index in range(3):
+            activity_id = f"control-{index}"
+            observer.started(activity_id, f"curl https://example.invalid/control/{index}")
+            observer.completed(activity_id, "status=404 custom application state", 0)
+        self.assertFalse(observer.take_route_hint())
+
+    def test_one_bounded_batch_of_missing_html_routes_is_visible(self) -> None:
+        observer = SolveRepeatObserver()
+        observer.started("batch", "python tmp/check_routes.py")
+        observer.completed(
+            "batch",
+            "\n".join(f"/api/guess/{index} 404 text/html" for index in range(3)),
+            0,
+        )
+        self.assertTrue(observer.take_route_hint())
+
     def test_ultra_limits_concurrent_children_without_disabling_delegation(self) -> None:
         self.driver.command_prefix = ["codex"]
         self.driver.configuration = ModelConfiguration("codex", "gpt-6-sol", "ultra")

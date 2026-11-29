@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import unittest
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -21,6 +22,23 @@ def asset(name: str) -> str:
 
 
 class ToolPlaybookContract(unittest.TestCase):
+    def test_web_reference_is_staged_with_short_core(self) -> None:
+        from ctf_agent.agent_workspace import prepare_agent_workspace
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input"
+            source.mkdir()
+            prepared = prepare_agent_workspace(
+                root / "job", source,
+                challenge_name="Web fixture", challenge_text="Normal control first.",
+                category="web", remote_mode="none",
+            )
+            core = (prepared.skills / "web.md").read_text(encoding="utf-8")
+            reference = (prepared.skills / "web_reference.md").read_text(encoding="utf-8")
+            self.assertIn("route-family hypothesis", core)
+            self.assertIn("-moz-element(#id)", reference)
+
     def test_installed_fallbacks_match_build_and_smoke(self) -> None:
         dockerfile = (ROOT / "Dockerfile.toolchain").read_text(encoding="utf-8")
         dependencies = (ROOT / "requirements-ctf.txt").read_text(encoding="utf-8")
@@ -35,19 +53,22 @@ class ToolPlaybookContract(unittest.TestCase):
 
     def test_absent_tool_first_steps_are_guarded_or_optional(self) -> None:
         web = asset("skill_web.md")
+        web_reference = asset("skill_web_reference.md")
         self.assertNotIn("/usr/share/wordlists/dirb/common.txt", web)
-        self.assertIn("tmp/paths.txt", web)
-        self.assertIn("tmp/params.txt", web)
+        self.assertIn("tmp/paths.txt", web_reference)
+        self.assertIn("tmp/params.txt", web_reference)
         # Keep browser-context triage near the top without encoding a
         # particular challenge's response or payload in the default prompt.
         self.assertIn("make a compact path map", web[:1000])
         self.assertIn("record the actors, origins, pages, request order", web[:8000])
         self.assertIn("A single request or a different browser context", web[:8000])
-        self.assertIn("-moz-element(#id)", web[:8000])
-        self.assertIn("SameSite", web[:8000])
+        self.assertIn("-moz-element(#id)", web_reference)
+        self.assertIn("SameSite", web_reference)
         self.assertNotIn("Layer7{", web[:8000])
-        self.assertIn('"action":"select_page"', web)
-        self.assertIn("Separate calls do not preserve open tabs", web)
+        self.assertIn('"action":"select_page"', web_reference)
+        self.assertIn("Separate calls do not preserve open tabs", web_reference)
+        self.assertIn("../../skills/web_reference.md", web)
+        self.assertLess(len(web), 12_000)
         self.assertIn("No \u0060rockyou.txt\u0060 wordlist is bundled", asset("skill_forensics.md"))
 
         crypto = asset("skill_crypto.md")

@@ -5282,6 +5282,16 @@ is a fresh isolated job; do not repeat completed work.
                     "observation and run one different, falsifiable test. Do not infer "
                     "remote unavailability or a missing input from repetition alone."
                 )
+            if current_attempt > 0 and repeat_observer is not None and repeat_observer.take_route_hint():
+                prompt += (
+                    "\n\nThe worker observed at least three recent shell results reporting "
+                    "HTTP 404 or a missing route. Different guessed URL strings do not "
+                    "by themselves establish a new hypothesis or progress. Compare the "
+                    "responses with a known route and each other. If they are the same "
+                    "default route miss, stop this route family; return to links, scripts, "
+                    "documented actions, or an observed response difference. Do not "
+                    "request a new remote solely because guessed routes are absent."
+                )
             recovery_prompt = ""
             try:
                 result = await self._turn(

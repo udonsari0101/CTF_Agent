@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 import hashlib
+import re
 import secrets
 
 
@@ -16,7 +17,9 @@ class SolveRepeatObserver:
         self._key = secrets.token_bytes(32)
         self._pending: dict[str, bytes] = {}
         self._recent: deque[tuple[bytes, bytes]] = deque(maxlen=6)
+        self._recent_route_misses: deque[int] = deque(maxlen=6)
         self._hint_pending = False
+        self._route_hint_pending = False
 
     def started(self, activity_id: str | None, command: object) -> None:
         if not isinstance(activity_id, str) or not isinstance(command, str):
@@ -41,9 +44,30 @@ class SolveRepeatObserver:
         if Counter(self._recent)[signature] >= 3:
             self._hint_pending = True
 
+        # A different guessed URL changes both the command and its printed
+        # output, although a framework's default 404 answers the same question.
+        # Keep only bounded counts; never retain routes or response bodies.
+        route_misses = sum(
+            bool(re.search(r"\b404\b", line))
+            and bool(re.search(
+                r"(?:not found|no route|unknown endpoint|cannot (?:get|post)|text/html)",
+                line, re.IGNORECASE,
+            ))
+            for line in output[:16384].splitlines()
+        )
+        prior_route_misses = sum(self._recent_route_misses)
+        self._recent_route_misses.append(min(route_misses, 3))
+        if prior_route_misses < 3 <= sum(self._recent_route_misses):
+            self._route_hint_pending = True
+
     def take_hint(self) -> bool:
         pending = self._hint_pending
         self._hint_pending = False
+        return pending
+
+    def take_route_hint(self) -> bool:
+        pending = self._route_hint_pending
+        self._route_hint_pending = False
         return pending
 
     def _digest(self, value: bytes) -> bytes:
