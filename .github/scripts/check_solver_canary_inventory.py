@@ -7,10 +7,15 @@ import ast
 import inspect
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import textwrap
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,11 +29,9 @@ from ctf_agent.solver_worker import (  # noqa: E402
 )
 
 
-def command_canary_inventory_safe(exchange: Path) -> bool:
-    """Exercise the exact embedded command-sandbox inventory expression."""
-
+def command_canary_script() -> str:
     method = ast.parse("class _:\n" + inspect.getsource(CodexAppServer.sandbox_canary))
-    script = next(
+    return next(
         node.value.value
         for node in ast.walk(method)
         if isinstance(node, ast.Assign)
@@ -36,6 +39,12 @@ def command_canary_inventory_safe(exchange: Path) -> bool:
         and isinstance(node.value, ast.Constant)
         and isinstance(node.value.value, str)
     )
+
+
+def command_canary_inventory_safe(exchange: Path) -> bool:
+    """Exercise the exact embedded command-sandbox inventory expression."""
+
+    script = command_canary_script()
     start = script.index("try:\n    exchange_names=os.listdir(exchange)")
     end = script.index("try:\n    profile=open", start)
     namespace = {"os": os, "exchange": str(exchange), "result": {}}
@@ -52,6 +61,57 @@ class SolverCanaryInventoryTests(unittest.TestCase):
         self.active = self.exchange / "active"
         self.active.mkdir()
         self.worker = SolverWorker(exchange=self.exchange)
+
+    def test_native_canary_rejects_failed_compiler_or_java_exec(self) -> None:
+        script = command_canary_script()
+        start = script.index("    native_started_ns=time.monotonic_ns()")
+        end = script.index("    browser_started_ns=time.monotonic_ns()", start)
+        native_probe = textwrap.dedent(script[start:end])
+
+        def exercise(failing_tool: str | None) -> tuple[bool, list[tuple[str, ...]]]:
+            calls: list[tuple[str, ...]] = []
+            with tempfile.TemporaryDirectory() as scratch:
+                runtime = Path(scratch) / "tmp"
+                runtime.mkdir()
+
+                def run(arguments, **_kwargs):
+                    executable = os.path.basename(arguments[0])
+                    calls.append(tuple(arguments))
+                    if executable == failing_tool:
+                        if executable == "gcc":
+                            # A denied collect2 child makes gcc exit nonzero.
+                            return SimpleNamespace(returncode=1)
+                        raise PermissionError("simulated AppArmor exec denial")
+                    return SimpleNamespace(returncode=0)
+
+                namespace = {
+                    "os": os, "shutil": shutil, "subprocess": subprocess,
+                    "time": time, "result": {}, "scratch": scratch,
+                    "tool_tmp": str(runtime), "tool_home": scratch, "tool_env": {},
+                }
+                with patch("subprocess.run", side_effect=run), patch("shutil.which", return_value="/present"):
+                    exec(native_probe, namespace)  # noqa: S102 - extracted pinned canary code
+                self.assertIn("int main(void)", (runtime / "canary.c").read_text(encoding="ascii"))
+                self.assertIn("class Canary", (runtime / "Canary.java").read_text(encoding="ascii"))
+                return namespace["result"]["toolchain_binaries_functional"], calls
+
+        healthy, calls = exercise(None)
+        self.assertTrue(healthy)
+        gcc, c_binary, javac, java = calls[-4:]
+        self.assertEqual(os.path.basename(gcc[0]), "gcc")
+        self.assertEqual(os.path.basename(gcc[1]), "canary.c")
+        self.assertIn("-o", gcc)
+        self.assertEqual(os.path.basename(c_binary[0]), "canary")
+        self.assertEqual(os.path.basename(javac[0]), "javac")
+        self.assertEqual(os.path.basename(javac[-1]), "Canary.java")
+        self.assertIn("-J-Xmx128m", javac)
+        self.assertEqual(os.path.basename(java[0]), "java")
+        self.assertEqual(java[-1], "Canary")
+        self.assertIn("-Xmx32m", java)
+        for denied in ("gcc", "javac", "java"):
+            with self.subTest(denied=denied):
+                healthy, _ = exercise(denied)
+                self.assertFalse(healthy)
 
     def test_heartbeat_status_temp_stays_inside_active_during_canary(self) -> None:
         observed = []

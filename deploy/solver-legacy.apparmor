@@ -38,6 +38,11 @@ profile "ctf-agent-solver" flags=(attach_disconnected,mediate_deleted) {
   /bin/** ix,
   /usr/bin/** ix,
   /usr/local/bin/** ix,
+  # Shipped compilers and Java decompilers launch helpers outside bin/.
+  /usr/lib/gcc/** ix,
+  /opt/jdk-21/** ix,
+  /opt/ghidra/** ix,
+  /opt/jadx/** ix,
   /solver-scratch/** ix,
 
   signal (receive) peer=unconfined,
@@ -136,6 +141,10 @@ profile "ctf-agent-app-server" flags=(attach_disconnected,mediate_deleted) {
   /bin/** ix,
   /usr/bin/** ix,
   /usr/local/bin/** ix,
+  /usr/lib/gcc/** ix,
+  /opt/jdk-21/** ix,
+  /opt/ghidra/** ix,
+  /opt/jadx/** ix,
 
   # The provider app-server and challenge commands both need HTTPS/DNS.
   network inet stream,
