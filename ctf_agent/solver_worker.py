@@ -4052,12 +4052,26 @@ try:
             )
             return completed.returncode==0
         except (OSError,subprocess.SubprocessError): return False
+    c_source=os.path.join(tool_tmp,"canary.c")
+    c_binary=os.path.join(tool_tmp,"canary")
+    java_source=os.path.join(tool_tmp,"Canary.java")
+    with open(c_source,"w",encoding="ascii") as handle:
+        handle.write("int main(void) { return 0; }\n")
+    with open(java_source,"w",encoding="ascii") as handle:
+        handle.write("class Canary { public static void main(String[] args) {} }\n")
+    jdk_bin=os.path.join(os.environ.get("JAVA_HOME","/opt/jdk-21"),"bin")
     result["toolchain_binaries_functional"]=all((
         command_ok(("r2","-2","-q","-c","iI;q","/bin/true")),
         command_ok(("ffuf","-V")),
         command_ok(("yara","--version")),
         command_ok(("gdb-multiarch","--version")),
         command_ok(("patchelf","--print-interpreter","/bin/true")),
+        command_ok(("gcc",c_source,"-o",c_binary),timeout=4) and
+        command_ok((c_binary,),timeout=2),
+        command_ok((os.path.join(jdk_bin,"javac"),"-J-Xmx128m","-d",tool_tmp,java_source),timeout=6) and
+        command_ok((os.path.join(jdk_bin,"java"),"-Xmx32m",
+                    "-Duser.home="+tool_home,"-Djava.io.tmpdir="+tool_tmp,
+                    "-cp",tool_tmp,"Canary"),timeout=3),
     ))
     result["canary_native_ms"]=max(0,(time.monotonic_ns()-native_started_ns)//1_000_000)
     browser_started_ns=time.monotonic_ns()

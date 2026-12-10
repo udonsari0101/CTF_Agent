@@ -6,6 +6,7 @@ prompt regressions before a multi-GB image has to be built.
 
 from __future__ import annotations
 
+import re
 import unittest
 import sys
 import tempfile
@@ -22,6 +23,34 @@ def asset(name: str) -> str:
 
 
 class ToolPlaybookContract(unittest.TestCase):
+    def test_stacked_solver_profiles_allow_shipped_tool_helpers(self) -> None:
+        # Image smoke runs outside the production AppArmor stack. A tool can
+        # pass that smoke yet fail when a model launches its child executable.
+        helpers = {
+            "/usr/lib/gcc/** ix,",     # gcc: cc1, collect2 and related helpers
+            "/opt/jdk-21/** ix,",     # Java and jspawnhelper
+            "/opt/ghidra/** ix,",     # Ghidra launchers and native helpers
+            "/opt/jadx/** ix,",       # JADX launcher behind /usr/local/bin
+        }
+        for filename in ("solver.apparmor", "solver-legacy.apparmor"):
+            with self.subTest(policy=filename):
+                policy = (ROOT / "deploy" / filename).read_text(encoding="utf-8")
+                profiles = dict(re.findall(
+                    r'^profile "([^"]+)"[^\n]*\{\n(.*?)^\}', policy,
+                    flags=re.MULTILINE | re.DOTALL,
+                ))
+                self.assertEqual(set(profiles), {
+                    "ctf-agent-solver", "ctf-agent-app-server", "ctf-agent-command",
+                })
+                for profile_name in ("ctf-agent-solver", "ctf-agent-app-server"):
+                    rules = {line.strip() for line in profiles[profile_name].splitlines()}
+                    self.assertTrue(helpers <= rules, (filename, profile_name, helpers - rules))
+                self.assertIn("/** rmix,", profiles["ctf-agent-command"])
+                self.assertIn(
+                    "deny /solver-scratch/ctf-job-*/home{,/**} rwklmx,",
+                    profiles["ctf-agent-command"],
+                )
+
     def test_web_reference_is_staged_with_short_core(self) -> None:
         from ctf_agent.agent_workspace import prepare_agent_workspace
 
