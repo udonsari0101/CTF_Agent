@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -254,6 +256,50 @@ class ContinuationContractTests(unittest.TestCase):
         self.assertFalse((new_root / WORKDIR_REL / ".remote-request").exists())
         self.assertFalse((new_root / WORKDIR_REL / "original.bin").exists())
         self.assertFalse((new_root / WORKDIR_REL / "AGENTS.md").exists())
+
+    def test_local_command_temp_is_ephemeral_across_native_resume(self) -> None:
+        old_temp = self.workdir / ".command-tmp"
+        old_temp.mkdir()
+        (old_temp / "leftover.tmp").write_text("temporary tool output", encoding="utf-8")
+        meta = self._capture("codex")
+        staged = self._stage(meta, "session", "codex")
+        continuation = read_input(staged, "codex")
+        new_root = self._new_root()
+        self.assertTrue(restore_snapshot(staged, new_root, continuation))
+        driver = object.__new__(CodexAppServer)
+        driver.challenge = new_root / WORKDIR_REL
+        driver.codex_home = new_root / "home"
+        with patch.dict(os.environ, {
+            "CTF_SOLVER_LOCAL_DESKTOP": "true", "CTF_SOLVER_EXTERNAL_SANDBOX": "false",
+        }):
+            command_temp = driver._command_temp_path()
+            command_temp.mkdir(mode=0o700, exist_ok=False)
+        self.assertFalse((command_temp / "leftover.tmp").exists())
+        self.assertEqual((new_root / WORKDIR_REL / "solver.py").read_text(), "print('candidate')")
+        self.assertEqual(len(list((new_root / "home" / "sessions").rglob("*.jsonl"))), 1)
+
+    def test_older_snapshot_command_temp_file_is_ignored_on_resume(self) -> None:
+        meta = self._capture("codex")
+        archive = self.active / "continuation" / "snapshot.tar.gz"
+        legacy = archive.with_name("legacy.tar.gz")
+        with tarfile.open(archive, "r:gz") as source, tarfile.open(legacy, "w:gz") as target:
+            for entry in source:
+                with source.extractfile(entry) as content:
+                    target.addfile(entry, content)
+            leftover = b"old temporary tool output"
+            entry = tarfile.TarInfo("workdir/.command-tmp/leftover.tmp")
+            entry.size = len(leftover)
+            target.addfile(entry, io.BytesIO(leftover))
+        legacy.replace(archive)
+        meta["archive_size"] = archive.stat().st_size
+        meta["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (self.active / "continuation" / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        staged = self._stage(meta, "session", "codex")
+        continuation = read_input(staged, "codex")
+        new_root = self._new_root()
+        self.assertTrue(restore_snapshot(staged, new_root, continuation))
+        self.assertFalse((new_root / WORKDIR_REL / ".command-tmp").exists())
+        self.assertEqual(len(list((new_root / "home" / "sessions").rglob("*.jsonl"))), 1)
 
     def test_remote_answer_keeps_same_provider_session(self) -> None:
         meta = self._capture("codex")

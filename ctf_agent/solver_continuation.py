@@ -38,7 +38,7 @@ _PRIVATE_NAMES = frozenset({
 })
 _SKIP_DIRS = frozenset({
     ".git", ".ssh", ".aws", ".config", "cache", "tmp", "node_modules",
-    "__pycache__", ".pytest_cache", ".venv", "venv",
+    "__pycache__", ".pytest_cache", ".venv", "venv", ".command-tmp",
 })
 
 
@@ -343,6 +343,10 @@ def _archive_target(job_root: Path, name: str, mode: str, provider: str) -> Path
     pure = PurePosixPath(name)
     if pure.is_absolute() or not pure.parts or any(part in {".", "..", ""} for part in pure.parts):
         raise ContinuationInvalid("unsafe continuation path")
+    if pure.parts[0] == "workdir" and len(pure.parts) >= 2 and pure.parts[1] == ".command-tmp":
+        # Older snapshots may contain shell tool leftovers. The next local
+        # Codex job creates this directory afresh before its first command.
+        return None
     if _private_path(pure, workdir=pure.parts[0] == "workdir"):
         raise ContinuationInvalid("private continuation path")
     if pure.parts[0] == "workdir" and len(pure.parts) >= 2:
