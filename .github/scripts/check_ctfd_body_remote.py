@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ctf_agent.ctfd import ImportJobs, ctfd_remote_state
+from ctf_agent.main import normalize_challenge_remote
 
 
 def run() -> None:
@@ -31,6 +32,11 @@ def run() -> None:
         ("", "Broken address http://x.example.org:70000/", "", "unknown"),
         ("", "Download https://files.example.org/task.zip and inspect it.", "", "unknown"),
         ("", "Source: https://github.com/example/repo", "", "unknown"),
+        ("", "Official challenge: https://dreamhack.io/wargame/challenges/1705", "", "unknown"),
+        ("", "Official challenge: https://www.dreamhack.io/wargame/challenges/1705/?ref=ctf", "", "unknown"),
+        ("nc service.example.org 31337", "Official challenge: https://dreamhack.io/wargame/challenges/1705", "nc service.example.org 31337", "endpoint"),
+        ("", "Official challenge: https://dreamhack.io/wargame/challenges/1705\nService: http://challenge.example.org:8080/", "http://challenge.example.org:8080/", "endpoint"),
+        ("", "Service: https://challenge.example.org/wargame/challenges/1705", "https://challenge.example.org/wargame/challenges/1705", "endpoint"),
         ("", "Source: https://gitlab.com/team/chal", "", "unknown"),
         ("", "Source code at https://gitlab.com/team/chal", "", "unknown"),
         ("", "[Repository](https://gitlab.com/team/chal)", "", "unknown"),
@@ -60,6 +66,12 @@ def run() -> None:
     for explicit, description, expected, mode in cases:
         actual = ctfd_remote_state(explicit, description, site)
         assert actual == (expected, mode), (description, actual)
+    official = "Official challenge: https://dreamhack.io/wargame/challenges/1705"
+    assert normalize_challenge_remote("none", "", official) == ("none", "")
+    assert normalize_challenge_remote("unknown", "", official) == ("unknown", "")
+    assert normalize_challenge_remote("endpoint", "https://dreamhack.io/wargame/challenges/1705", official) == (
+        "endpoint", "https://dreamhack.io/wargame/challenges/1705",
+    )
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.execute("CREATE TABLE challenges(id TEXT,workspace_id TEXT,name TEXT,category TEXT,"

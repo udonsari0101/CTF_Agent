@@ -125,6 +125,17 @@ class ToolPlaybookContract(unittest.TestCase):
         self.assertIn("does not pin PyTorch", ai)
         self.assertIn("pickletools.dis", ai)
 
+    def test_pwn_early_primitive_inventory_checks_short_reads(self) -> None:
+        pwn = asset("skill_pwn.md")
+        early = pwn.split("## Vuln class from the input sink", 1)[1].split(
+            "## Primitive ladder", 1
+        )[0]
+        self.assertIn("actual return count", early)
+        self.assertIn("subsequent copy/view length", early)
+        self.assertIn("short read", early)
+        self.assertIn("stale stack/heap bytes", early)
+        self.assertNotIn("ma11oc", early)
+
     def test_flag_and_patch_language_is_conditional(self) -> None:
         base = asset("base.md")
         unknown = asset("skill_unknown.md")

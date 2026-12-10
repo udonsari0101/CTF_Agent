@@ -66,6 +66,8 @@ Find where attacker input lands, then match it. The bug is the one call that dev
 | signed/unsigned or truncated size check | **Integer** | check passes, copy overflows; or negative index → OOB |
 | index not bounds-checked | **Type confusion / OOB array** | relative or bounded arbitrary R/W |
 
+For each input read, note the requested length, actual return count, subsequent copy/view length, and visible output length. Test a short read when the protocol allows it: if a later fixed-length copy/view ignores the count, stale stack/heap bytes may leak even without an overflow. Confirm the leaked bytes before choosing an exploit path.
+
 ## Primitive ladder (prove each rung by running it before the next)
 1. **Offset control** — own RIP or a target pointer. Derive with a cyclic pattern, never guess:
 ```python
