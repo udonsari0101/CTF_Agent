@@ -177,6 +177,70 @@ class ReportTests(unittest.TestCase):
         rows[1]["cost_source"] = "versioned_price_table"
         self.reject(rows)
 
+    def audited(self, rows, verdict="clean"):
+        rows = copy.deepcopy(rows)
+        for row in rows:
+            row["solution_lookup_audit"] = {
+                "verdict": verdict,
+                "evidence_sha256": None if verdict == "unaudited" else digest("audit"),
+            }
+        return rows
+
+    def test_historical_trials_without_audit_are_unaudited_not_blind(self):
+        split = build_report(self.manifest, self.rows)["splits"]["development"]
+        self.assertEqual(split["harness"]["oracle_accepted"], 1)
+        self.assertEqual(split["harness"]["solution_lookup_unaudited"], 1)
+        self.assertEqual(split["harness"]["solution_lookup_contaminated"], 0)
+        self.assertEqual(split["blind"]["pairs"], 0)
+        self.assertEqual(split["blind"]["excluded_pairs"], {"contaminated": 0, "unaudited": 1})
+        self.assertIsNone(split["blind"]["paired_task_success_difference"])
+        self.assertFalse(split["blind"]["claim_supported"])
+        explicit = build_report(self.manifest, self.audited(self.rows, "unaudited"))
+        self.assertEqual(explicit["splits"]["development"]["blind"], split["blind"])
+
+    def test_clean_audits_support_blind_metrics(self):
+        split = build_report(self.manifest, self.audited(self.rows))["splits"]["development"]
+        self.assertEqual(split["harness"]["solution_lookup_unaudited"], 0)
+        self.assertEqual(split["blind"]["pairs"], 1)
+        self.assertEqual(split["blind"]["cases"], 1)
+        self.assertEqual(split["blind"]["harness_oracle_accepted"], 1)
+        self.assertEqual(split["blind"]["baseline_oracle_accepted"], 0)
+        self.assertEqual(split["blind"]["paired_task_success_difference"], 1.0)
+        self.assertTrue(split["blind"]["claim_supported"])
+
+    def test_solution_lookup_excludes_the_whole_pair_from_blind_metrics(self):
+        manifest, rows = sample(2)
+        rows = self.audited(rows)
+        # case-0's accepted harness run looked up the challenge's solution.
+        rows[1]["solution_lookup_audit"]["verdict"] = "contaminated"
+        split = build_report(manifest, rows)["splits"]["development"]
+        self.assertEqual(split["harness"]["oracle_accepted"], 2)
+        self.assertEqual(split["harness"]["solution_lookup_contaminated"], 1)
+        self.assertEqual(split["blind"]["pairs"], 1)
+        self.assertEqual(split["blind"]["cases"], 1)
+        self.assertEqual(split["blind"]["harness_oracle_accepted"], 1)
+        self.assertEqual(split["blind"]["excluded_pairs"], {"contaminated": 1, "unaudited": 0})
+        self.assertFalse(split["blind"]["claim_supported"])
+
+    def test_malformed_or_contradictory_audit_rejected(self):
+        for audit in (
+            "clean",
+            {"verdict": "clean"},
+            {"verdict": "clean", "evidence_sha256": None},
+            {"verdict": "needs_review", "evidence_sha256": digest("audit")},
+            {"verdict": "unaudited", "evidence_sha256": digest("audit")},
+            {"verdict": "clean", "evidence_sha256": digest("audit"), "query": "text"},
+        ):
+            rows = copy.deepcopy(self.rows)
+            rows[1]["solution_lookup_audit"] = audit
+            self.reject(rows)
+        # A Flag attributed to web search cannot come from a lookup-free run.
+        rows = self.audited(self.rows)
+        rows[1]["flag_provenance"] = "web_search"
+        self.reject(rows)
+        rows[1]["solution_lookup_audit"]["verdict"] = "contaminated"
+        build_report(self.manifest, rows)
+
     def test_cli_does_not_echo_bad_input(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

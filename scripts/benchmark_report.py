@@ -32,6 +32,7 @@ _ARMS = ("baseline", "harness")
 _ORACLES = ("official", "ctfd", "private_judge")
 _STATUSES = ("completed", "failed", "timeout", "cancelled")
 _PROVENANCE = ("remote", "artifact", "web_search", "unknown", "none")
+_AUDITS = ("clean", "contaminated", "unaudited")
 
 
 def _fail(message: str) -> None:
@@ -166,16 +167,35 @@ def _validate_oracle(raw: Any, case: dict[str, Any], where: str) -> dict[str, An
     return oracle
 
 
+def _audit_verdict(row: dict[str, Any]) -> str:
+    """Solution-lookup audit of one validated trial; absent means unaudited."""
+    audit = row.get("solution_lookup_audit")
+    return "unaudited" if audit is None else audit["verdict"]
+
+
+def _validate_audit(raw: Any, where: str) -> None:
+    audit = _object(raw, {"verdict", "evidence_sha256"}, {"verdict", "evidence_sha256"}, where)
+    verdict = _choice(audit["verdict"], _AUDITS, f"{where}.verdict")
+    if verdict == "unaudited":
+        if audit["evidence_sha256"] is not None:
+            _fail(f"{where}: unaudited must not claim audit evidence")
+    else:
+        _digest(audit["evidence_sha256"], f"{where}.evidence_sha256")
+
+
 def _validate_trial(raw: Any, benchmark_id: str, cases: dict[str, dict[str, Any]],
                     line: int) -> dict[str, Any]:
     where = f"trial line {line}"
-    allowed = {
+    required = {
         "schema_version", "benchmark_id", "case_id", "input_sha256", "repetition",
         "arm", "order", "controls", "run_status", "solve_wall_seconds", "oracle",
         "flag_provenance", "input_tokens", "output_tokens", "cost_usd", "cost_source",
         "interventions", "failure_code",
     }
-    row = _object(raw, allowed, allowed, where)
+    # Records written before the audit existed stay valid and count as unaudited.
+    row = _object(raw, required | {"solution_lookup_audit"}, required, where)
+    if "solution_lookup_audit" in row:
+        _validate_audit(row["solution_lookup_audit"], f"{where}.solution_lookup_audit")
     if type(row["schema_version"]) is not int or row["schema_version"] != 1:
         _fail(f"{where}: unsupported schema_version")
     if row["benchmark_id"] != benchmark_id:
@@ -198,6 +218,8 @@ def _validate_trial(raw: Any, benchmark_id: str, cases: dict[str, dict[str, Any]
     provenance = _choice(row["flag_provenance"], _PROVENANCE, f"{where}.flag_provenance")
     if oracle["verdict"] != "not_submitted" and provenance == "none":
         _fail(f"{where}: submitted result requires candidate provenance")
+    if provenance == "web_search" and _audit_verdict(row) == "clean":
+        _fail(f"{where}: a web-search Flag contradicts a clean solution-lookup audit")
     for name in ("input_tokens", "output_tokens"):
         if row[name] is not None:
             _integer(row[name], f"{where}.{name}")
@@ -271,6 +293,53 @@ def _arm_metrics(rows: list[dict[str, Any]], arm: str) -> dict[str, Any]:
             row["oracle"]["verdict"] == "not_submitted" and row["flag_provenance"] != "none"
             for row in selected
         ),
+        "solution_lookup_contaminated": sum(
+            _audit_verdict(row) == "contaminated" for row in selected
+        ),
+        "solution_lookup_unaudited": sum(
+            _audit_verdict(row) == "unaudited" for row in selected
+        ),
+    }
+
+
+def _accepted(pair: dict[str, dict[str, Any]], arm: str) -> int:
+    return int(pair[arm]["oracle"]["verdict"] == "accepted")
+
+
+def _blind_metrics(split_cases: list[str],
+                   grouped: dict[tuple[str, int], dict[str, dict[str, Any]]]) -> dict[str, Any]:
+    """Outcomes restricted to pairs whose two runs both passed the lookup audit."""
+    excluded = {"contaminated": 0, "unaudited": 0}
+    blind: dict[str, list[dict[str, dict[str, Any]]]] = defaultdict(list)
+    total = 0
+    for (case_id, _repetition), pair in sorted(grouped.items()):
+        if case_id not in split_cases:
+            continue
+        total += 1
+        verdicts = {_audit_verdict(row) for row in pair.values()}
+        if "contaminated" in verdicts:
+            excluded["contaminated"] += 1
+        elif "unaudited" in verdicts:
+            excluded["unaudited"] += 1
+        else:
+            blind[case_id].append(pair)
+    pairs = [pair for case_pairs in blind.values() for pair in case_pairs]
+    differences = [
+        statistics.mean(_accepted(pair, "harness") - _accepted(pair, "baseline")
+                        for pair in case_pairs)
+        for case_pairs in blind.values()
+    ]
+    return {
+        "pairs": len(pairs),
+        "cases": len(blind),
+        "excluded_pairs": excluded,
+        "baseline_oracle_accepted": sum(_accepted(pair, "baseline") for pair in pairs),
+        "harness_oracle_accepted": sum(_accepted(pair, "harness") for pair in pairs),
+        "paired_task_success_difference": (
+            round(statistics.mean(differences), 6) if differences else None
+        ),
+        # Only a split with no excluded pair describes blind performance.
+        "claim_supported": bool(pairs) and len(pairs) == total,
     }
 
 
@@ -347,6 +416,7 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
             "harness": _arm_metrics(rows, "harness"),
             "paired_task_success_difference": round(statistics.mean(differences), 6),
             "paired_task_success_95pct_interval": interval,
+            "blind": _blind_metrics(split_cases, grouped),
             "uncertainty_method": "case-cluster bootstrap, 10000 resamples, seed 0",
             "uncertainty_note": (
                 "insufficient or homogeneous task sample; interval withheld"
@@ -365,6 +435,8 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
         "limitations": [
             "The reporter checks oracle evidence metadata, not the private oracle artifact itself.",
             "Public problems can be contaminated by training data or web search.",
+            "Arm metrics outside the blind section include runs that looked up the "
+            "challenge's solution or were never audited.",
             "Missing token or cost measurements remain null; account quota is not a substitute.",
             "A three-repeat pilot does not establish an improvement.",
         ],

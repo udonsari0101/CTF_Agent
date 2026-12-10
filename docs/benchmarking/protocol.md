@@ -34,6 +34,16 @@ The validator rejects duplicate cases or trial arms, mismatched digests/controls
 
 The reporter checks the **metadata** for oracle evidence, not the private evidence itself. Audit those records separately. Public CTF cases may be contaminated by training data or web search. For post-event cases, record the exact search policy and audit challenge-name solution lookups; if the agent searches for this case's write-up, count the run as exploratory rather than blind even when the final Flag is later obtained from the target. Technology documentation and advisories remain available under the frozen network policy. Preserve versioned tool and model identifiers so a later rerun can explain changes.
 
+Audit every trial's saved job events, with all event pages concatenated, before reporting:
+
+```text
+python scripts/benchmark_search_audit.py job.json --title "Original Title" --alias "Event Name" --target-host target.example --output audit.json
+```
+
+Pass the challenge's original title rather than a clone label, each event or series name as an alias, and each target host. The audit reads web searches, opened pages, and URLs fetched from the shell. It reports `contaminated` when a query names the challenge together with a solution term or its event, asks for the event's write-ups, or fetches a solution URL. It reports `needs_review` when a query names the challenge alone, the title has no distinctive word, or a search's text was truncated; inspect those with `--show-queries` and resolve each to `clean` or `contaminated`. The audit cannot see pages reached by other means or knowledge from training data, so `clean` means only that no lookup was observed.
+
+Record the result in the optional trial field `solution_lookup_audit`: `{"verdict": "clean" | "contaminated" | "unaudited", "evidence_sha256": ...}`, using the audit's `evidence_sha256` (null for `unaudited`). A trial without the field counts as `unaudited`. Each split's `blind` section counts only pairs whose two runs are both `clean`, lists the excluded pairs, and sets `claim_supported` only when no pair was excluded. Every other arm metric still includes contaminated and unaudited runs, so quote blind performance from the `blind` section alone.
+
 Before calling this a performance benchmark, run a no-model fixture through both arm wrappers and prove that input/answer mounts are separated, the CLI process actually starts in the frozen image, the same judge scores both arms, every remote service resets between attempts, and failure/timeout paths still yield complete paired records. Then run a small **development** pilot to validate the apparatus. Static cases alone do not support broad all-field claims; include runnable services and live tasks when those claims require them. Do not silently expand a holdout after inspecting its outcomes.
 
-Offline checks: `python .github/scripts/check_benchmark_plan.py` and `python .github/scripts/check_benchmark_report.py`.
+Offline checks: `python .github/scripts/check_benchmark_plan.py`, `python .github/scripts/check_benchmark_report.py`, and `python .github/scripts/check_benchmark_search_audit.py`.
