@@ -82,6 +82,11 @@ class ToolPlaybookContract(unittest.TestCase):
             )
             quick = (prepared.skills / "pwn.md").read_text(encoding="utf-8")
             full = (prepared.skills / "pwn_full.md").read_text(encoding="utf-8")
+            self.assertLessEqual((prepared.skills / "pwn.md").stat().st_size, 8_192)
+            early = quick[:4_096]
+            self.assertIn("For local pwntools processes use pipes", early)
+            self.assertIn("gdb -q -nx -batch", early)
+            self.assertIn("Do not repeat a failed PTY/corefile approach", early)
             self.assertEqual(quick, asset("skill_pwn_quick.md").rstrip("\n") + "\n")
             self.assertEqual(full, asset("skill_pwn.md").rstrip("\n") + "\n")
             self.assertLess(len(quick), len(full) // 4)
