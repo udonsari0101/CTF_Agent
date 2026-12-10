@@ -34,6 +34,9 @@ def run() -> None:
         ("", "Source: https://github.com/example/repo", "", "unknown"),
         ("", "Official challenge: https://dreamhack.io/wargame/challenges/1705", "", "unknown"),
         ("", "Official challenge: https://www.dreamhack.io/wargame/challenges/1705/?ref=ctf", "", "unknown"),
+        ("", "Challenge page: https://other-ctfd.example/challenges#Task-7", "", "unknown"),
+        ("", "Problem link: https://other-ctfd.example/challenges/42", "", "unknown"),
+        ("", "Service: https://service.example.org/challenges", "https://service.example.org/challenges", "endpoint"),
         ("nc service.example.org 31337", "Official challenge: https://dreamhack.io/wargame/challenges/1705", "nc service.example.org 31337", "endpoint"),
         ("", "Official challenge: https://dreamhack.io/wargame/challenges/1705\nService: http://challenge.example.org:8080/", "http://challenge.example.org:8080/", "endpoint"),
         ("", "Service: https://challenge.example.org/wargame/challenges/1705", "https://challenge.example.org/wargame/challenges/1705", "endpoint"),
@@ -69,6 +72,9 @@ def run() -> None:
     official = "Official challenge: https://dreamhack.io/wargame/challenges/1705"
     assert normalize_challenge_remote("none", "", official) == ("none", "")
     assert normalize_challenge_remote("unknown", "", official) == ("unknown", "")
+    ctfd_perma = "Challenge page: https://ctf.example.org/challenges#Task-7"
+    assert normalize_challenge_remote("none", "", ctfd_perma) == ("none", "")
+    assert normalize_challenge_remote("unknown", "", ctfd_perma) == ("unknown", "")
     assert normalize_challenge_remote("endpoint", "https://dreamhack.io/wargame/challenges/1705", official) == (
         "endpoint", "https://dreamhack.io/wargame/challenges/1705",
     )

@@ -93,6 +93,11 @@ def run() -> None:
                 description="Read https://example.org/guide before analyzing the file.",
             )
             assert (guide["remote_mode"], guide["remote"]) == ("none", "")
+            permalink = create(
+                "platform permalink", remote_mode="none",
+                description="Challenge page: https://ctf.example.org/challenges#Task-7",
+            )
+            assert (permalink["remote_mode"], permalink["remote"]) == ("none", "")
             service = create(
                 "same origin service", remote_mode="none",
                 description="Service: https://ctf.example.org/proxy/one",
