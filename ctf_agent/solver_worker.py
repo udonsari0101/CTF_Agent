@@ -1977,6 +1977,23 @@ def _max_reasoning_requested(workdir: Path) -> bool:
     return any(line.strip() == "MAX_REQUIRED" for line in note.splitlines())
 
 
+def _message_requests_max_reasoning(message: object) -> bool:
+    """An agent message requests max reasoning only with the standalone marker line."""
+
+    return isinstance(message, str) and any(
+        line.strip() == "MAX_REQUIRED" for line in message.splitlines()
+    )
+
+
+def _next_note_documented(workdir: Path) -> bool:
+    """The agent recorded something in NEXT.md to support a final-answer request."""
+
+    note = _read_solver_text(
+        workdir / "notes" / "NEXT.md", MAX_SOLVER_NOTES_BYTES
+    )
+    return bool(note and note.strip())
+
+
 def _ultra_request_evidence(workdir: Path) -> str | None:
     """Accept a bounded, specific reason for a fresh parallel ultra attempt."""
 
@@ -3262,6 +3279,7 @@ class CodexAppServer:
         self._expected_chatgpt_account_digest: bytes | None = None
         self._last_refresh_account_match: bool | None = None
         self._last_turn_soft_outcome: str | None = None
+        self._last_turn_max_requested = False
         self._discovery_command_execution_seen = False
         self._solve_tool_count = 0
         self._first_solve_tool_at: float | None = None
@@ -4580,6 +4598,7 @@ print(json.dumps(result,separators=(",",":")))
         if cancelled.is_set():
             raise asyncio.CancelledError
         self._last_turn_soft_outcome = None
+        self._last_turn_max_requested = False
         self._last_refresh_account_match = None
         self._deferred_guidance_ids.clear()
         self._route_hint_steer_attempted = False
@@ -5007,6 +5026,10 @@ print(json.dumps(result,separators=(",",":")))
                     text = item.get("text")
                     if isinstance(text, str) and len(text) <= MAX_OUTPUT_TEXT:
                         last_message = text
+                        # An agent told to keep working may post the marker
+                        # mid-turn; the request stands until this turn ends.
+                        if _message_requests_max_reasoning(text):
+                            self._last_turn_max_requested = True
             elif method == "error":
                 if values.get("threadId") != thread_id or values.get("turnId") != self.turn_id:
                     continue
@@ -5093,8 +5116,11 @@ print(json.dumps(result,separators=(",",":")))
                 if schema is None:
                     # Discovery is authorized only by the submit-flag handoff.
                     # Its ordinary assistant message may be free-form or absent.
-                    # Detect only explicit provider/tool refusals, and discard
-                    # the source text without copying any part of it to state.
+                    # Detect only explicit provider/tool refusals and the
+                    # standalone max-reasoning marker, and discard the source
+                    # text without copying any part of it to state.
+                    if _message_requests_max_reasoning(last_message):
+                        self._last_turn_max_requested = True
                     outcome = _bounded_soft_turn_outcome(
                         last_message,
                         command_execution_seen=(
@@ -5233,9 +5259,9 @@ verified flag from this session with submit-flag.
 The selected Codex model can use `max` reasoning if the present effort proves
 insufficient. Request that one-time escalation only after concrete analysis or
 tool evidence: document the blocker and next experiment in notes/NEXT.md, then
-put `MAX_REQUIRED` on its own line. Keep working normally until the worker
-accepts the request; do not use this marker merely because a flag is not yet
-available.
+put `MAX_REQUIRED` on its own line in that file or in a message of your own.
+Keep working normally until the worker accepts the request; do not use this
+marker merely because a flag is not yet available.
 """
         if getattr(manifest, "ultra_escalation_mode", "off") != "off":
             result_bridge += """
@@ -5341,6 +5367,7 @@ is a fresh isolated job; do not repeat completed work.
             if current_attempt > 0 and repeat_observer is not None and repeat_observer.take_route_hint():
                 prompt += "\n\n" + WEB_ROUTE_MISS_ADVISORY
             recovery_prompt = ""
+            self._last_turn_max_requested = False
             try:
                 result = await self._turn(
                     effective_manifest,
@@ -5483,6 +5510,8 @@ is a fresh isolated job; do not repeat completed work.
                 # Additional model turns alone do not prove the agent has
                 # tested anything. Only a completed root tool can authorize
                 # MAX_REQUIRED after the agent records its blocker in NEXT.md.
+                # The marker is accepted in NEXT.md or as a standalone line of
+                # a root message in this turn, where agents usually put it.
                 objective_evidence = self._solve_tool_count > 0
                 ultra_evidence = (
                     _ultra_request_evidence(challenge)
@@ -5515,11 +5544,20 @@ is a fresh isolated job; do not repeat completed work.
                     and effective_manifest.configuration.provider == "codex"
                     and effective_manifest.configuration.reasoning_effort not in {"max", "ultra"}
                     and objective_evidence
-                    and _max_reasoning_requested(challenge)
+                    and (
+                        _max_reasoning_requested(challenge)
+                        or (
+                            getattr(self, "_last_turn_max_requested", False)
+                            and _next_note_documented(challenge)
+                        )
+                    )
                 ):
                     if cancelled.is_set():
                         raise asyncio.CancelledError
-                    if not _consume_max_reasoning_request(challenge):
+                    if (
+                        _max_reasoning_requested(challenge)
+                        and not _consume_max_reasoning_request(challenge)
+                    ):
                         continue
                     written_notes = _solver_notes(challenge)
                     cycle_notes = (

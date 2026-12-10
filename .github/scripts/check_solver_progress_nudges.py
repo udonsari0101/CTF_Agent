@@ -758,6 +758,180 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertEqual(self.progress_codes.count("reasoning_escalated"), 1)
         self.assertNotIn("MAX_REQUIRED", (self.challenge / "notes" / "NEXT.md").read_text())
 
+    def _max_request_in_final_answer(self, *, tool: bool, note: str | None):
+        """One flag-less turn whose own message, not NEXT.md, carries the marker."""
+
+        @dataclass(frozen=True)
+        class Manifest:
+            configuration: ModelConfiguration
+            remote_mode: str = "none"
+            remote: str = ""
+            retry_checkpoint: object = None
+            max_reasoning_available: bool = True
+            ultra_escalation_mode: str = "off"
+
+        self.manifest = Manifest(ModelConfiguration("codex", "gpt-6-sol", "xhigh"))
+        efforts: list[str] = []
+        prompts: list[str] = []
+
+        async def turn(manifest, prompt, _schema, _cancelled, _progress):
+            efforts.append(manifest.configuration.reasoning_effort)
+            prompts.append(prompt)
+            if len(efforts) == 1:
+                if tool:
+                    self.driver._solve_tool_count += 1
+                if note is not None:
+                    (self.challenge / "notes" / "NEXT.md").write_text(note, encoding="utf-8")
+                # What the real _turn records for a root message carrying the marker.
+                self.driver._last_turn_max_requested = True
+                return {}
+            return {"flag": "CTF{verified}"}
+
+        result, error = self._run(turn)
+        return result, error, efforts, prompts
+
+    def test_final_answer_marker_requests_max_after_documented_blocker(self) -> None:
+        note = "Blocker: no observed consumer for the staged file.\nNext: compare one render.\n"
+        result, error, efforts, prompts = self._max_request_in_final_answer(tool=True, note=note)
+        self.assertIsNone(error)
+        self.assertEqual(result["flag"], "CTF{verified}")
+        self.assertEqual(efforts, ["xhigh", "max"])
+        self.assertEqual(self.progress_codes.count("reasoning_escalated"), 1)
+        self.assertIn("worker accepted the documented MAX_REQUIRED request", prompts[1])
+        # Nothing was in the file to consume, and the documented blocker is kept.
+        self.assertEqual((self.challenge / "notes" / "NEXT.md").read_text(encoding="utf-8"), note)
+
+    def test_final_answer_marker_needs_tool_evidence_and_a_documented_blocker(self) -> None:
+        for tool, note in ((False, "Blocker and next experiment.\n"), (True, None), (True, " \n")):
+            with self.subTest(tool=tool, note=note):
+                self.progress_codes.clear()
+                (self.challenge / "notes" / "NEXT.md").unlink(missing_ok=True)
+                self.driver._solve_tool_count = 0
+                _result, _error, efforts, _prompts = self._max_request_in_final_answer(
+                    tool=tool, note=note,
+                )
+                self.assertEqual(efforts, ["xhigh", "xhigh"])
+                self.assertNotIn("reasoning_escalated", self.progress_codes)
+
+    def test_final_answer_marker_is_not_carried_into_a_later_turn(self) -> None:
+        self.manifest.max_reasoning_available = True
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # Requested before any tool ran: not eligible in this turn.
+                (self.challenge / "notes" / "NEXT.md").write_text("Blocker.\n", encoding="utf-8")
+                self.driver._last_turn_max_requested = True
+            elif calls == 2:
+                self.driver._solve_tool_count += 1
+            return {}
+
+        result, error = self._run(turn)
+        self.assertIsNone(result)
+        self.assertEqual(error, "flag_not_submitted")
+        self.assertNotIn("reasoning_escalated", self.progress_codes)
+
+    def _turn_max_request(self, messages=(), *, final_items=None) -> bool:
+        """Drive the real Codex _turn with agent messages; return the recorded request."""
+
+        async def run() -> bool:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "xhigh"),
+                command_prefix=["codex"],
+            )
+            driver._thread = AsyncMock(return_value="thread-1")
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            driver._last_turn_max_requested = True  # stale value from an earlier turn
+            driver.thread_agents["child-thread"] = "child"
+            driver.agent_nodes["child"] = {}
+
+            async def progress(_code: str) -> None:
+                pass
+
+            async def complete() -> None:
+                await asyncio.sleep(0.01)
+                for index, (source, text) in enumerate(messages):
+                    driver.notifications.put_nowait({
+                        "method": "item/completed",
+                        "params": {"threadId": source, "item": {
+                            "id": f"message-{index}", "type": "agentMessage", "text": text,
+                        }},
+                    })
+                turn = {"id": "turn-1", "status": "completed"}
+                if final_items is not None:
+                    turn["items"] = final_items
+                driver.notifications.put_nowait({
+                    "method": "turn/completed",
+                    "params": {"threadId": "thread-1", "turn": turn},
+                })
+
+            async def request(method: str, _params: dict[str, object], **_kwargs):
+                self.assertEqual(method, "turn/start")
+                asyncio.create_task(complete())
+                return {"turn": {"id": "turn-1"}}
+
+            driver.request = request
+            manifest = SimpleNamespace(
+                configuration=driver.configuration, job_mode="solve", network_enabled=True,
+            )
+            result = await asyncio.wait_for(
+                driver._turn(manifest, "solve", None, asyncio.Event(), progress), 2,
+            )
+            self.assertEqual(result, {})
+            return driver._last_turn_max_requested
+
+        return asyncio.run(run())
+
+    def test_turn_records_only_a_standalone_marker_line(self) -> None:
+        for text, expected in (
+            ("MAX_REQUIRED", True),
+            ("The blocker is recorded in notes/NEXT.md.\n\nMAX_REQUIRED\n", True),
+            ("  MAX_REQUIRED  \nI will continue after the worker accepts it.", True),
+            ("I have not used MAX_REQUIRED because one test remains.", False),
+            ("`MAX_REQUIRED`", False),
+            ("- MAX_REQUIRED", False),
+            ("No flag yet.", False),
+        ):
+            with self.subTest(text=text):
+                self.assertIs(self._turn_max_request([("thread-1", text)]), expected)
+                # The app-server may deliver the answer only with turn/completed.
+                self.assertIs(
+                    self._turn_max_request(final_items=[{"type": "agentMessage", "text": text}]),
+                    expected,
+                )
+        # No message at all clears a request left over from an earlier turn.
+        self.assertIs(self._turn_max_request(), False)
+
+    def test_turn_keeps_a_mid_turn_request_and_ignores_subagents(self) -> None:
+        # The agent is told to keep working after the request, so the marker is
+        # often followed by more messages before the turn ends.
+        self.assertIs(self._turn_max_request([
+            ("thread-1", "MAX_REQUIRED"),
+            ("thread-1", "One more bounded test ran; the blocker is unchanged."),
+        ]), True)
+        # Only the root agent may request the root session's escalation.
+        self.assertIs(self._turn_max_request([
+            ("child-thread", "MAX_REQUIRED"),
+            ("thread-1", "The child found no consumer."),
+        ]), False)
+
+    def test_max_request_instruction_names_both_accepted_places(self) -> None:
+        prompts: list[str] = []
+        self.manifest.max_reasoning_available = True
+
+        async def turn(_manifest, prompt, _schema, _cancelled, _progress):
+            prompts.append(prompt)
+            return {"flag": "CTF{verified}"}
+
+        _result, error = self._run(turn)
+        self.assertIsNone(error)
+        paragraph = " ".join(prompts[0].split())
+        self.assertIn("document the blocker and next experiment in notes/NEXT.md", paragraph)
+        self.assertIn("on its own line in that file or in a message of your own", paragraph)
+
     def test_claude_counts_only_paired_root_tool_results(self) -> None:
         async def run() -> int:
             configuration = SimpleNamespace(
