@@ -34,6 +34,25 @@ CATEGORIES = (
     "osint",
     "unknown",
 )
+_PWN_REFERENCE_SECTIONS = (
+    ("Toolbox", "pwn_debug.md"),
+    ("Recon:", "pwn_debug.md"),
+    ("Pinpoint the bug", "pwn_debug.md"),
+    ("Vuln class", "pwn_debug.md"),
+    ("Primitive ladder", "pwn_debug.md"),
+    ("libc:", "pwn_heap.md"),
+    ("Heap technique", "pwn_heap.md"),
+    ("Stack-return", "pwn_stack_rop.md"),
+    ("ROP quick", "pwn_stack_rop.md"),
+    ("seccomp:", "pwn_stack_rop.md"),
+    ("Turn a compare", "pwn_debug.md"),
+    ("Kernel pwn", "pwn_kernel_arch.md"),
+    ("Apple-Silicon", "pwn_kernel_arch.md"),
+    ("pwntools solver", "pwn_remote.md"),
+    ("Remote / PoW", "pwn_remote.md"),
+    ("Determinism under", "pwn_remote.md"),
+    ("Getting the flag", "pwn_remote.md"),
+)
 # CTFd category names are organizer-defined. Map only unambiguous, common
 # variants; an unfamiliar label still goes through the original unknown triage.
 CATEGORY_ALIASES = {
@@ -134,6 +153,28 @@ def normalize_categories(value: str) -> tuple[str, ...]:
 
 def _asset_text(group: str, name: str) -> str:
     return files("ctf_agent").joinpath("agent_assets", group, name).read_text(encoding="utf-8")
+
+
+def _pwn_reference_modules(reference: str) -> dict[str, str]:
+    """Expose the unchanged pwn playbook by topic, failing on unassigned sections."""
+
+    sections = re.split(r"(?=^## )", reference, flags=re.MULTILINE)
+    if not sections or not sections[0].startswith("# Skill Module: pwn"):
+        raise ValueError("pwn reference has no introduction")
+    groups: dict[str, list[str]] = {}
+    for section in sections[1:]:
+        heading = section.splitlines()[0][3:]
+        matches = [name for prefix, name in _PWN_REFERENCE_SECTIONS if heading.startswith(prefix)]
+        if len(matches) != 1:
+            raise ValueError(f"unassigned or ambiguous pwn reference section: {heading}")
+        groups.setdefault(matches[0], []).append(section.strip())
+    if len(sections) - 1 != len(_PWN_REFERENCE_SECTIONS):
+        raise ValueError("pwn reference section count changed")
+    return {
+        name: f"# Pwn reference: {name.removesuffix('.md')}\n\n"
+        + "\n\n".join(groups[name]) + "\n"
+        for name in ("pwn_debug.md", "pwn_heap.md", "pwn_stack_rop.md", "pwn_kernel_arch.md", "pwn_remote.md")
+    }
 
 
 def _write_readonly(path: Path, text: str) -> None:
@@ -365,7 +406,12 @@ def prepare_agent_workspace(
     skills.mkdir(mode=0o700)
     categories = normalize_categories(category)
     for item in CATEGORIES:
-        _write_readonly(skills / f"{item}.md", _asset_text("prompts", f"skill_{item}.md"))
+        asset = "skill_pwn_quick.md" if item == "pwn" else f"skill_{item}.md"
+        _write_readonly(skills / f"{item}.md", _asset_text("prompts", asset))
+    pwn_reference = _asset_text("prompts", "skill_pwn.md")
+    _write_readonly(skills / "pwn_full.md", pwn_reference)
+    for name, text in _pwn_reference_modules(pwn_reference).items():
+        _write_readonly(skills / name, text)
     _write_readonly(skills / "web_reference.md", _asset_text("prompts", "skill_web_reference.md"))
     _write_readonly(skills / "remote_only.md", _asset_text("prompts", "remote_only.md"))
 

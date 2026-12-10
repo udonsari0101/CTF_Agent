@@ -68,6 +68,55 @@ class ToolPlaybookContract(unittest.TestCase):
             self.assertIn("route-family hypothesis", core)
             self.assertIn("-moz-element(#id)", reference)
 
+    def test_pwn_reference_is_staged_selectively_without_losing_sections(self) -> None:
+        from ctf_agent.agent_workspace import prepare_agent_workspace
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input"
+            source.mkdir()
+            prepared = prepare_agent_workspace(
+                root / "job", source,
+                challenge_name="Pwn fixture", challenge_text="Inspect the supplied binary.",
+                category="pwn", remote_mode="none",
+            )
+            quick = (prepared.skills / "pwn.md").read_text(encoding="utf-8")
+            full = (prepared.skills / "pwn_full.md").read_text(encoding="utf-8")
+            self.assertLessEqual((prepared.skills / "pwn.md").stat().st_size, 8_192)
+            early = quick[:4_096]
+            self.assertIn("For local pwntools processes use pipes", early)
+            self.assertIn("gdb -q -nx -batch", early)
+            self.assertIn("Do not repeat a failed PTY/corefile approach", early)
+            self.assertEqual(quick, asset("skill_pwn_quick.md").rstrip("\n") + "\n")
+            self.assertEqual(full, asset("skill_pwn.md").rstrip("\n") + "\n")
+            self.assertLess(len(quick), len(full) // 4)
+            self.assertIn("actual return count", quick)
+            self.assertIn("../../skills/pwn_heap.md", quick)
+            self.assertIn("../../skills/pwn_full.md", quick)
+            self.assertRegex(
+                quick,
+                r"(?m)^\|[^\n]*ret2libc[^\n]*\|[^\n]*pwn_stack_rop\.md[^\n]*pwn_heap\.md[^\n]*\|$",
+            )
+            self.assertNotIn("## Kernel pwn primer", quick)
+            names = (
+                "pwn_debug.md", "pwn_heap.md", "pwn_stack_rop.md",
+                "pwn_kernel_arch.md", "pwn_remote.md",
+            )
+            references = [
+                (prepared.skills / name).read_text(encoding="utf-8")
+                for name in names
+            ]
+            for heading in re.findall(r"^## .+$", full, flags=re.MULTILINE):
+                self.assertEqual(sum(heading in text for text in references), 1, heading)
+            for section in re.split(r"(?=^## )", full, flags=re.MULTILINE)[1:]:
+                self.assertEqual(
+                    sum(section.strip() in text for text in references),
+                    1,
+                    section.splitlines()[0],
+                )
+            for name in ("pwn.md", "pwn_full.md", *names):
+                self.assertEqual((prepared.skills / name).stat().st_mode & 0o222, 0)
+
     def test_installed_fallbacks_match_build_and_smoke(self) -> None:
         dockerfile = (ROOT / "Dockerfile.toolchain").read_text(encoding="utf-8")
         dependencies = (ROOT / "requirements-ctf.txt").read_text(encoding="utf-8")
