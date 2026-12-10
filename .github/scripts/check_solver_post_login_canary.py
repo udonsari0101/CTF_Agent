@@ -24,6 +24,7 @@ from ctf_agent.solver_worker import (  # noqa: E402
     ClaudePrintDriver,
     CodexAppServer,
     PlatformAttestation,
+    REQUIRED_CLAUDE_VERSION,
     REQUIRED_CODEX_VERSION,
     SolverWorker,
     WorkerRefusal,
@@ -629,6 +630,49 @@ class CodexCommandTempTests(unittest.TestCase):
                 timeout=10, check=True,
             )
             self.assertEqual(Path(child.stdout.strip()), command_tmp)
+
+    def test_startup_provider_temp_dirs_do_not_collide(self) -> None:
+        with tempfile.TemporaryDirectory() as root_name:
+            root = Path(root_name)
+            challenge = root / "challenge"
+            challenge.mkdir()
+            codex = CodexAppServer(
+                root / "home", challenge, command_prefix=["codex"],
+                expected_version=REQUIRED_CODEX_VERSION,
+            )
+            claude = ClaudePrintDriver(
+                root / "claude-home", challenge,
+                ModelConfiguration("claude", "sonnet", "high", None),
+                command_prefix=["claude"],
+                expected_version=REQUIRED_CLAUDE_VERSION,
+            )
+
+            async def reject_codex_spawn(*_args: object, **_kwargs: object) -> object:
+                raise OSError("stop before starting a real provider")
+
+            async def version_probe(*_args: object, **_kwargs: object) -> bytes:
+                return REQUIRED_CLAUDE_VERSION.encode("ascii")
+
+            with patch.dict(os.environ, {
+                "CTF_SOLVER_LOCAL_DESKTOP": "false",
+                "CTF_SOLVER_EXTERNAL_SANDBOX": "true",
+            }):
+                with patch("ctf_agent.solver_worker.asyncio.create_subprocess_exec", new=reject_codex_spawn):
+                    with self.assertRaises(WorkerRefusal):
+                        asyncio.run(codex.start())
+                self.assertTrue((root / "command-tmp").is_dir())
+                with patch.object(claude, "_bounded_command", new=version_probe):
+                    asyncio.run(claude.start())
+
+            command_tmp = root / "claude-command-tmp"
+            self.assertTrue(command_tmp.is_dir())
+            self.assertFalse(command_tmp.is_symlink())
+            self.assertNotEqual(command_tmp, root / "command-tmp")
+            self.assertFalse(command_tmp.is_relative_to(claude.claude_home))
+            for key in ("TMP", "TEMP", "TMPDIR"):
+                self.assertEqual(claude._safe_env()[key], str(command_tmp))
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(command_tmp.stat().st_mode), 0o700)
 
     def test_local_command_temp_stays_in_writable_challenge_workdir(self) -> None:
         with tempfile.TemporaryDirectory() as root_name:

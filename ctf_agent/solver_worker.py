@@ -6048,6 +6048,11 @@ class ClaudePrintDriver(CodexAppServer):
         self.credential_path: Path | None = None
         self.api_key: bytearray | None = None
 
+    def _command_temp_path(self) -> Path:
+        # Startup attests Codex and Claude in the same scratch root.  Keep
+        # each provider's command files separate from both credential homes.
+        return self.claude_home.parent / "claude-command-tmp"
+
     def _safe_env(self) -> dict[str, str]:
         safe = {
             key: os.environ[key]
@@ -6057,7 +6062,7 @@ class ClaudePrintDriver(CodexAppServer):
         # Claude's Bash tool executes in the command AppArmor domain. Its
         # subprocess temporary files must be job-scoped but outside the
         # credential home, which that domain intentionally cannot read.
-        temporary = self.claude_home.parent / "command-tmp"
+        temporary = self._command_temp_path()
         safe.update(
             {
                 "HOME": str(self.claude_home),
@@ -6199,7 +6204,7 @@ class ClaudePrintDriver(CodexAppServer):
             self.claude_home.mkdir(parents=True, mode=0o700, exist_ok=False)
         for child in ("tmp", "config", "cache"):
             (self.claude_home / child).mkdir(mode=0o700)
-        (self.claude_home.parent / "command-tmp").mkdir(mode=0o700, exist_ok=False)
+        self._command_temp_path().mkdir(mode=0o700, exist_ok=False)
         output = (await self._bounded_command(["--version"], maximum=512)).decode("utf-8", errors="replace")
         match = re.search(r"(?<![0-9])(\d+\.\d+\.\d+)(?![0-9])", output)
         if not match or match.group(1) != self.expected_version:
