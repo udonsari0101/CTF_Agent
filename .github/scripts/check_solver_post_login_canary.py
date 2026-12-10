@@ -7,8 +7,11 @@ import ast
 import io
 import json
 import os
+import stat
+import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,6 +65,8 @@ class PostLoginCanaryTests(unittest.TestCase):
         for path in (self.exchange, self.scratch, self.challenge):
             path.mkdir()
         self.driver = object.__new__(CodexAppServer)
+        self.driver.codex_home = root / "home"
+        self.driver.challenge = self.scratch
         self.driver.pid = os.getpid()
         self.driver.safe_startup_stderr = None
         self.driver.sandbox_checks = {}
@@ -110,6 +115,23 @@ class PostLoginCanaryTests(unittest.TestCase):
             self.assertEqual(
                 _post_login_canary_profile(object.__new__(ClaudePrintDriver)), "full"
             )
+
+    def test_full_canary_uses_provider_sibling_temp_in_ready_and_job_layouts(self) -> None:
+        for layout in ("ctf-attest-example", "ctf-job-example"):
+            with self.subTest(layout=layout):
+                job_root = self.scratch.parent / layout
+                workdir = job_root / "competition" / "challenge" / "codex-workdir"
+                workdir.mkdir(parents=True)
+                self.driver.codex_home = job_root / "home"
+                self.checks = self.full_checks(external=True)
+                with patch.dict(os.environ, {"CTF_SOLVER_EXTERNAL_SANDBOX": "true"}):
+                    asyncio.run(self.driver.sandbox_canary(
+                        os.getpid(), self.exchange, workdir, self.challenge,
+                    ))
+                command = self.requests[-1]["command"]
+                self.assertEqual(command[-5], str(workdir))
+                self.assertEqual(command[-4], str(job_root / "command-tmp"))
+                self.assertNotEqual(command[-4], str(workdir / "command-tmp"))
 
     def test_claude_still_runs_the_full_post_login_probe_when_flag_is_on(self) -> None:
         driver = object.__new__(ClaudePrintDriver)
@@ -545,6 +567,109 @@ class PostLoginCanaryTests(unittest.TestCase):
             "phase": "canary_native",
             "duration_ms": 37,
         })
+
+
+class CodexCommandTempTests(unittest.TestCase):
+    def test_shell_tool_temp_is_writable_without_exposing_provider_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as root_name:
+            root = Path(root_name)
+            home = root / "home"
+            challenge = root / "challenge"
+            challenge.mkdir()
+            driver = CodexAppServer(
+                home, challenge, command_prefix=["codex"],
+                expected_version=REQUIRED_CODEX_VERSION,
+            )
+            captured: dict[str, object] = {}
+
+            async def capture_launch(*args: object, **kwargs: object) -> object:
+                captured["argv"] = args
+                captured["env"] = kwargs["env"]
+                raise OSError("stop before starting a real provider")
+
+            with patch.dict(os.environ, {
+                "CTF_SOLVER_LOCAL_DESKTOP": "false",
+                "CTF_SOLVER_EXTERNAL_SANDBOX": "true",
+            }):
+                with patch("ctf_agent.solver_worker.asyncio.create_subprocess_exec", new=capture_launch):
+                    with self.assertRaises(WorkerRefusal) as raised:
+                        asyncio.run(driver.start())
+            self.assertEqual(raised.exception.error.code, "codex_start_failed")
+            provider_env = captured["env"]
+            self.assertIsInstance(provider_env, dict)
+            self.assertEqual(provider_env["CODEX_HOME"], str(home))
+            self.assertEqual(provider_env["TMPDIR"], str(home / "tmp"))
+
+            args = captured["argv"]
+            self.assertIsInstance(args, tuple)
+            overrides = {}
+            for index, arg in enumerate(args[:-1]):
+                if arg != "-c":
+                    continue
+                option = args[index + 1]
+                if not isinstance(option, str) or not option.startswith("shell_environment_policy.set."):
+                    continue
+                parsed = tomllib.loads(option)
+                overrides.update(parsed["shell_environment_policy"]["set"])
+            command_tmp = root / "command-tmp"
+            self.assertTrue(command_tmp.is_dir())
+            self.assertFalse(command_tmp.is_symlink())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(command_tmp.stat().st_mode), 0o700)
+            for key in ("TMPDIR", "TMP", "TEMP"):
+                self.assertEqual(overrides.get(key), str(command_tmp))
+            self.assertFalse(command_tmp.is_relative_to(home))
+
+            tool_env = dict(provider_env, **overrides)
+            child = subprocess.run(
+                [sys.executable, "-c", "import os,tempfile; "
+                 "f=tempfile.NamedTemporaryFile(delete=False); "
+                 "print(os.path.dirname(f.name)); f.close(); os.unlink(f.name)"],
+                cwd=challenge, env=tool_env, capture_output=True, text=True,
+                timeout=10, check=True,
+            )
+            self.assertEqual(Path(child.stdout.strip()), command_tmp)
+
+    def test_local_command_temp_stays_in_writable_challenge_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as root_name:
+            root = Path(root_name)
+            challenge = root / "competition" / "challenge" / "codex-workdir"
+            challenge.mkdir(parents=True)
+            driver = CodexAppServer(root / "home", challenge, command_prefix=["codex"])
+            captured: dict[str, object] = {}
+
+            async def capture_launch(*args: object, **kwargs: object) -> object:
+                captured["argv"] = args
+                captured["env"] = kwargs["env"]
+                raise OSError("stop before starting a real provider")
+
+            with patch.dict(os.environ, {
+                "CTF_SOLVER_LOCAL_DESKTOP": "true",
+                "CTF_SOLVER_EXTERNAL_SANDBOX": "false",
+            }):
+                with patch("ctf_agent.solver_worker.asyncio.create_subprocess_exec", new=capture_launch):
+                    with self.assertRaises(WorkerRefusal):
+                        asyncio.run(driver.start())
+            command_tmp = challenge / ".command-tmp"
+            self.assertTrue(command_tmp.is_dir())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(command_tmp.stat().st_mode), 0o700)
+            options = [
+                value for index, value in enumerate(captured["argv"])
+                if index > 0 and captured["argv"][index - 1] == "-c"
+                and isinstance(value, str)
+                and value.startswith("shell_environment_policy.set.")
+            ]
+            overrides = {}
+            for option in options:
+                overrides.update(tomllib.loads(option)["shell_environment_policy"]["set"])
+            self.assertEqual({key: str(command_tmp) for key in ("TMPDIR", "TMP", "TEMP")}, overrides)
+            child = subprocess.run(
+                [sys.executable, "-c", "import tempfile; f=tempfile.NamedTemporaryFile(); print(f.name)"],
+                env=dict(captured["env"], **overrides), cwd=challenge,
+                capture_output=True, text=True, timeout=10, check=True,
+            )
+            self.assertEqual(Path(child.stdout.strip()).parent, command_tmp)
 
 
 if __name__ == "__main__":

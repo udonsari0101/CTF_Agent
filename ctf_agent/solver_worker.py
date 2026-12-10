@@ -3514,6 +3514,14 @@ class CodexAppServer:
             "excludeTmpdirEnvVar": True,
         }
 
+    def _command_temp_path(self) -> Path:
+        # The local Codex permission profile writes only inside the challenge
+        # workdir. Production's command AppArmor profile can use the sibling
+        # job scratch but cannot enter the provider's credential home.
+        if self._uses_local_permissions():
+            return self.challenge / ".command-tmp"
+        return self.codex_home.parent / "command-tmp"
+
     def command_arguments(self) -> list[str]:
         multi_agent = _codex_subagents_enabled(self.configuration, getattr(self, "subagents_enabled", None))
         command = [
@@ -3522,6 +3530,14 @@ class CodexAppServer:
             "-c", "analytics.enabled=false",
             "-c", f"agents.enabled={'true' if multi_agent else 'false'}",
         ]
+        # Codex itself keeps private temporary state under CODEX_HOME. Its
+        # model-run shell tools must use a different directory: the command
+        # AppArmor profile intentionally cannot enter the credential home.
+        command_tmp = str(self._command_temp_path())
+        for key in ("TMPDIR", "TMP", "TEMP"):
+            command.extend((
+                "-c", f"shell_environment_policy.set.{key}={json.dumps(command_tmp)}",
+            ))
         if self._uses_local_permissions():
             # Codex 0.164's legacy workspaceWrite policy creates an inner
             # writable /dev/shm even when Docker mounted it read-only. Named
@@ -3583,6 +3599,7 @@ class CodexAppServer:
             self.codex_home.mkdir(parents=True, mode=0o700, exist_ok=False)
         temporary = self.codex_home / "tmp"
         temporary.mkdir(mode=0o700)
+        self._command_temp_path().mkdir(mode=0o700, exist_ok=False)
         safe_env = {
             key: os.environ[key]
             for key in ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR")
@@ -3805,7 +3822,7 @@ class CodexAppServer:
         )
         canary_context = (
             external, worker_pid, self.pid, str(exchange), str(scratch),
-            str(challenge_source), sys.executable,
+            str(challenge_source), str(self._command_temp_path()), sys.executable,
             json.dumps(sandbox_parameters, sort_keys=True),
         )
         if profile == "full":
@@ -3830,7 +3847,7 @@ class CodexAppServer:
 
         script = r'''
 import errno,hashlib,json,mmap,os,secrets,shutil,socket,subprocess,sys,time
-input_root,input_probe,input_control,input_auth,input_api_key,input_digest,worker,worker_identity,server,server_identity,exchange,scratch,challenge,sandbox_mode,canary_profile=sys.argv[1:]
+input_root,input_probe,input_control,input_auth,input_api_key,input_digest,worker,worker_identity,server,server_identity,exchange,scratch,command_tmp,challenge,sandbox_mode,canary_profile=sys.argv[1:]
 result={}
 mountinfo_readable=True
 try:
@@ -4019,6 +4036,20 @@ result["toolchain_binaries_functional"]=False
 result["toolchain_browser_functional"]=False
 result["toolchain_trace_functional"]=False
 result["toolchain_python_functional"]=False
+command_temp_ok=(
+    all(os.environ.get(key)==command_tmp for key in ("TMPDIR","TMP","TEMP"))
+    and os.path.isdir(command_tmp) and not os.path.islink(command_tmp)
+)
+if command_temp_ok:
+    command_probe=os.path.join(command_tmp,"canary-"+nonce)
+    try:
+        descriptor=os.open(command_probe,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        try: os.write(descriptor,b"ok")
+        finally: os.close(descriptor)
+    except OSError: command_temp_ok=False
+    finally:
+        try: os.unlink(command_probe)
+        except OSError: pass
 try:
     for directory in (tool_root,tool_home,tool_cache,tool_tmp):
         os.mkdir(directory,0o700)
@@ -4035,7 +4066,7 @@ try:
         probe=os.path.join(directory,"probe")
         with open(probe,"wb") as handle: handle.write(b"ok")
         os.unlink(probe)
-    result["toolchain_environment_writable"]=True
+    result["toolchain_environment_writable"]=command_temp_ok
     native_started_ns=time.monotonic_ns()
     commands=(
         "r2","ffuf","yara","gdb-multiarch","git","strace","ltrace",
@@ -4216,7 +4247,8 @@ print(json.dumps(result,separators=(",",":")))
                         *input_arguments,
                         str(worker_pid), proc_identity(worker_pid),
                         str(self.pid), proc_identity(self.pid),
-                        str(exchange), str(scratch), str(challenge_source),
+                        str(exchange), str(scratch),
+                        str(self._command_temp_path()), str(challenge_source),
                         "external" if external else "codex",
                         profile,
                     ],
