@@ -9,6 +9,8 @@ Field manual for cracking a checker binary/artifact. The win condition is **inve
 ## Triage: fingerprint before opening a decompiler
 ```
 file ./chal
+ls -l ./chal                              # a ZIP-extracted ELF may have lost its executable bit
+# If file confirms an ELF without +x: mkdir -p tmp && cp ./chal tmp/chal && chmod u+x tmp/chal; run the writable copy
 rabin2 -I ./chal                          # arch/bits/pic/nx/canary/lang in one shot
 strings -n6 ./chal | grep -iE 'flag|ctf|correct|wrong|nope|key|pass'
 strings -e l ./chal                       # UTF-16: Windows / .NET
