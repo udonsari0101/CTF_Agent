@@ -28,6 +28,7 @@ class ProgressNudgeTests(unittest.TestCase):
         self.challenge = Path(self.temporary.name)
         (self.challenge / "notes").mkdir()
         self.driver = object.__new__(worker.CodexAppServer)
+        self.driver.codex_home = self.challenge / "home"
         self.driver.structured_discovery = False
         self.manifest = SimpleNamespace(
             configuration=ModelConfiguration("codex", "gpt-6-sol", "high"),
