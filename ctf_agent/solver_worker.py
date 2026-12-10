@@ -1966,6 +1966,33 @@ def _validated_remote_request(path: Path) -> str | None:
     return note
 
 
+def _max_request_marker_lines(value: str) -> set[int]:
+    """Find standalone requests outside Markdown fenced examples."""
+
+    markers: set[int] = set()
+    fence_char = ""
+    fence_length = 0
+    for index, line in enumerate(value.splitlines()):
+        stripped = line.lstrip(" ")
+        if len(line) - len(stripped) <= 3 and stripped and stripped[0] in "`~":
+            char = stripped[0]
+            length = len(stripped) - len(stripped.lstrip(char))
+            if length >= 3:
+                if not fence_char:
+                    fence_char, fence_length = char, length
+                    continue
+                if (
+                    char == fence_char
+                    and length >= fence_length
+                    and not stripped[length:].strip()
+                ):
+                    fence_char, fence_length = "", 0
+                    continue
+        if not fence_char and line.strip() == "MAX_REQUIRED":
+            markers.add(index)
+    return markers
+
+
 def _max_reasoning_requested(workdir: Path) -> bool:
     """Accept only the agent's explicit, standalone MAX_REQUIRED handoff."""
 
@@ -1974,24 +2001,27 @@ def _max_reasoning_requested(workdir: Path) -> bool:
     )
     if note is None:
         return False
-    return any(line.strip() == "MAX_REQUIRED" for line in note.splitlines())
+    return bool(_max_request_marker_lines(note))
 
 
 def _message_requests_max_reasoning(message: object) -> bool:
     """An agent message requests max reasoning only with the standalone marker line."""
 
-    return isinstance(message, str) and any(
-        line.strip() == "MAX_REQUIRED" for line in message.splitlines()
-    )
+    return isinstance(message, str) and bool(_max_request_marker_lines(message))
 
 
 def _next_note_documented(workdir: Path) -> bool:
-    """The agent recorded something in NEXT.md to support a final-answer request."""
+    """Require content beyond the request marker in NEXT.md."""
 
     note = _read_solver_text(
         workdir / "notes" / "NEXT.md", MAX_SOLVER_NOTES_BYTES
     )
-    return bool(note and note.strip())
+    return bool(
+        note and any(
+            line.strip() and line.strip() != "MAX_REQUIRED"
+            for line in note.splitlines()
+        )
+    )
 
 
 def _ultra_request_evidence(workdir: Path) -> str | None:
@@ -2064,12 +2094,13 @@ def _consume_max_reasoning_request(workdir: Path) -> bool:
         ) from exc
     path = notes / "NEXT.md"
     note = _read_solver_text(path, MAX_SOLVER_NOTES_BYTES)
-    if note is None or not any(
-        line.strip() == "MAX_REQUIRED" for line in note.splitlines()
-    ):
+    if note is None:
+        return False
+    marker_lines = _max_request_marker_lines(note)
+    if not marker_lines:
         return False
     retained = [
-        line for line in note.splitlines() if line.strip() != "MAX_REQUIRED"
+        line for index, line in enumerate(note.splitlines()) if index not in marker_lines
     ]
     normalized = "\n".join(retained).rstrip("\n") + "\n"
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
@@ -5544,12 +5575,10 @@ is a fresh isolated job; do not repeat completed work.
                     and effective_manifest.configuration.provider == "codex"
                     and effective_manifest.configuration.reasoning_effort not in {"max", "ultra"}
                     and objective_evidence
+                    and _next_note_documented(challenge)
                     and (
                         _max_reasoning_requested(challenge)
-                        or (
-                            getattr(self, "_last_turn_max_requested", False)
-                            and _next_note_documented(challenge)
-                        )
+                        or getattr(self, "_last_turn_max_requested", False)
                     )
                 ):
                     if cancelled.is_set():
