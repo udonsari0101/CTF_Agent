@@ -802,7 +802,12 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertEqual((self.challenge / "notes" / "NEXT.md").read_text(encoding="utf-8"), note)
 
     def test_final_answer_marker_needs_tool_evidence_and_a_documented_blocker(self) -> None:
-        for tool, note in ((False, "Blocker and next experiment.\n"), (True, None), (True, " \n")):
+        for tool, note in (
+            (False, "Blocker and next experiment.\n"),
+            (True, None),
+            (True, " \n"),
+            (True, "MAX_REQUIRED\n"),
+        ):
             with self.subTest(tool=tool, note=note):
                 self.progress_codes.clear()
                 (self.challenge / "notes" / "NEXT.md").unlink(missing_ok=True)
@@ -812,6 +817,22 @@ class ProgressNudgeTests(unittest.TestCase):
                 )
                 self.assertEqual(efforts, ["xhigh", "xhigh"])
                 self.assertNotIn("reasoning_escalated", self.progress_codes)
+
+    def test_fenced_marker_in_next_note_is_quoted_evidence_not_a_request(self) -> None:
+        path = self.challenge / "notes" / "NEXT.md"
+        path.write_text(
+            "Observed tool output:\n```text\nMAX_REQUIRED\n```\n"
+            "Next experiment: compare the control response.\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(worker._max_reasoning_requested(self.challenge))
+        self.assertFalse(worker._consume_max_reasoning_request(self.challenge))
+        path.write_text(
+            path.read_text(encoding="utf-8") + "MAX_REQUIRED\n", encoding="utf-8"
+        )
+        self.assertTrue(worker._max_reasoning_requested(self.challenge))
+        self.assertTrue(worker._consume_max_reasoning_request(self.challenge))
+        self.assertEqual(path.read_text(encoding="utf-8").count("MAX_REQUIRED"), 1)
 
     def test_final_answer_marker_is_not_carried_into_a_later_turn(self) -> None:
         self.manifest.max_reasoning_available = True
@@ -893,6 +914,9 @@ class ProgressNudgeTests(unittest.TestCase):
             ("I have not used MAX_REQUIRED because one test remains.", False),
             ("`MAX_REQUIRED`", False),
             ("- MAX_REQUIRED", False),
+            ("Quoted output:\n```text\nMAX_REQUIRED\n```", False),
+            ("Quoted output:\n~~~text\nMAX_REQUIRED\n~~~", False),
+            ("```text\nMAX_REQUIRED\n```\nMAX_REQUIRED", True),
             ("No flag yet.", False),
         ):
             with self.subTest(text=text):
