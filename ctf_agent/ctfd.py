@@ -138,6 +138,7 @@ _CTFD_PLATFORM_PATH = re.compile(
     re.I,
 )
 _DREAMHACK_CHALLENGE_PATH = re.compile(r"/wargame/challenges/[0-9]+/?", re.I)
+_CTFD_CHALLENGE_PAGE_PATH = re.compile(r"/challenges(?:/[^/]+)?/?", re.I)
 _ANCHOR_HREF_CONTEXT = re.compile(r"<a\b[^>]{0,300}\bhref\s*=\s*['\"]?$", re.I)
 _ANCHOR_LABEL = re.compile(r"^['\"]?[^>]{0,120}>(.*?)</a\s*>", re.I | re.S)
 _REFERENCE_LINK_LABEL = re.compile(
@@ -223,6 +224,11 @@ def description_connection_info(description: str, site_url: str = "") -> tuple[s
         # A DreamHack challenge page identifies the problem, not its spawned
         # service. It can appear in a manually entered brief or a CTFd import.
         if host in {"dreamhack.io", "www.dreamhack.io"} and _DREAMHACK_CHALLENGE_PATH.fullmatch(parsed.path):
+            continue
+        # A CTFd challenge permalink identifies a problem on the platform.
+        # Preserve an explicitly labelled service URL on the same route, but
+        # never treat a fragment link to a challenge card as a service.
+        if _CTFD_CHALLENGE_PAGE_PATH.fullmatch(parsed.path) and (parsed.fragment or not service_cue):
             continue
         # A guide or documentation link is not a service merely because it is
         # the only URL in the brief. An explicit target cue can still name a
