@@ -516,6 +516,7 @@ class LoginForm(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.forms = []
+        self.scripts = []
         self.current = None
 
     def handle_starttag(self, tag, attrs):
@@ -524,6 +525,8 @@ class LoginForm(HTMLParser):
             self.current = {"action": attrs.get("action", ""), "method": attrs.get("method", "get").lower(), "fields": {}}
         elif tag == "input" and self.current is not None and attrs.get("name"):
             self.current["fields"][attrs["name"]] = attrs.get("value", "")
+        elif tag == "script" and attrs.get("src"):
+            self.scripts.append(attrs["src"])
 
     def handle_endtag(self, tag):
         if tag == "form" and self.current is not None:
@@ -672,6 +675,10 @@ class CTFdClient:
                 next_url = normalize_url(urljoin(current, location))
                 if origin(current)[0] == "https" and origin(next_url)[0] != "https":
                     raise CTFdError("HTTPS redirects may not downgrade to HTTP.")
+                if api and urlsplit(next_url).path.rstrip("/") in {"/login", "/auth/login"}:
+                    if self.auth_type == "token":
+                        raise CTFdError("The CTFd site did not accept this access token; it requires a login session.")
+                    raise CTFdError("The CTFd API redirected to login. Check the saved session.")
                 if method == "POST":
                     if response.status in {307, 308}:
                         raise CTFdError("The login endpoint requested an unsupported credential redirect.")
@@ -696,6 +703,10 @@ class CTFdClient:
                     code = error.get("code") if isinstance(error, dict) else None
                     if code == "competition_closed":
                         raise CTFdError("The CTFd site has not opened challenge access yet or the competition has closed.")
+                    message = error.get("message") if isinstance(error, dict) else None
+                    if (api and urlsplit(current).path.startswith("/api/v1/challenges")
+                            and isinstance(message, str) and "not started yet" in message.casefold()):
+                        raise CTFdError("The CTFd competition has not started yet. Login can be checked now; challenges are not visible.")
                     if code == "login_required" and self.auth_type == "token":
                         raise CTFdError("The CTFd site did not accept this access token. Check the token or use username and password.")
                 raise CTFdError("CTFd denied access. Check the selected authentication method and challenge visibility.")
@@ -725,14 +736,18 @@ class CTFdClient:
                 # Some CTFd-compatible sites use a Next.js login page and a
                 # same-origin JSON session API instead of CTFd's HTML form.
                 # Older pages advertise that API in an inline bootstrap. Newer
-                # pages render a plain JS form; confirm both its credential
-                # fields and the same-origin session API before posting secrets.
+                # pages render a plain JS form or no HTML form at all. Confirm
+                # the login API in a bounded same-origin script before posting.
                 if ("window.__ctfdInitialRequests" in login_html
                         and '"/api/v2/auth/check/cookie"' in login_html) or (
                             self._has_json_login_form(parser, login_url)
                             and self._has_json_session_api()
                         ):
                     self._authenticate_json_session()
+                    return
+                prepare = self._json_bundle_login_prepare(parser, login_url)
+                if prepare is not None and self._has_json_session_api():
+                    self._authenticate_json_session(prepare=prepare)
                     return
                 raise CTFdError("The site does not expose the supported CTFd password login form. Use an API token if SSO or CAPTCHA is required.")
             # The login-form nonce proves the credential POST, but CTFd
@@ -771,6 +786,44 @@ class CTFdClient:
                 continue
         return False
 
+    def _json_bundle_login_prepare(self, parser: LoginForm, login_url: str) -> bool | None:
+        """Return the advertised prepare requirement for a verified JS login.
+
+        Script URLs and their response sizes are bounded. Only same-origin
+        Next.js chunks loaded by the login page can authorize sending the
+        password to the site's JSON login endpoint.
+        """
+
+        if urlsplit(login_url).path.rstrip("/") != "/auth/login" or len(parser.scripts) > 24:
+            return None
+        seen = set()
+        for source in parser.scripts:
+            if not isinstance(source, str) or len(source) > 512:
+                continue
+            try:
+                script_url = normalize_url(urljoin(login_url, source))
+            except CTFdError:
+                continue
+            parts = urlsplit(script_url)
+            if (origin(script_url) != origin(self.url) or script_url in seen or
+                    not re.fullmatch(r"/_next/static/chunks/[A-Za-z0-9_/-]+\.js", parts.path)):
+                continue
+            seen.add(script_url)
+            response, _ = self._request(
+                script_url, min(self.limits.json_bytes, 1024 * 1024),
+                same_origin=True, allow_error_status=True,
+            )
+            if response.status != 200 or response.headers.get("content-type", "").split(";", 1)[0].strip().lower() not in {
+                    "application/javascript", "text/javascript", "application/x-javascript"}:
+                continue
+            script = response.content
+            def advertises(path: bytes) -> bool:
+                return b'"' + path + b'"' in script or b"'" + path + b"'" in script
+            if (advertises(b"/api/v2/auth/login") and
+                    advertises(b"/api/v2/auth/check/cookie")):
+                return advertises(b"/api/v2/auth/login/prepare")
+        return None
+
     def _has_json_session_api(self) -> bool:
         response, _ = self._request(
             self.url + "/api/v2/auth/check/cookie", self.limits.json_bytes,
@@ -788,12 +841,13 @@ class CTFdClient:
                 and payload.get("success") is False
                 and payload.get("authenticated") is False)
 
-    def _authenticate_json_session(self):
+    def _authenticate_json_session(self, *, prepare: bool = True):
         credentials = json.dumps(
             {"name": self.username, "password": self.password},
             ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8")
-        for endpoint in ("/api/v2/auth/login/prepare", "/api/v2/auth/login"):
+        endpoints = ("/api/v2/auth/login/prepare", "/api/v2/auth/login") if prepare else ("/api/v2/auth/login",)
+        for endpoint in endpoints:
             response, _ = self._request(
                 self.url + endpoint, self.limits.json_bytes, api=True,
                 method="POST", body=credentials, same_origin=True,

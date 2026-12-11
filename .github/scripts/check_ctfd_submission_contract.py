@@ -42,7 +42,7 @@ def fake_resolver(host: str, port: int, *, type: int):
 
 class FakeTransport:
     def __init__(self, mode: str):
-        if mode not in {"token", "token_closed", "html", "html_late", "json", "json_redirect", "json_unsupported", "sso"}:
+        if mode not in {"token", "token_closed", "token_redirect", "html", "html_late", "json", "json_redirect", "json_unsupported", "sso"}:
             raise ValueError(mode)
         self.mode = mode
         self.requests: list[dict] = []
@@ -63,7 +63,7 @@ class FakeTransport:
 
         # The transport also verifies what a real site would need in order to
         # accept a request; an in-memory success response alone proves little.
-        if self.mode in {"token", "token_closed"}:
+        if self.mode in {"token", "token_closed", "token_redirect"}:
             assert headers.get("Authorization") == "Token offline-token"
             assert "Cookie" not in headers
         else:
@@ -134,6 +134,8 @@ class FakeTransport:
             return self._json({"needs_consent": False} if path.endswith("/prepare") else {}, cookies=cookies)
 
         if method == "GET" and path == "/api/v1/users/me":
+            if self.mode == "token_redirect":
+                return Response(302, {"location": "/auth/login"}, b"")
             if self.mode in {"html", "html_late"}:
                 assert headers.get("Cookie") == "session=html-cookie"
             if self.mode in {"json", "json_redirect"}:
@@ -160,6 +162,52 @@ class FakeTransport:
                 assert "CSRF-Token" not in headers
             return self._json({"status": "correct", "message": "Accepted"})
 
+        raise AssertionError(f"Unexpected remote request: {method} {path}")
+
+
+class ScriptLoginTransport:
+    """A CTFd v2 login page that advertises its API only in a JS chunk."""
+
+    def __init__(self, *, advertised=True, script_src="/_next/static/chunks/login.js"):
+        self.advertised = advertised
+        self.script_src = script_src
+        self.requests = []
+
+    def __call__(self, target, headers, maximum, timeout, deadline, **kwargs):
+        del maximum, timeout, deadline
+        method = kwargs.get("method", "GET")
+        path = urlsplit(target.url).path
+        self.requests.append((method, path))
+        assert "Authorization" not in headers
+        if method == "GET" and path == "/login":
+            return Response(307, {"location": "/auth/login"}, b"")
+        if method == "GET" and path == "/auth/login":
+            html = f'<script src="{self.script_src}"></script>'
+            return Response(200, {"content-type": "text/html"}, html.encode())
+        if method == "GET" and path == "/_next/static/chunks/login.js":
+            source = (b'const login="/api/v2/auth/login",'
+                      b'check="/api/v2/auth/check/cookie";') if self.advertised else b'const login="/other";'
+            return Response(200, {"content-type": "application/javascript"}, source)
+        if method == "GET" and path == "/api/v2/auth/check/cookie":
+            return Response(401, {"content-type": "application/json"},
+                            b'{"success":false,"authenticated":false}')
+        if method == "POST" and path == "/api/v2/auth/login":
+            assert json.loads(kwargs["body"]) == {"name": "offline-user", "password": "offline-password"}
+            assert headers.get("Content-Type") == "application/json"
+            return Response(200, {"content-type": "application/json"},
+                            b'{"success":true,"data":{}}',
+                            ("session=bundle-cookie; Path=/; Secure; HttpOnly",))
+        if method == "GET" and path == "/api/v1/users/me":
+            assert headers.get("Cookie") == "session=bundle-cookie"
+            return Response(200, {"content-type": "application/json"},
+                            b'{"success":true,"data":{"id":7,"name":"offline-user"}}')
+        if method == "GET" and path == "/challenges":
+            assert headers.get("Cookie") == "session=bundle-cookie"
+            return Response(200, {"content-type": "text/html"}, b"<h1>Not open yet</h1>")
+        if method == "GET" and path == "/api/v1/challenges":
+            assert headers.get("Cookie") == "session=bundle-cookie"
+            return Response(403, {"content-type": "application/json"},
+                            b'{"success":false,"message":"2026 Example FINAL has not started yet"}')
         raise AssertionError(f"Unexpected remote request: {method} {path}")
 
 
@@ -197,6 +245,7 @@ def client_for(mode: str) -> tuple[CTFdClient, FakeTransport]:
     transport = FakeTransport(mode)
     auth = {"token": {"auth_type": "token", "token": "offline-token"},
             "token_closed": {"auth_type": "token", "token": "offline-token"},
+            "token_redirect": {"auth_type": "token", "token": "offline-token"},
             "html": {"auth_type": "password", "username": "offline-user",
                      "password": "offline-password"},
             "html_late": {"auth_type": "password", "username": "offline-user",
@@ -213,6 +262,29 @@ def client_for(mode: str) -> tuple[CTFdClient, FakeTransport]:
 
 
 class CTFdClientContract(unittest.TestCase):
+    def test_script_only_json_login_validates_before_challenges_open(self):
+        transport = ScriptLoginTransport()
+        client = CTFdClient(SITE, auth_type="password", username="offline-user",
+                            password="offline-password", resolver=fake_resolver, transport=transport)
+        client.validate()
+        self.assertEqual(client.submission_readiness(), (False, "csrf_unavailable"))
+        self.assertIn(("POST", "/api/v2/auth/login"), transport.requests)
+        self.assertNotIn(("POST", "/api/v2/auth/login/prepare"), transport.requests)
+        with self.assertRaisesRegex(CTFdError, "not started yet"):
+            client.preview()
+
+    def test_script_login_requires_same_origin_advertised_api(self):
+        for script_src, advertised in (("/_next/static/chunks/login.js", False),
+                                       ("https://untrusted.example.test/login.js", True)):
+            with self.subTest(script_src=script_src, advertised=advertised):
+                transport = ScriptLoginTransport(advertised=advertised, script_src=script_src)
+                client = CTFdClient(SITE, auth_type="password", username="offline-user",
+                                    password="offline-password", resolver=fake_resolver,
+                                    transport=transport)
+                with self.assertRaises(CTFdError):
+                    client.validate()
+                self.assertFalse(any(method == "POST" for method, _ in transport.requests))
+
     def test_token_connection_is_ready_and_submits_without_csrf(self):
         client, transport = client_for("token")
         client.validate()
@@ -225,6 +297,13 @@ class CTFdClientContract(unittest.TestCase):
         self.assertIn("/api/v1/users/me", paths)
         self.assertNotIn("/api/v1/challenges", paths)
         self.assertEqual(paths.count("/api/v1/challenges/attempt"), 1)
+
+    def test_token_login_redirect_is_not_confused_with_unopened_challenges(self):
+        client, transport = client_for("token_redirect")
+        with self.assertRaisesRegex(CTFdError, "access token"):
+            client.validate()
+        self.assertEqual([(item["method"], item["path"]) for item in transport.requests],
+                         [("GET", "/api/v1/users/me")])
 
     def test_token_can_be_prepared_before_challenge_list_opens(self):
         client, transport = client_for("token_closed")
