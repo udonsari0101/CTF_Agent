@@ -87,10 +87,10 @@ except ImportError:  # pragma: no cover - Windows development host
 EXCHANGE_PROTOCOL = 1
 MAX_SOLVER_NOTES_BYTES = 1_000_000
 WORKER_ATTACHMENT_ACTIVITY_SOURCE = "worker_attachment"
-REQUIRED_CODEX_VERSION = os.environ.get("CTF_IMAGE_CODEX_VERSION", "0.172.0")
+REQUIRED_CODEX_VERSION = os.environ.get("CTF_IMAGE_CODEX_VERSION", "0.177.1")
 if not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", REQUIRED_CODEX_VERSION):
     raise RuntimeError("CTF_IMAGE_CODEX_VERSION must be an exact semantic version")
-REQUIRED_CLAUDE_VERSION = os.environ.get("CTF_IMAGE_CLAUDE_VERSION", "2.1.332")
+REQUIRED_CLAUDE_VERSION = os.environ.get("CTF_IMAGE_CLAUDE_VERSION", "2.1.341")
 if not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", REQUIRED_CLAUDE_VERSION):
     raise RuntimeError("CTF_IMAGE_CLAUDE_VERSION must be an exact semantic version")
 def _nonnegative_int_setting(name: str, default: int) -> int:
