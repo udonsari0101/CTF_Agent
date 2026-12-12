@@ -4201,14 +4201,113 @@ function editRelatedEvidence(relatedId) {
   if (!target || !source || source.status !== 'solved') throw new Error(i18n.t('완료한 연결 문제를 선택하세요.'));
   const flagChoice = source.evidence_can_share_flag
     ? `<label class="related-evidence-flag"><input type="checkbox" name="include_flag" ${source.evidence_include_flag ? 'checked' : ''}>검증된 Flag도 공유</label>` : '';
+  const currentExcerpt = source.evidence_source_job_id
+    ? `<div class="related-evidence-current"><strong>${tr('현재 공유 중인 발췌')}</strong><pre data-i18n-ignore>${esc(source.evidence_excerpt_text || '')}</pre><small>${tr(source.evidence_active ? '새 발췌를 선택하지 않으면 현재 발췌가 유지됩니다.' : '기존 발췌는 재확인이 필요합니다. 다시 선택하세요.')}</small></div>` : '';
   const footer = `${source.evidence_verified_at ? '<button type="button" class="danger ghost" data-action="stop-related-evidence">공유 해제</button>' : ''}<button type="button" data-action="close-modal">취소</button><button type="submit" class="primary">공유 저장</button>`;
   openModal('검증 자료 공유', source.name,
-    `<label>확인한 관찰<textarea name="observation" maxlength="1200" placeholder="${tr('이 문제와 관련된 검증 사실만 입력하세요.')}">${esc(source.evidence_observation || '')}</textarea></label>${flagChoice}<p class="form-hint">현재 문제의 다음 풀이에만 전달됩니다. 원본 노트와 라이트업은 공유하지 않습니다.</p>`,
+    `<section class="related-evidence-source" aria-labelledby="related-evidence-source-title"><h3 id="related-evidence-source-title">${tr('선행 풀이에서 가져오기')}</h3><p class="form-hint">${tr('기록을 선택한 뒤 공유할 발췌를 확인하세요. 저장해야 전달됩니다.')}</p>${currentExcerpt}<label>${tr('풀이 기록')}<select name="source_job_id" disabled><option value="">${tr('풀이 기록을 불러오는 중입니다.')}</option></select></label><div class="related-evidence-search"><label>${tr('기록 검색어')}<input type="search" id="related-evidence-query" maxlength="64" placeholder="${tr('예: ticket, capsule, 주소')}"></label><button type="button" class="small ghost" data-action="search-related-evidence">${tr('기록 검색')}</button></div><input type="hidden" name="excerpt_query" value=""><div class="related-evidence-excerpts" role="radiogroup" aria-label="${tr('공유할 발췌')}"><p class="form-hint">${tr('풀이 기록을 선택하세요.')}</p></div></section><label>확인한 관찰<textarea name="observation" maxlength="1200" placeholder="${tr('선택한 발췌에 덧붙일 검증 사실을 입력하세요.')}">${esc(source.evidence_manual_observation ?? source.evidence_observation ?? '')}</textarea><span class="form-hint" id="related-evidence-note-limit" aria-live="polite"></span></label>${flagChoice}<p class="form-hint">${tr('저장된 자료는 다음 풀이에 전달됩니다. 진행 중인 풀이에도 전달을 시도합니다.')}</p>`,
     footer, 'related-evidence-form');
   const form = modal.querySelector('#related-evidence-form');
   form.dataset.workspaceId = target.workspace_id;
   form.dataset.challengeId = target.id;
   form.dataset.relatedId = source.id;
+  form.dataset.existingExcerpt = source.evidence_source_job_id ? 'true' : '';
+  form.dataset.canReuseExcerpt = source.evidence_source_job_id && source.evidence_active ? 'true' : '';
+  form._relatedEvidenceExcerpts = new Map();
+  form._existingEvidenceExcerpt = source.evidence_source_job_id ? {
+    jobId:source.evidence_source_job_id,hash:source.evidence_excerpt_sha256,text:source.evidence_excerpt_text
+  } : null;
+  form.querySelector('select[name="source_job_id"]').addEventListener('change', () => { void loadRelatedEvidenceExcerpts(form); });
+  form.querySelector('[data-action="search-related-evidence"]').addEventListener('click', () => { void loadRelatedEvidenceExcerpts(form); });
+  form.querySelector('#related-evidence-query').addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); void loadRelatedEvidenceExcerpts(form); }
+  });
+  form.addEventListener('change', event => {
+    if (event.target.name === 'excerpt_sha256') updateRelatedEvidenceNoteLimit(form);
+  });
+  updateRelatedEvidenceNoteLimit(form);
+  void loadRelatedEvidenceJobs(form);
+}
+
+function updateRelatedEvidenceNoteLimit(form) {
+  const textarea = form.querySelector('textarea[name="observation"]');
+  const hint = form.querySelector('#related-evidence-note-limit');
+  const hash = form.querySelector('input[name="excerpt_sha256"]:checked')?.value || '';
+  const previous = form.dataset.canReuseExcerpt ? form._existingEvidenceExcerpt : null;
+  const text = hash ? form._relatedEvidenceExcerpts?.get(hash) : previous?.text;
+  if (typeof text !== 'string') { textarea.maxLength = 1200; hint.textContent = ''; return; }
+  const jobId = hash ? form.querySelector('select[name="source_job_id"]')?.value || '' : previous.jobId;
+  const digest = hash || previous.hash;
+  const prefix = `[source_job:${jobId} sha256:${digest}]\n`;
+  const max = Math.max(0, 1200 - prefix.length - text.length - 1);
+  textarea.maxLength = max;
+  hint.textContent = i18n.format('선택한 발췌와 함께 입력할 수 있는 관찰은 최대 {n}자입니다.',{n:max});
+}
+
+function relatedEvidenceFormLive(form, generation) {
+  return modal.open && modalRendering === generation && modal.querySelector('#related-evidence-form') === form;
+}
+
+function relatedEvidenceBase(form) {
+  return `${path(form.dataset.challengeId,form.dataset.workspaceId)}/relations/${encodeURIComponent(form.dataset.relatedId)}/evidence`;
+}
+
+async function loadRelatedEvidenceJobs(form) {
+  const generation = modalRendering;
+  const select = form.querySelector('select[name="source_job_id"]');
+  const area = form.querySelector('.related-evidence-excerpts');
+  try {
+    const result = await api(`${relatedEvidenceBase(form)}/source-jobs`);
+    if (!relatedEvidenceFormLive(form,generation)) return;
+    const clean = formSnapshot(form) === form.dataset.initial;
+    const jobs = Array.isArray(result.jobs) ? result.jobs.filter(job => typeof job?.id === 'string') : [];
+    const options = jobs.map(job => {
+      const date = new Date(job.created_at);
+      const when = Number.isNaN(date.getTime()) ? '' : ` · ${date.toLocaleString(i18n.locale === 'ko' ? 'ko-KR' : 'en-US')}`;
+      const status = i18n.t({completed:'완료',failed:'실패',cancelled:'취소됨',running:'작업 중'}[job.status] || job.status || '');
+      return `<option value="${esc(job.id)}" data-i18n-ignore>${esc(`${job.id.slice(0,8)} · ${status}${when}`)}</option>`;
+    });
+    select.innerHTML = `<option value="">${tr('직접 입력')}</option>${options.join('')}`;
+    select.disabled = !jobs.length;
+    area.innerHTML = `<p class="form-hint">${tr(jobs.length ? '풀이 기록을 선택하세요.' : '공유할 풀이 기록이 없습니다. 관찰을 직접 입력할 수 있습니다.')}</p>`;
+    if (clean) form.dataset.initial = formSnapshot(form);
+  } catch {
+    if (!relatedEvidenceFormLive(form,generation)) return;
+    select.innerHTML = `<option value="">${tr('직접 입력')}</option>`;
+    select.disabled = true;
+    area.innerHTML = `<p class="form-hint">${tr('풀이 기록을 불러오지 못했습니다. 관찰을 직접 입력할 수 있습니다.')}</p>`;
+  }
+}
+
+async function loadRelatedEvidenceExcerpts(form) {
+  const generation = modalRendering;
+  const select = form.querySelector('select[name="source_job_id"]');
+  const area = form.querySelector('.related-evidence-excerpts');
+  const jobId = select?.value || '';
+  const request = String(Number(form.dataset.excerptRequest || 0) + 1);
+  form.dataset.excerptRequest = request;
+  form.querySelector('input[name="excerpt_query"]').value = '';
+  form._relatedEvidenceExcerpts = new Map();
+  updateRelatedEvidenceNoteLimit(form);
+  if (!jobId) {
+    area.innerHTML = `<p class="form-hint">${tr('풀이 기록을 선택하세요.')}</p>`;
+    return;
+  }
+  area.innerHTML = `<p class="form-hint">${tr('발췌를 불러오는 중입니다.')}</p>`;
+  const query = form.querySelector('#related-evidence-query')?.value.trim() || '';
+  const url = `${relatedEvidenceBase(form)}/source-jobs/${encodeURIComponent(jobId)}/excerpts${query ? `?query=${encodeURIComponent(query)}` : ''}`;
+  try {
+    const result = await api(url);
+    if (!relatedEvidenceFormLive(form,generation) || form.dataset.excerptRequest !== request || select.value !== jobId) return;
+    form.querySelector('input[name="excerpt_query"]').value = query;
+    const excerpts = Array.isArray(result.excerpts) ? result.excerpts.filter(item => /^[a-f0-9]{64}$/i.test(item?.sha256) && typeof item.text === 'string').slice(0,20) : [];
+    form._relatedEvidenceExcerpts = new Map(excerpts.map(item => [item.sha256,item.text]));
+    area.innerHTML = excerpts.length ? excerpts.map((item,index) => `<label class="related-evidence-excerpt"><input type="radio" name="excerpt_sha256" value="${esc(item.sha256)}"><span><strong>${esc(i18n.format('발췌 {n}',{n:index+1}))}</strong><span class="related-evidence-excerpt-text" data-i18n-ignore>${esc(item.text)}</span></span></label>`).join('')
+      : `<p class="form-hint">${tr(query ? '검색 결과가 없습니다. 다른 검색어를 사용하거나 관찰을 직접 입력하세요.' : '공유할 발췌가 없습니다. 검색하거나 관찰을 직접 입력하세요.')}</p>`;
+  } catch {
+    if (!relatedEvidenceFormLive(form,generation) || form.dataset.excerptRequest !== request) return;
+    area.innerHTML = `<p class="form-hint">${tr('발췌를 불러오지 못했습니다. 다시 검색하거나 관찰을 직접 입력하세요.')}</p>`;
+  }
 }
 
 async function loadRelatedChallenges(challenge) {
@@ -6751,13 +6850,28 @@ document.addEventListener('submit', event => {
     } else if (form.id === 'related-evidence-form') {
       const target = currentChallenge;
       if (!target || target.id !== form.dataset.challengeId || target.workspace_id !== form.dataset.workspaceId) throw new Error(i18n.t('문제를 다시 선택하세요.'));
+      const observation = typeof body.observation === 'string' ? body.observation : '';
+      const excerptHash = body.excerpt_sha256 || '';
+      const selectedJobId = body.source_job_id || '';
+      if (excerptHash && !selectedJobId) throw new Error(i18n.t('풀이 기록을 다시 선택하세요.'));
+      if (form.dataset.existingExcerpt && !excerptHash && !form.dataset.canReuseExcerpt) {
+        throw new Error(i18n.t('기존 발췌를 다시 선택해 재확인하세요.'));
+      }
+      if ((excerptHash || form.dataset.canReuseExcerpt) && observation.length > form.querySelector('textarea[name="observation"]').maxLength) {
+        throw new Error(i18n.t('선택한 발췌와 관찰의 길이가 공유 한도를 넘습니다.'));
+      }
       const result = await api(`${path(target.id,target.workspace_id)}/relations/${form.dataset.relatedId}/evidence`,
-        {method:'PUT',body:{observation:body.observation || '',include_flag:data.has('include_flag')}});
+        {method:'PUT',body:{observation,include_flag:data.has('include_flag'),
+          ...(excerptHash ? {source_job_id:selectedJobId,excerpt_sha256:excerptHash,excerpt_query:body.excerpt_query || ''} : {}),
+          reuse_existing_excerpt:Boolean(form.dataset.canReuseExcerpt && !excerptHash)}});
       target.related_challenges = result.related_challenges || [];
       modal.close();
       const area = detail.querySelector('#challenge-relations');
       if (area) area.innerHTML = relatedChallengeMarkup(target);
-      toast('검증 자료를 공유했습니다.');
+      const delivery = result.active_delivery?.status;
+      toast(i18n.t(delivery === 'queued' ? '진행 중인 풀이에도 자료를 전달하도록 예약했습니다.'
+        : delivery === 'unavailable' ? '자료를 저장했지만 진행 중인 풀이에는 전달하지 못했습니다. 다음 풀이부터 사용됩니다.'
+        : '검증 자료를 공유했습니다.'));
     } else if (form.id === 'new-workspace-form' || form.id === 'edit-workspace-form') {
       const edit = form.id === 'edit-workspace-form';
       body.open_challenge_after_create = data.has('open_challenge_after_create');

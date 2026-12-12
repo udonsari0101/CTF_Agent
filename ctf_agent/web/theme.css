@@ -988,8 +988,27 @@ details.solver-console-card[open] > summary::after { transform:rotate(45deg); }
 .related-item > div { min-width:0; flex:1 1 200px; }
 .related-item > div button { max-width:100%; overflow-wrap:anywhere; text-align:left; }
 .related-item > div small { display:block; }
+.modal:has(#related-evidence-form) { width:min(700px,calc(100vw - 24px)); }
+.related-evidence-source { display:grid; gap:10px; min-width:0; padding:14px; border:1px solid var(--border); border-radius:9px; background:var(--surface); }
+.related-evidence-source h3 { margin:0; font-size:14px; }
+.related-evidence-source .form-hint { margin:0; }
+.related-evidence-current { display:grid; gap:6px; min-width:0; padding:10px; border:1px solid var(--border); border-radius:8px; background:var(--surface2); }
+.related-evidence-current strong { font-size:12px; }
+.related-evidence-current pre { max-height:120px; margin:0; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; line-height:1.5; }
+.related-evidence-current small { color:var(--muted); }
+.related-evidence-search { display:flex; align-items:end; gap:8px; min-width:0; }
+.related-evidence-search label { flex:1 1 auto; min-width:0; }
+.related-evidence-search button { flex:0 0 auto; }
+.related-evidence-excerpts { display:grid; gap:7px; max-height:min(36dvh,320px); overflow:auto; }
+.related-evidence-excerpt { display:flex; align-items:start; gap:10px; min-width:0; padding:10px; border:1px solid var(--border); border-radius:8px; background:var(--surface2); cursor:pointer; font-weight:400; }
+.related-evidence-excerpt:has(input:checked) { border-color:var(--accent); background:var(--accent-dark); }
+.related-evidence-excerpt input { flex:0 0 auto; width:17px; height:17px; margin:2px 0 0; padding:0; accent-color:var(--accent); }
+.related-evidence-excerpt > span { display:grid; gap:4px; min-width:0; }
+.related-evidence-excerpt strong { font-size:12px; }
+.related-evidence-excerpt-text { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; line-height:1.5; }
 .related-evidence-flag { display:flex; align-items:center; gap:9px; }
 .related-evidence-flag input { width:auto!important; margin:0; }
+@media(max-width:500px) { .related-evidence-search { align-items:stretch; flex-direction:column; } }
 @media(max-width:500px) { .workspace-ctfd-setting { align-items:stretch; flex-direction:column; } }
 .topbar-meta .avatar svg { display: block; border-radius: 8px; }
 .profile-avatar-control { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }

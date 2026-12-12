@@ -71,6 +71,8 @@ Find where attacker input lands, then match it. The bug is the one call that dev
 For each input read, note the requested length, actual return count, subsequent copy/view length, and visible output length. Test a short read when the protocol allows it: if a later fixed-length copy/view ignores the count, stale stack/heap bytes may leak even without an overflow. Confirm the leaked bytes before choosing an exploit path.
 
 ## Primitive ladder (prove each rung by running it before the next)
+When a candidate primitive appears, checkpoint a minimal reproducer and a compact evidence chain before exploring more variants: exact input and protocol state; observed read/write or controlled field; target address and why it is reachable; first crash instruction/registers if it fails; and the next link needed to reach the objective. Put small reusable inputs in `artifacts/` and observations plus ruled-out attempts in `notes/{VULN,NEXT}.md`. A controlled value or a crash during cleanup is not yet an arbitrary write to a chosen target. Change one field or call order at a time to identify which prerequisite breaks, then rerun a clean control.
+
 1. **Offset control** — own RIP or a target pointer. Derive with a cyclic pattern, never guess:
 ```python
 from pwn import *
@@ -210,7 +212,9 @@ Heap spray — **match the vulnerable object's `kmalloc` cache size** to the spr
 - **Historical `addr_limit` bypass:** only consider `KERNEL_DS`/`set_fs` on a kernel that still implements that mechanism; verify the supplied build before searching for it.
 - Widen a race window: **`userfaultfd`**/**FUSE** (your handler stalls a `copy_from_user`) or **`MADV_DONTNEED`** to force a re-fault — classic for double-fetch / TOCTOU / UAF races.
 
-## Apple-Silicon (arm64 host)
+## Apple-Silicon (arm64 host) and AArch64 targets
+For an **AArch64 target on any host**, inspect the target ELF with `file`, `readelf -hW`, `readelf -nW`, and `checksec`; use `objdump -d` or `gdb-multiarch` with AArch64 registers (`x0`–`x30`, `sp`, `pc`). Do not apply x86-only `-Mintel`, `$rsp`/`$rip`, `pop rdi`, or x86 syscall gadget instructions to it. A BTI/PAC/GCS ELF property or GCS tunable is a support/request signal, not proof that the protection is active at runtime: confirm the actual guest CPU, loader, and fault behavior. If a protected return fails, preserve the crash register/log evidence and investigate a reachable data target or a valid indirect-call path before assuming return-address control. Derive addresses and offsets from the supplied AArch64 binary and matching libraries.
+
 `uname -m` = arm64 → do not run x86-64 challenge binaries natively. The image ships `qemu-x86_64` (not `qemu-x86_64-static`): use `qemu-x86_64 -g 1234 ./chall` + `gdb-multiarch -ex 'target remote :1234'`. Static RE (Ghidra/angr) is arch-agnostic; use any provided remote for real dynamic behavior.
 
 ## pwntools solver skeleton — land it locally, flip one flag for remote
@@ -267,6 +271,8 @@ io.interactive()                           # cat the flag from the REMOTE socket
 `python3 solver.py` local, `... REMOTE` target when provided. For debugging, launch the target directly under `gdb -q -nx ./chall`; `gdb.debug()` and pwntools' default local `process()` may require an unavailable PTY. A local build may use a placeholder; verify Flag provenance from the challenge evidence (base §1/§5).
 
 ## Remote / PoW / submission
+- For a launcher-managed VM, separate gate acceptance (PoW/token), guest boot, application readiness, and exploit response. Time one clean launch and first normal request before setting a client timeout; use the supplied boot timeout as context and keep retries bounded by the instance lifetime and connection limit. If a probe times out before the first application response, check the launcher/guest logs and a fresh clean control instead of marking the exploit false or immediately opening another instance.
+
 - Each `bash` call is a **fresh process** — for any stateful service write a `pwntools`/socket script, don't chain `nc` calls. For raw binaries over `nc`: `stty raw -echo`.
 - For a multi-phase executor or custom VM, map preflight, authorization, planning/cache, and execution as separate trust boundaries. Record which exact bytes and state each phase binds. If those bindings differ, use a minimal control case to test the resulting hypothesis; do not assume a signature or opening is malleable. Measure the latency of an expensive legitimate operation before setting per-stage timeouts or retrying it.
 - **PoW:** the `solve_bits` above handles leading-zero-*bits* gates for the specified hash; a hex-*nibble* variant checks `hexdigest().startswith('0'*n)`. Inspect the actual challenge protocol and any supplied helper before using it. If a helper is necessary, verify its source and run it in job-local scratch rather than piping an unexamined network response into a shell. Solve the PoW before proceeding with the service protocol.

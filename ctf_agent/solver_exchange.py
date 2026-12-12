@@ -77,6 +77,22 @@ _SHARED_EVIDENCE_SECRET = re.compile(
     r"(?i)\b(?:ctfd_[0-9a-f]{32,}|gh[pousr]_[A-Za-z0-9_]{20,}|"
     r"sk-(?:ant|proj)-[A-Za-z0-9_-]{12,})\b"
 )
+_SOURCE_NOTE_BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+\-/=]{8,}")
+_SOURCE_NOTE_CREDENTIAL = re.compile(
+    r"(?i)(\b(?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|token|secret|"
+    r"authorization|password)\b[\"']?\s*[:=]\s*)"
+    r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;]+)"
+)
+_SOURCE_NOTE_FLAG = re.compile(r"\b[A-Za-z0-9_]{2,40}\{[^{}\r\n]{1,256}\}")
+_RELATED_SOURCE_PREFIX = re.compile(
+    r"\A\[source_job:([0-9a-f]{32}) sha256:([0-9a-f]{64})\]\n"
+)
+_SOURCE_NOTE_EXCERPT_CHARS = 900
+_SOURCE_NOTE_MAX_EXCERPTS = 32
+_SOURCE_NOTE_RELEVANT = re.compile(
+    r"(?i)\b(?:ticket|capsule|proof|nonce|recovery|session|artifact|credential|key)\b|"
+    r"\b[A-Za-z0-9_-]{8,}\s*[:=]\s*[A-Za-z0-9+/=_-]{16,}"
+)
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _OPEN_STATUSES = (
     "queued",
@@ -671,6 +687,157 @@ def _activity_checkpoint_summary(db: sqlite3.Connection, job_id: str) -> str:
     return heading + "".join(reversed(selected)) if selected else ""
 
 
+def _safe_source_excerpt(value: str, source_flag: str | None) -> str:
+    """Strip credentials and flags before a user can preview or share a run."""
+
+    clean = value.replace("\r\n", "\n").replace("\r", "\n")
+    clean = _CONTROL.sub(" ", clean)
+    clean = _SHARED_EVIDENCE_SECRET.sub("[redacted credential]", clean)
+    clean = _SOURCE_NOTE_BEARER.sub("Bearer [redacted credential]", clean)
+    clean = _SOURCE_NOTE_CREDENTIAL.sub(r"\1[redacted credential]", clean)
+    if source_flag:
+        clean = clean.replace(source_flag, "[redacted flag]")
+    clean = _SOURCE_NOTE_FLAG.sub("[redacted flag]", clean)
+    return clean.strip()
+
+
+def _source_excerpt_pieces(value: str, source_flag: str | None) -> Iterator[str]:
+    """Use the same line and overlap boundaries for preview and revalidation."""
+
+    for raw_line in value.splitlines():
+        line = _safe_source_excerpt(raw_line, source_flag)
+        for offset in range(0, min(len(line), 16_384), _SOURCE_NOTE_EXCERPT_CHARS - 260):
+            piece = line[offset:offset + _SOURCE_NOTE_EXCERPT_CHARS - 100].strip()
+            if piece:
+                yield piece
+
+
+def source_job_excerpt_is_current(
+    db: sqlite3.Connection, owner_user_id: str, workspace_id: str,
+    source_challenge_id: str, source_job_id: str, excerpt_sha256: str,
+    excerpt_text: str,
+) -> bool:
+    """Check that a previously approved redacted excerpt still exists."""
+
+    if (not _ID.fullmatch(source_job_id)
+            or not re.fullmatch(r"[0-9a-f]{64}", excerpt_sha256)
+            or not secrets.compare_digest(
+                hashlib.sha256(excerpt_text.encode("utf-8")).hexdigest(), excerpt_sha256,
+            )):
+        return False
+    row = db.execute(
+        """SELECT j.private_notes,c.flag FROM solver_jobs j
+           JOIN challenges c ON c.id=j.challenge_id AND c.workspace_id=j.workspace_id
+          WHERE j.id=? AND j.owner_user_id=? AND j.workspace_id=?
+            AND j.challenge_id=? AND j.job_mode='solve'""",
+        (source_job_id, owner_user_id, workspace_id, source_challenge_id),
+    ).fetchone()
+    if not row:
+        return False
+    if excerpt_text.startswith("Source job notes: "):
+        wanted = excerpt_text[len("Source job notes: "):]
+        return any(piece == wanted for piece in
+                   _source_excerpt_pieces(row["private_notes"] or "", row["flag"]))
+    match = re.fullmatch(r"Source job event ([0-9]+) (message|output|command): ([^\n]+)", excerpt_text)
+    if not match:
+        return False
+    event_row = db.execute(
+        """SELECT event_json FROM solver_job_events
+            WHERE job_id=? AND kind='activity' AND sequence=?""",
+        (source_job_id, int(match.group(1))),
+    ).fetchone()
+    if not event_row:
+        return False
+    try:
+        event = json.loads(event_row["event_json"])
+    except (TypeError, ValueError):
+        return False
+    value = event.get(match.group(2)) if isinstance(event, dict) else None
+    return isinstance(value, str) and any(
+        piece == match.group(3)
+        for piece in _source_excerpt_pieces(value, row["flag"])
+    )
+
+
+def source_job_evidence_excerpts(
+    db: sqlite3.Connection, owner_user_id: str, workspace_id: str,
+    source_challenge_id: str, source_job_id: str, query: str = "",
+) -> list[dict[str, str]]:
+    """Find bounded, user-selectable observations throughout one owned solve.
+
+    The digest covers exactly the redacted preview text. The approval route
+    re-reads the same job and checks this digest before storing the excerpt.
+    Historical event search is bounded by matching rows; it is not limited to
+    the most recent continuation summary, where an early ticket can disappear.
+    """
+
+    if not _ID.fullmatch(source_job_id) or len(query) > 64 or _CONTROL.search(query):
+        return []
+    row = db.execute(
+        """SELECT j.private_notes,c.flag FROM solver_jobs j
+           JOIN challenges c ON c.id=j.challenge_id AND c.workspace_id=j.workspace_id
+          WHERE j.id=? AND j.owner_user_id=? AND j.workspace_id=?
+            AND j.challenge_id=? AND j.job_mode='solve'""",
+        (source_job_id, owner_user_id, workspace_id, source_challenge_id),
+    ).fetchone()
+    if not row:
+        return []
+    needle = query.strip().casefold()
+    excerpts: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def collect(label: str, value: object, *, query_only: bool = False,
+                max_items: int = _SOURCE_NOTE_MAX_EXCERPTS) -> None:
+        if not isinstance(value, str) or len(excerpts) >= max_items:
+            return
+        # Split by line first so an AUTH ticket is never cut at a fixed
+        # character boundary. Very long tool output lines are still bounded.
+        for piece in _source_excerpt_pieces(value, row["flag"]):
+                if not piece or (needle and needle not in piece.casefold()):
+                    continue
+                if query_only and not needle and not _SOURCE_NOTE_RELEVANT.search(piece):
+                    continue
+                text = f"{label}: {piece}"
+                if len(text) > _SOURCE_NOTE_EXCERPT_CHARS or text in seen:
+                    continue
+                seen.add(text)
+                excerpts.append({"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "text": text})
+                if len(excerpts) >= max_items:
+                    return
+
+    notes = row["private_notes"] or ""
+    if needle:
+        collect("Source job notes", notes, max_items=20)
+    else:
+        collect("Source job notes", notes, query_only=True, max_items=20)
+        if not excerpts:
+            collect("Source job notes", notes[:1800], max_items=20)
+
+    # SQL searches the *whole* source history. A matching early event is not
+    # discarded merely because many later events were recorded.
+    patterns = [needle] if needle else ["ticket", "capsule", "proof", "nonce", "recovery", "artifact"]
+    clauses = " OR ".join("event_json LIKE ? ESCAPE '\\'" for _ in patterns)
+    like_args = ["%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for term in patterns]
+    events = db.execute(
+        f"""SELECT sequence,event_json FROM solver_job_events
+              WHERE job_id=? AND kind='activity' AND ({clauses})
+              ORDER BY sequence ASC LIMIT 64""",
+        (source_job_id, *like_args),
+    ).fetchall()
+    for event_row in events:
+        try:
+            event = json.loads(event_row["event_json"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        for key in ("message", "output", "command"):
+            collect(f"Source job event {event_row['sequence']} {key}", event.get(key), query_only=True)
+            if len(excerpts) >= _SOURCE_NOTE_MAX_EXCERPTS:
+                break
+    return excerpts
+
+
 def _related_evidence_context(
     db: sqlite3.Connection, owner_user_id: str, workspace_id: str,
     target_challenge_id: str,
@@ -718,7 +885,19 @@ def _related_evidence_context(
             else None
         )
         if observation:
-            observation = _SHARED_EVIDENCE_SECRET.sub("[redacted credential]", observation)
+            observation = _safe_source_excerpt(observation, row["flag"])
+        source_provenance = None
+        if observation:
+            match = _RELATED_SOURCE_PREFIX.match(observation)
+            if match:
+                source_provenance = {"source_job_id": match.group(1), "excerpt_sha256": match.group(2)}
+                observation = observation[match.end():]
+                excerpt_text = observation.partition("\n")[0]
+                if not source_job_excerpt_is_current(
+                    db, owner_user_id, workspace_id, row["source_challenge_id"],
+                    match.group(1), match.group(2), excerpt_text,
+                ):
+                    continue
         flag = None
         candidate = row["flag"]
         if (
@@ -750,6 +929,8 @@ def _related_evidence_context(
         }
         if observation:
             item["observation"] = observation
+        if source_provenance:
+            item["provenance"].update(source_provenance)
         if flag:
             item["flag"] = flag
             item["flag_provenance"] = "agent_accepted"
