@@ -301,6 +301,8 @@ jobs:
         run: python .github/scripts/check_solver_worker_status_recovery.py
       - name: Check solver failure diagnostics
         run: python .github/scripts/check_solver_failure_diagnostics.py
+      - name: Check provider retry recovery
+        run: python .github/scripts/check_provider_retry_recovery.py
       - name: Check Claude API limit classification
         run: python .github/scripts/check_claude_api_failure.py
       - name: Check solve workspace input copy integrity

@@ -14,6 +14,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import uuid
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,9 +32,11 @@ from ctf_agent.solver_continuation import (  # noqa: E402
     workspace_baseline,
 )
 from ctf_agent.solver import ModelConfiguration  # noqa: E402
-from ctf_agent.solver_retry import RetryCheckpoint, encode_checkpoint  # noqa: E402
+from ctf_agent.db import Settings, connect, initialize  # noqa: E402
+from ctf_agent.solver_retry import RetryCheckpoint, decode_checkpoint, encode_checkpoint  # noqa: E402
 from ctf_agent.db import SCHEMA as DATABASE_SCHEMA  # noqa: E402
 from ctf_agent.solver_exchange import (  # noqa: E402
+    EXCHANGE_PROTOCOL,
     SCHEMA as SOLVER_SCHEMA,
     SolverExchangeCoordinator,
     _activity_checkpoint_summary,
@@ -345,6 +349,150 @@ class ContinuationContractTests(unittest.TestCase):
         job["retry_checkpoint_json"] = None
         job["challenge_base_sha256"] = "e" * 64
         self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
+
+    def test_progress_refusal_retains_session_for_retry(self) -> None:
+        settings = Settings(
+            self.root / "data", self.root / "db", self.root / "config", self.root / "logs",
+            storage_min_free_bytes=0, auth_mode="nologin",
+        )
+        initialize(settings)
+        workspace, challenge, codex_account, claude_account = (uuid.uuid4().hex for _ in range(4))
+        with closing(connect(settings)) as db, db:
+            owner = db.execute("SELECT id FROM users LIMIT 1").fetchone()[0]
+            db.execute(
+                """INSERT INTO workspaces
+                   (id,name,description,flag_format,open_challenge_after_create,
+                    created_at,updated_at,owner_user_id)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (workspace, "Progress retry", "", None, 0, "2026-01-01", "2026-01-01", owner),
+            )
+            db.execute(
+                """INSERT INTO challenges
+                   (id,workspace_id,name,category,description,status,previous_status,
+                    completion_source,flag,notes,remote,remote_mode,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (challenge, workspace, "Example", "rev", "Inspect the artifact", "pending",
+                 None, None, None, "", "", "none", "2026-01-01", "2026-01-01"),
+            )
+            db.execute(
+                """CREATE TABLE provider_accounts (
+                   id TEXT PRIMARY KEY,provider TEXT NOT NULL,label TEXT NOT NULL,
+                   selected INTEGER NOT NULL,model TEXT,reasoning_effort TEXT,
+                   snapshot TEXT,checked_at REAL,created_at REAL NOT NULL,
+                   owner_user_id TEXT NOT NULL,service_tier TEXT,ultracode INTEGER NOT NULL DEFAULT 0,
+                   auth_kind TEXT NOT NULL DEFAULT 'oauth')"""
+            )
+            db.execute(
+                """CREATE TABLE account_lifecycle_blocks (
+                   owner_user_id TEXT PRIMARY KEY,account_id TEXT NOT NULL,started_at REAL NOT NULL)"""
+            )
+            for account_id, provider, model in (
+                (codex_account, "codex", "gpt-6-sol"),
+                (claude_account, "claude", "opus"),
+            ):
+                db.execute(
+                    """INSERT INTO provider_accounts
+                       (id,provider,label,selected,model,reasoning_effort,snapshot,created_at,owner_user_id)
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (account_id, provider, "test", 1, model, "high",
+                     json.dumps({"status": "authenticated"}), 1, owner),
+                )
+        coordinator = SolverExchangeCoordinator(
+            settings.database_path, settings.data_dir, settings.data_dir / "accounts",
+            settings.data_dir / "solver-exchange", enforce_host_ownership=False,
+        )
+
+        def enqueue(provider: str, account_id: str, model: str):
+            return coordinator.enqueue(
+                owner, workspace, challenge, provider=provider, expected_account_id=account_id,
+                configuration_override=ModelConfiguration(provider, model, "high"),
+            )
+
+        first = enqueue("codex", codex_account, "gpt-6-sol")
+        with closing(connect(settings)) as db:
+            source = dict(db.execute("SELECT * FROM solver_jobs WHERE id=?", (first["id"],)).fetchone())
+        history = self.old / "home" / "sessions" / "2026" / "11" / "04" / f"rollout-{SESSION_ID}.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text('{"type":"message","content":"prior observation"}\n', encoding="utf-8")
+        self.assertTrue(capture_snapshot(
+            self.active, self.old, "codex", SESSION_ID,
+            source["challenge_input_sha256"], self.baseline,
+        ))
+        (self.active / "state.json").write_text(json.dumps({
+            "protocol": EXCHANGE_PROTOCOL,
+            "job_id": first["id"],
+            "private_notes": "Observed an input boundary and recorded the next check.",
+        }), encoding="utf-8")
+        events = self.active / "events"
+        events.mkdir()
+        (events / "00000001.json").write_text(json.dumps({
+            "protocol": EXCHANGE_PROTOCOL,
+            "job_id": first["id"],
+            "sequence": 1,
+            "kind": "released",
+            "created_at": 1.0,
+            "status": "refused",
+            "terminal": True,
+            "error": {
+                "code": "premature_progress_response",
+                "message": "The turn ended before a verified result.",
+                "stage": "solve",
+                "category": "provider",
+                "retryable": True,
+            },
+        }), encoding="utf-8")
+        self.assertTrue(coordinator._ingest_events(source, self.active))
+        with closing(connect(settings)) as db, db:
+            checkpoint = db.execute(
+                "SELECT checkpoint_json FROM solver_retry_checkpoints WHERE challenge_id=?",
+                (challenge,),
+            ).fetchone()
+            saved = db.execute(
+                "SELECT session_id FROM solver_continuations WHERE challenge_id=?",
+                (challenge,),
+            ).fetchone()
+            self.assertIsNotNone(checkpoint)
+            self.assertEqual(saved["session_id"], SESSION_ID)
+            self.assertEqual(decode_checkpoint(checkpoint["checkpoint_json"]).reason, "turn_limit")
+            self.assertIn(
+                "input boundary", decode_checkpoint(checkpoint["checkpoint_json"]).private_notes,
+            )
+            stored_job = db.execute(
+                "SELECT status,released_ingested FROM solver_jobs WHERE id=?",
+                (first["id"],),
+            ).fetchone()
+            self.assertEqual((stored_job["status"], stored_job["released_ingested"]), ("refused", 1))
+        resumed = enqueue("codex", codex_account, "gpt-6-sol")
+        self.assertEqual(resumed["continuation_mode"], "session")
+        self.assertEqual(resumed["continuation_source_job_id"], first["id"])
+
+        with closing(connect(settings)) as db, db:
+            db.execute("UPDATE solver_jobs SET status='cancelled' WHERE id=?", (resumed["id"],))
+            db.execute("UPDATE challenges SET status='failed' WHERE id=?", (challenge,))
+        switched = enqueue("claude", claude_account, "opus")
+        self.assertEqual(switched["continuation_mode"], "workspace")
+        self.assertEqual(switched["continuation_source_job_id"], first["id"])
+
+        # The new refusal reason must not relabel a failed job or a job that
+        # already carries a candidate flag as an ordinary turn limit.
+        for outcome in (
+            {"status": "failed", "error": {"code": "premature_progress_response"}},
+            {"status": "refused", "flag": "CTF{candidate}",
+             "error": {"code": "premature_progress_response"}},
+        ):
+            with self.subTest(outcome=outcome):
+                with closing(connect(settings)) as db, db:
+                    db.execute(
+                        "DELETE FROM solver_retry_checkpoints WHERE challenge_id=?",
+                        (challenge,),
+                    )
+                coordinator._capture_private_notes(source, self.active, outcome)
+                with closing(connect(settings)) as db:
+                    checkpoint = db.execute(
+                        "SELECT checkpoint_json FROM solver_retry_checkpoints WHERE challenge_id=?",
+                        (challenge,),
+                    ).fetchone()
+                self.assertEqual(decode_checkpoint(checkpoint["checkpoint_json"]).reason, "provider_failure")
 
     def test_endpoint_rotation_after_unfinished_run_keeps_session(self) -> None:
         meta = self._capture("codex")

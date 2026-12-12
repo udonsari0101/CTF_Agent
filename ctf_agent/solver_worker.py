@@ -118,6 +118,9 @@ DRIVER_CLOSE_TIMEOUT_SECONDS = 15
 MODEL_WAIT_HEARTBEAT_SECONDS = 60
 MAX_PROVIDER_RETRY_SECONDS = 180
 MAX_PROVIDER_RETRY_EVENTS = 8
+PROVIDER_RECOVERY_ITEM_TYPES = frozenset({
+    "reasoning", "agentMessage", "commandExecution", "webSearch", "fileChange",
+})
 MAX_CONSECUTIVE_CODEX_EXEC_CREATE_FAILURES = 3
 TERMINAL_PROVIDER_SIGNAL_GRACE_SECONDS = 0.5
 MAX_TERMINAL_PROVIDER_SIGNAL_EVENTS = 32
@@ -4949,6 +4952,17 @@ print(json.dumps(result,separators=(",",":")))
                 self._current_event_agent_id = source_agent_id
                 item = values.get("item")
                 item_type = item.get("type") if isinstance(item, dict) else None
+                # A newly started root item means the provider has resumed
+                # producing this turn. Old completions, child activity and
+                # metadata updates do not prove recovery from the retry wait.
+                if (
+                    provider_retry_started is not None
+                    and method == "item/started"
+                    and values.get("threadId") == thread_id
+                    and values.get("turnId", self.turn_id) == self.turn_id
+                    and item_type in PROVIDER_RECOVERY_ITEM_TYPES
+                ):
+                    provider_retry_started = None
                 exec_create_failure = (
                     method == "item/completed" and item_type == "commandExecution"
                     and _codex_exec_create_failed(item)
@@ -5136,7 +5150,8 @@ print(json.dumps(result,separators=(",",":")))
                     raise AppServerFailure({"code": "invalid_response"})
                 provider_retry_events += 1
                 self.provider_retry_events = provider_retry_events
-                provider_retry_started = provider_retry_started or loop.time()
+                if provider_retry_started is None:
+                    provider_retry_started = loop.time()
                 last_provider_error = failure_with_rate_limit(failure, latest_rate_limit)
                 await progress(provider_retry_progress(
                     failure,

@@ -3665,7 +3665,9 @@ class SolverExchangeCoordinator:
                 }
                 reason = (
                     "timeout" if code == "timeout"
-                    else "turn_limit" if code == "flag_not_submitted"
+                    else "turn_limit" if code == "flag_not_submitted" or (
+                        status == "refused" and not flag and code == "premature_progress_response"
+                    )
                     else "provider_failure" if status == "failed"
                     else "provider_failure" if flag or code in resumable_refusals
                     else None
