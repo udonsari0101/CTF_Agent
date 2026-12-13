@@ -17,7 +17,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from playwright.sync_api import CDPSession, Error as PlaywrightError, sync_playwright
+from playwright.sync_api import CDPSession, Error as PlaywrightError, Page, sync_playwright
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "deploy" / "ctf-browser-act"
@@ -355,6 +355,34 @@ class BrowserSessionStorageTests(unittest.TestCase):
         self.assertIn("browser session restore cleanup failed", error.getvalue())
         self.assertNotIn("STORAGE_SECRET_1213", error.getvalue())
         self.assertEqual(output.getvalue(), "")
+
+    def test_reentrant_frame_event_cannot_remove_script_twice(self) -> None:
+        self.run_browser("reentrant", self.a + "/set", keep=True)
+        original_on = Page.on
+        original_send = CDPSession.send
+        callback: dict[str, object] = {}
+        injected = False
+
+        def record_listener(page, event, handler):
+            if event == "framenavigated":
+                callback.update(page=page, handler=handler)
+            return original_on(page, event, handler)
+
+        def reenter_send(session, method, params=None):
+            nonlocal injected
+            if (method == "Page.removeScriptToEvaluateOnNewDocument"
+                    and not injected and callback):
+                injected = True
+                callback["handler"](callback["page"].main_frame)
+            return original_send(session, method, params)
+
+        with patch.object(Page, "on", record_listener), \
+                patch.object(CDPSession, "send", reenter_send):
+            result = self.run_browser("reentrant", self.a + "/show", keep=True,
+                                      steps=[{"action": "evaluate", "expression":
+                                              "sessionStorage.getItem('tok') === 'STORAGE_SECRET_1213'"}])
+        self.assertTrue(injected)
+        self.assertIs(result["actions"][-1]["result"], True)
 
     def test_restore_error_does_not_print_browser_exception_or_value(self) -> None:
         self.run_browser("restore-error", self.a + "/set", keep=True)
