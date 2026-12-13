@@ -2707,7 +2707,7 @@ class SolverExchangeCoordinator:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 """SELECT id,status,job_mode,workspace_id,challenge_id,
-                          previous_challenge_status
+                          previous_challenge_status,followup_source_job_id
                    FROM solver_jobs WHERE owner_user_id=? AND status IN (%s)"""
                 % ",".join("?" for _ in _OPEN_STATUSES),
                 (owner_user_id, *_OPEN_STATUSES),
@@ -2724,7 +2724,7 @@ class SolverExchangeCoordinator:
                            WHERE job_id=? AND status IN ('queued','staged')""",
                         (timestamp, row["id"]),
                     )
-                    if row["job_mode"] == "solve":
+                    if row["job_mode"] == "solve" and not row["followup_source_job_id"]:
                         previous = row["previous_challenge_status"]
                         if previous not in _RESTORABLE_CHALLENGE_STATUSES:
                             previous = "pending"
@@ -3264,7 +3264,7 @@ class SolverExchangeCoordinator:
                     or not secrets.compare_digest(digest, row["source_writeup_sha256"])
                 )
             elif not unavailable:
-                unavailable = challenge["status"] == "solved"
+                unavailable = challenge["status"] == "solved" and not row["followup_source_job_id"]
             if unavailable:
                 error = (
                     ExchangeError(
@@ -3299,7 +3299,7 @@ class SolverExchangeCoordinator:
                    WHERE id=?""",
                 (timestamp, challenge["status"], worker_instance_id, timestamp, row["id"]),
             )
-            if row["job_mode"] == "solve":
+            if row["job_mode"] == "solve" and not row["followup_source_job_id"]:
                 db.execute(
                     """UPDATE challenges
                        SET previous_status=CASE WHEN status='running' THEN previous_status ELSE status END,

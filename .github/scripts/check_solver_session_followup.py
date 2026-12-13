@@ -18,7 +18,7 @@ from ctf_agent.solver_exchange import (  # noqa: E402
     ExchangeError, SolverExchangeCoordinator, _validate_event,
 )
 from ctf_agent.solver_retry import decode_checkpoint  # noqa: E402
-from ctf_agent.solver_worker import EventWriter, _emit_text_activity  # noqa: E402
+from ctf_agent.solver_worker import EXCHANGE_PROTOCOL, EventWriter, _emit_text_activity  # noqa: E402
 
 
 def expect_error(action, code: str) -> None:
@@ -146,6 +146,55 @@ def main() -> None:
                 "SELECT status,flag FROM challenges WHERE id=?", (challenge,),
             ).fetchone()
             assert (challenge_row["status"], challenge_row["flag"]) == ("solved", "CTF{example}")
+        staged_followup = enqueue(
+            followup_source_job_id=first["id"], followup_prompt="Explain step three",
+        )
+        claimed = coordinator._claim_next("offline-worker")
+        assert claimed and claimed["id"] == staged_followup["id"]
+        with closing(connect(settings)) as db:
+            challenge_row = db.execute(
+                "SELECT status,flag,completion_source FROM challenges WHERE id=?", (challenge,),
+            ).fetchone()
+            assert tuple(challenge_row) == ("solved", "CTF{example}", "agent")
+        running_event = {
+            "protocol": EXCHANGE_PROTOCOL, "job_id": claimed["id"],
+            "sequence": 1, "kind": "status", "created_at": 1.0, "status": "running",
+        }
+        coordinator._commit_event(claimed, _validate_event(running_event, claimed["id"], 1))
+        released_event = {
+            "protocol": EXCHANGE_PROTOCOL, "job_id": claimed["id"],
+            "sequence": 2, "kind": "released", "created_at": 2.0,
+            "status": "completed", "terminal": True,
+        }
+        coordinator._commit_event(claimed, _validate_event(released_event, claimed["id"], 2))
+        coordinator._clear_slot(claimed["id"])
+        assert coordinator.get(claimed["id"], owner)["status"] == "completed"
+        with closing(connect(settings)) as db:
+            challenge_row = db.execute(
+                "SELECT status,flag,completion_source FROM challenges WHERE id=?", (challenge,),
+            ).fetchone()
+            assert tuple(challenge_row) == ("solved", "CTF{example}", "agent")
+        failed_followup = enqueue(
+            followup_source_job_id=first["id"], followup_prompt="Explain stage failure",
+        )
+        claimed = coordinator._claim_next("offline-worker")
+        assert claimed and claimed["id"] == failed_followup["id"]
+        coordinator._fail_staging(failed_followup["id"], "failed", None)
+        with closing(connect(settings)) as db:
+            challenge_row = db.execute(
+                "SELECT status,flag,completion_source FROM challenges WHERE id=?", (challenge,),
+            ).fetchone()
+            assert tuple(challenge_row) == ("solved", "CTF{example}", "agent")
+        queued_followup = enqueue(
+            followup_source_job_id=first["id"], followup_prompt="Explain step four",
+        )
+        coordinator.cancel_owner(owner)
+        assert coordinator.get(queued_followup["id"], owner)["status"] == "cancelled"
+        with closing(connect(settings)) as db:
+            challenge_row = db.execute(
+                "SELECT status,flag,completion_source FROM challenges WHERE id=?", (challenge,),
+            ).fetchone()
+            assert tuple(challenge_row) == ("solved", "CTF{example}", "agent")
         expect_error(
             lambda: enqueue(followup_source_job_id=first["id"], followup_prompt=" "),
             "invalid_solver_guidance",
