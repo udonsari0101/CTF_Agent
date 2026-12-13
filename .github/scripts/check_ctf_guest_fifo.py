@@ -1,0 +1,246 @@
+"""Check the opt-in guest input path with real Linux processes and log files."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+HELPER = Path(__file__).resolve().parents[2] / "deploy" / "ctf-guest"
+CURSOR = re.compile(r"cursor=(serial-[0-9]+:[0-9]+)")
+END = re.compile(r"end=(serial-[0-9]+:[0-9]+)")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux FIFO and procfs required")
+class GuestFifo(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="ctf-guest-fifo-")
+        self.addCleanup(self.temp.cleanup)
+        self.workdir = Path(self.temp.name)
+        (self.workdir / "AGENTS.md").write_text("test\n", encoding="utf-8")
+        self.guests: list[str] = []
+        self.addCleanup(self._stop_all)
+        self.echo = self.workdir / "echo.py"
+        self.echo.write_text(
+            "import sys\n"
+            "print('READY', flush=True)\n"
+            "for line in sys.stdin:\n"
+            " line = line.rstrip('\\n')\n"
+            " if line == 'quit': break\n"
+            " print('OUT:' + line[::-1], flush=True)\n",
+            encoding="utf-8",
+        )
+
+    def _run(self, *args: str, timeout: float = 10) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(HELPER), *args], cwd=self.workdir,
+            capture_output=True, text=True, timeout=timeout,
+        )
+
+    def _start(self, name: str, *, fifo: bool = True, command: list[str] | None = None) -> None:
+        self.guests.append(name)
+        args = ["start", *(["--stdin", "fifo"] if fifo else []), name, "--",
+                *(command or [sys.executable, "-u", str(self.echo)])]
+        result = self._run(*args)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def _wait(self, name: str, marker: str, after: str | None = None, deadline: str = "3") -> subprocess.CompletedProcess[str]:
+        args = ["wait", name, "--contains", marker, "--deadline", deadline]
+        if after is not None:
+            args += ["--after", after]
+        return self._run(*args, timeout=8)
+
+    def _state(self, name: str) -> dict[str, object]:
+        return json.loads((self.workdir / "tmp" / "guests" / name / "state.json").read_text())
+
+    def _fifo(self, name: str) -> Path:
+        return self.workdir / "tmp" / "guests" / name / "stdin.fifo"
+
+    def _log(self, name: str) -> Path:
+        state = self._state(name)
+        return self.workdir / "tmp" / "guests" / name / str(state["log"])
+
+    def _stop_all(self) -> None:
+        for name in self.guests:
+            fifo = self._fifo(name)
+            if fifo.is_symlink() or (fifo.exists() and not stat.S_ISFIFO(fifo.lstat().st_mode)):
+                fifo.unlink()
+                os.mkfifo(fifo, 0o600)
+            self._run("stop", name)
+
+    @staticmethod
+    def _cursor(output: str) -> str:
+        match = CURSOR.search(output)
+        if not match:
+            raise AssertionError(f"missing cursor: {output!r}")
+        return match.group(1)
+
+    def test_default_path_keeps_null_stdin_and_old_state_shape(self) -> None:
+        self._start("plain", fifo=False, command=[sys.executable, "-c", "import time;time.sleep(30)"])
+        state = self._state("plain")
+        self.assertEqual(set(state), {"pid", "start_ticks", "started_monotonic", "log"})
+        self.assertEqual(os.readlink(f"/proc/{state['pid']}/fd/0"), "/dev/null")
+        self.assertFalse(self._fifo("plain").exists())
+        refused = self._run("send", "plain", "--text", "hello")
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+
+    def test_roundtrip_cursor_stale_marker_capture_and_restart(self) -> None:
+        self._start("shell")
+        self.assertEqual(self._wait("shell", "READY").returncode, 0)
+        fifo = self._fifo("shell")
+        self.assertTrue(stat.S_ISFIFO(fifo.lstat().st_mode))
+        self.assertEqual(stat.S_IMODE(fifo.lstat().st_mode), 0o600)
+        send = self._run("send", "shell", "--text", "abc")
+        self.assertEqual(send.returncode, 0, send.stderr)
+        cursor = self._cursor(send.stdout)
+        self.assertIn("sent=4", send.stdout)
+        observed = self._wait("shell", "OUT:cba", cursor)
+        self.assertEqual(observed.returncode, 0, observed.stderr + observed.stdout)
+        self.assertIn("match_end=", observed.stdout)
+        stale = self._wait("shell", "READY", cursor, "0.3")
+        self.assertEqual(stale.returncode, 3, stale.stderr + stale.stdout)
+        self.assertNotIn("READY", stale.stdout)
+        self.assertEqual(self._wait("shell", "READY").returncode, 0)
+        capture = self._run("capture", "shell", "--after", cursor, "--max-bytes", "4")
+        self.assertEqual(capture.returncode, 0, capture.stderr)
+        self.assertIn("more=1", capture.stdout.splitlines()[0])
+        self.assertEqual(capture.stdout.splitlines()[1], "OUT:")
+        end = END.search(capture.stdout.splitlines()[0]).group(1)
+        remainder = self._run("capture", "shell", "--after", end)
+        self.assertEqual(remainder.returncode, 0, remainder.stderr)
+        self.assertIn("cba", remainder.stdout)
+        second = self._run("send", "shell", "--hex", "6465660a")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self._wait("shell", "OUT:fed", self._cursor(second.stdout)).returncode, 0)
+        self.assertEqual(self._run("stop", "shell").returncode, 0)
+        self.assertFalse(fifo.exists())
+        self.assertFalse((fifo.parent / "state.json").exists())
+        self._start("shell")
+        old = self._run("capture", "shell", "--after", cursor)
+        self.assertEqual(old.returncode, 2, old.stderr + old.stdout)
+
+    def test_invalid_input_and_hostile_fifo_are_rejected(self) -> None:
+        self._start("guard")
+        self.assertEqual(self._wait("guard", "READY").returncode, 0)
+        log = self._log("guard")
+        size = log.stat().st_size
+        for args in [
+            ("--text", "a" * 4096),
+            ("--text", "bad\x03"),
+            ("--hex", "abc"),
+            ("--hex", "zz"),
+        ]:
+            result = self._run("send", "guard", *args)
+            self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+            self.assertEqual(log.stat().st_size, size)
+        fifo = self._fifo("guard")
+        fifo.unlink()
+        fifo.symlink_to(log)
+        result = self._run("send", "guard", "--text", "no")
+        self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+        self.assertEqual(log.stat().st_size, size)
+        fifo.unlink()
+        fifo.write_text("not a fifo")
+        result = self._run("send", "guard", "--text", "no")
+        self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+
+    def test_match_cursor_points_past_marker_across_read_boundary(self) -> None:
+        command = (
+            "import time;print('x'*65534+'TARGET',flush=True);time.sleep(30)"
+        )
+        self._start("boundary", command=[sys.executable, "-u", "-c", command])
+        state = self._state("boundary")
+        start = str(state["log"])[:-4] + ":0"
+        observed = self._wait("boundary", "TARGET", start)
+        self.assertEqual(observed.returncode, 0, observed.stderr + observed.stdout[:200])
+        self.assertIn("match_end=65540", observed.stdout)
+        after = self._cursor(observed.stdout)
+        self.assertTrue(after.endswith(":65540"))
+        no_repeat = self._wait("boundary", "TARGET", after, "0.2")
+        self.assertEqual(no_repeat.returncode, 3, no_repeat.stderr + no_repeat.stdout[:200])
+
+    def test_replaced_fifo_does_not_strand_stop(self) -> None:
+        self._start("swap")
+        self.assertEqual(self._wait("swap", "READY").returncode, 0)
+        fifo = self._fifo("swap")
+        fifo.unlink()
+        fifo.write_text("not a fifo")
+        stopped = self._run("stop", "swap")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr + stopped.stdout)
+        self.assertFalse((fifo.parent / "state.json").exists())
+
+    def test_stray_input_path_does_not_break_default_start(self) -> None:
+        self.guests.append("plain_swap")
+        path = self._fifo("plain_swap")
+        path.parent.mkdir(parents=True)
+        path.write_text("not a fifo")
+        started = self._run("start", "plain_swap", "--", sys.executable,
+                            "-c", "import time;time.sleep(30)")
+        self.assertEqual(started.returncode, 0, started.stderr + started.stdout)
+
+    def test_timeout_cursor_preserves_split_marker_prefix(self) -> None:
+        command = (
+            "import sys,time;sys.stdout.write('TAR');sys.stdout.flush();"
+            "time.sleep(1.5);print('GET',flush=True);time.sleep(30)"
+        )
+        self._start("split", command=[sys.executable, "-u", "-c", command])
+        log = self._log("split")
+        until = time.monotonic() + 3
+        while log.stat().st_size < 3 and time.monotonic() < until:
+            time.sleep(0.02)
+        self.assertEqual(log.stat().st_size, 3)
+        start = str(self._state("split")["log"])[:-4] + ":0"
+        first = self._wait("split", "TARGET", start, "0.3")
+        self.assertEqual(first.returncode, 3, first.stderr + first.stdout)
+        again = self._wait("split", "TARGET", self._cursor(first.stdout), "4")
+        self.assertEqual(again.returncode, 0, again.stderr + again.stdout)
+        self.assertIn("match_end=6", again.stdout)
+
+    def test_send_refuses_substituted_owner_fifo(self) -> None:
+        self._start("ident")
+        self.assertEqual(self._wait("ident", "READY").returncode, 0)
+        fifo = self._fifo("ident")
+        fifo.unlink()
+        os.mkfifo(fifo, 0o600)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        sent = self._run("send", "ident", "--text", "no")
+        self.assertEqual(sent.returncode, 2, sent.stderr + sent.stdout)
+        try:
+            received = os.read(reader, 16)
+        except BlockingIOError:
+            received = b""
+        self.assertEqual(received, b"", "input reached a substituted FIFO")
+
+    def test_backpressure_never_blocks_and_dead_guest_rejects_input(self) -> None:
+        self._start("blocked", command=[sys.executable, "-c", "import time;time.sleep(30)"])
+        before = time.monotonic()
+        errors = []
+        for _ in range(64):
+            result = self._run("send", "blocked", "--hex", "41" * 4096, timeout=2)
+            if result.returncode == 5:
+                errors.append(result)
+                break
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertTrue(errors, "FIFO never reported backpressure")
+        self.assertLess(time.monotonic() - before, 10)
+        self.assertIn("sent=0", errors[0].stdout)
+        self._start("dying")
+        self.assertEqual(self._wait("dying", "READY").returncode, 0)
+        self.assertEqual(self._run("send", "dying", "--text", "quit").returncode, 0)
+        until = time.monotonic() + 3
+        while self._run("status", "dying").returncode == 0 and time.monotonic() < until:
+            time.sleep(0.05)
+        self.assertEqual(self._run("send", "dying", "--text", "again").returncode, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
