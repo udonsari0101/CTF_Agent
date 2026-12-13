@@ -193,7 +193,9 @@ def _validate_trial(raw: Any, benchmark_id: str, cases: dict[str, dict[str, Any]
         "interventions", "failure_code",
     }
     # Records written before the audit existed stay valid and count as unaudited.
-    row = _object(raw, required | {"solution_lookup_audit"}, required, where)
+    row = _object(raw, required | {"solution_lookup_audit", "superseded"}, required, where)
+    if type(row.get("superseded", False)) is not bool:
+        _fail(f"{where}.superseded: expected boolean")
     if "solution_lookup_audit" in row:
         _validate_audit(row["solution_lookup_audit"], f"{where}.solution_lookup_audit")
     if type(row["schema_version"]) is not int or row["schema_version"] != 1:
@@ -217,7 +219,7 @@ def _validate_trial(raw: Any, benchmark_id: str, cases: dict[str, dict[str, Any]
         _fail(f"{where}: wall time exceeds budget plus shutdown grace")
     if row["run_status"] == "timeout" and row["solve_wall_seconds"] < wall_budget:
         _fail(f"{where}: timeout before wall budget elapsed")
-    if row["run_status"] == "cancelled":
+    if row["run_status"] == "cancelled" and not row.get("superseded", False):
         _fail(f"{where}: cancelled trial cannot support a paired comparison")
     oracle = _validate_oracle(row["oracle"], cases[case_id], f"{where}.oracle")
     provenance = _choice(row["flag_provenance"], _PROVENANCE, f"{where}.flag_provenance")
@@ -354,7 +356,72 @@ def _blind_metrics(split_cases: list[str],
     }
 
 
-def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
+def _planned_baseline_order(benchmark_id: str, case_id: str, repetition: int) -> int:
+    first_arm = hashlib.sha256((benchmark_id + "\0" + case_id).encode("utf-8")).digest()[0] & 1
+    return 1 if (first_arm + repetition) % 2 else 2
+
+
+def _validate_plan(raw: Any, benchmark_id: str,
+                   cases: dict[str, dict[str, Any]]) -> tuple[dict[tuple[str, int, str], int],
+                                                                dict[str, Any], dict[str, str]]:
+    plan = _object(raw,
+                   {"schema_version", "benchmark_id", "repetitions", "controls", "runs",
+                    "arm_image_digests"},
+                   {"schema_version", "benchmark_id", "repetitions", "controls", "runs"},
+                   "frozen plan")
+    version = plan["schema_version"]
+    if type(version) is not int or version not in (1, 2):
+        _fail("frozen plan: unsupported schema_version")
+    if ((version == 1 and "arm_image_digests" in plan)
+            or (version == 2 and "arm_image_digests" not in plan)):
+        _fail("frozen plan: image contract does not match schema_version")
+    if plan["benchmark_id"] != benchmark_id:
+        _fail("frozen plan: benchmark_id mismatch")
+    repetitions = plan["repetitions"]
+    if type(repetitions) is not int or not 2 <= repetitions <= 100:
+        _fail("frozen plan: invalid repetitions")
+    controls = _validate_controls(plan["controls"], "frozen plan.controls")
+    images = {arm: controls["image_digest"] for arm in _ARMS}
+    if version == 2:
+        images = _object(plan["arm_image_digests"], set(_ARMS), set(_ARMS),
+                         "frozen plan.arm_image_digests")
+        for arm in _ARMS:
+            _match(images[arm], _IMAGE, f"frozen plan.arm_image_digests.{arm}")
+        if images["baseline"] != controls["image_digest"]:
+            _fail("frozen plan: baseline image differs from controls.image_digest")
+    if not isinstance(plan["runs"], list):
+        _fail("frozen plan.runs: expected array")
+    orders: dict[tuple[str, int, str], int] = {}
+    run_fields = {"case_id", "split", "input_sha256", "repetition", "order", "arm"}
+    for index, raw_run in enumerate(plan["runs"], 1):
+        where = f"frozen plan.runs[{index}]"
+        run = _object(raw_run, run_fields, run_fields, where)
+        case_id = _match(run["case_id"], _ID, f"{where}.case_id")
+        if case_id not in cases or run["split"] != cases[case_id]["split"]:
+            _fail(f"{where}: undeclared case or split mismatch")
+        if run["input_sha256"] != cases[case_id]["input_sha256"]:
+            _fail(f"{where}: challenge input mismatch")
+        repetition = run["repetition"]
+        if type(repetition) is not int or not 1 <= repetition <= repetitions:
+            _fail(f"{where}: invalid repetition")
+        arm = _choice(run["arm"], _ARMS, f"{where}.arm")
+        order = run["order"]
+        baseline_order = _planned_baseline_order(benchmark_id, case_id, repetition)
+        if type(order) is not int or order != (baseline_order if arm == "baseline"
+                                                 else 3 - baseline_order):
+            _fail(f"{where}: order differs from the frozen plan schedule")
+        key = case_id, repetition, arm
+        if key in orders:
+            _fail(f"{where}: duplicate frozen plan run")
+        orders[key] = order
+    expected = {(case_id, repetition, arm) for case_id in cases
+                for repetition in range(1, repetitions + 1) for arm in _ARMS}
+    if orders.keys() != expected:
+        _fail("frozen plan: incomplete or extra run schedule")
+    return orders, controls, images
+
+
+def build_report(manifest: Any, trials: list[Any], *, plan: Any = None) -> dict[str, Any]:
     benchmark_id, cases = _validate_manifest(manifest)
     if not isinstance(trials, list) or not trials:
         _fail("trials: expected non-empty list")
@@ -362,6 +429,9 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
     common_controls: dict[str, Any] | None = None
     case_network_policy: dict[str, str] = {}
     arm_image_digests: dict[str, str] = {}
+    superseded: list[dict[str, Any]] = []
+    superseded_rows: list[tuple[int, dict[str, Any]]] = []
+    active_lines: dict[tuple[str, int, str], int] = {}
     for line, raw in enumerate(trials, 1):
         row = _validate_trial(raw, benchmark_id, cases, line)
         controls = {key: value for key, value in row["controls"].items()
@@ -380,9 +450,26 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
         if prior_network != network:
             _fail(f"trial line {line}: network policy changed for a case")
         key = row["case_id"], row["repetition"]
+        if row.get("superseded", False):
+            superseded_rows.append((line, row))
+            superseded.append({
+                "line": line, "case_id": row["case_id"],
+                "repetition": row["repetition"], "arm": row["arm"],
+                "run_status": row["run_status"],
+                "oracle_accepted": row["oracle"]["verdict"] == "accepted",
+            })
+            continue
         if row["arm"] in grouped[key]:
             _fail(f"trial line {line}: duplicate case/repetition/arm")
         grouped[key][row["arm"]] = row
+        active_lines[key + (row["arm"],)] = line
+    for line, row in superseded_rows:
+        key = row["case_id"], row["repetition"], row["arm"]
+        replacement_line = active_lines.get(key)
+        if replacement_line is None or replacement_line <= line:
+            _fail(f"trial line {line}: superseded trial needs a later replacement")
+        if row["order"] != grouped[key[:2]][key[2]]["order"]:
+            _fail(f"trial line {line}: replacement changed the scheduled order")
     if set(cases) != {case_id for case_id, _ in grouped}:
         _fail("trials: every declared case needs a complete pair")
     for case_id in cases:
@@ -415,6 +502,21 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
         baseline_orders = [grouped[(case_id, rep)]["baseline"]["order"] for rep in repetitions]
         if any(left == right for left, right in zip(baseline_orders, baseline_orders[1:])):
             _fail(f"case {case_id}: arm order must alternate across repetitions")
+    if plan is not None:
+        planned_orders, planned_controls, planned_images = _validate_plan(plan, benchmark_id, cases)
+        actual = {(case_id, repetition, arm): row for (case_id, repetition), pair in grouped.items()
+                  for arm, row in pair.items()}
+        if actual.keys() != planned_orders.keys():
+            _fail("trials deviate from the frozen plan: missing or extra run")
+        for key, row in actual.items():
+            if row["order"] != planned_orders[key]:
+                _fail("trials deviate from the frozen plan: changed arm order")
+            if row["controls"]["network_policy_sha256"] != planned_controls["network_policy_sha256"]:
+                _fail("trials deviate from the frozen plan: changed network policy")
+        planned_shared = {key: value for key, value in planned_controls.items()
+                          if key not in {"network_policy_sha256", "image_digest"}}
+        if common_controls != planned_shared or arm_image_digests != planned_images:
+            _fail("trials deviate from the frozen plan: changed execution controls")
     split_reports: dict[str, Any] = {}
     for split in _SPLITS:
         split_cases = sorted(case_id for case_id, case in cases.items() if case["split"] == split)
@@ -431,6 +533,9 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
             for case_id in split_cases
         ]
         interval = _cluster_interval(differences)
+        blind = _blind_metrics(split_cases, grouped)
+        if any(row["case_id"] in split_cases for row in superseded):
+            blind["claim_supported"] = False
         split_reports[split] = {
             "cases": len(split_cases),
             "pairs": len(split_pairs),
@@ -443,7 +548,7 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
             "harness": _arm_metrics(rows, "harness"),
             "paired_task_success_difference": round(statistics.mean(differences), 6),
             "paired_task_success_95pct_interval": interval,
-            "blind": _blind_metrics(split_cases, grouped),
+            "blind": blind,
             "uncertainty_method": "case-cluster bootstrap, 10000 resamples, seed 0",
             "uncertainty_note": (
                 "insufficient or homogeneous task sample; interval withheld"
@@ -455,6 +560,8 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
         "schema_version": 2,
         "benchmark_id": benchmark_id,
         "comparison": "paired baseline versus harness",
+        "frozen_plan_verified": plan is not None,
+        "superseded_attempts": superseded,
         "arm_image_digests": {arm: arm_image_digests[arm] for arm in _ARMS},
         "common_controls_sha256": hashlib.sha256(
             json.dumps(common_controls, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -470,6 +577,10 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
             "full run duration for accepted attempts, not the timestamp of oracle acceptance.",
             "Accepted wall medians use each arm's own accepted attempts; the task sets can differ, "
             "so those medians are not a paired speed comparison.",
+            "A split with superseded attempts is exploratory even when replacement pairs pass the audit.",
+            "Matching a supplied plan does not prove that the plan was saved before outcomes were seen.",
+            "Quoted arm costs and times exclude superseded attempts; inspect the retained trial rows "
+            "for total experimental resource use.",
             "A three-repeat pilot does not establish an improvement.",
         ],
     }
@@ -504,10 +615,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("trials", type=Path, help="one strict JSON trial per line")
+    parser.add_argument("--plan", type=Path, help="frozen benchmark_plan.py output")
     parser.add_argument("--output", type=Path, help="write aggregate JSON here")
     args = parser.parse_args(argv)
     try:
-        report = build_report(_load_json(args.manifest), _load_jsonl(args.trials))
+        report = build_report(_load_json(args.manifest), _load_jsonl(args.trials),
+                              plan=_load_json(args.plan) if args.plan is not None else None)
     except (BenchmarkError, OSError, UnicodeError, json.JSONDecodeError) as exc:
         # Never print input bytes: a malformed record might contain credentials.
         print(f"benchmark report rejected: {type(exc).__name__}", file=sys.stderr)

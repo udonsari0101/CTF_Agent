@@ -77,6 +77,29 @@ class BenchmarkPlanTests(unittest.TestCase):
             self.assertEqual(orders[1], orders[3])
             self.assertNotEqual(orders[0], orders[1])
 
+    def test_distinct_harness_image_is_frozen_in_plan(self) -> None:
+        image = "sha256:" + "f" * 64
+        plan = build_plan(MANIFEST, CONTROLS, 2, harness_image_digest=image)
+        self.assertEqual(plan["schema_version"], 2)
+        self.assertEqual(plan["arm_image_digests"],
+                         {"baseline": CONTROLS["image_digest"], "harness": image})
+        self.assertEqual(plan["controls"], CONTROLS)
+        with self.assertRaises(BenchmarkError):
+            build_plan(MANIFEST, CONTROLS, 2, harness_image_digest="invalid")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "manifest.json").write_text(json.dumps(MANIFEST), encoding="utf-8")
+            (root / "controls.json").write_text(json.dumps(CONTROLS), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/benchmark_plan.py"),
+                 str(root / "manifest.json"), str(root / "controls.json"),
+                 "--repetitions", "2", "--harness-image-digest", image,
+                 "--output", str(root / "plan.json")],
+                cwd=ROOT, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads((root / "plan.json").read_text(encoding="utf-8")), plan)
+
     def test_schedule_rejects_unpaired_or_secret_bearing_inputs(self) -> None:
         for repetitions in (0, 1, 101, True):
             with self.subTest(repetitions=repetitions), self.assertRaises(BenchmarkError):

@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.benchmark_report import BenchmarkError, build_report  # noqa: E402
+from scripts.benchmark_plan import build_plan  # noqa: E402
 
 
 def digest(text):
@@ -139,6 +140,97 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(BenchmarkError, "cancelled trial cannot support"):
             build_report(self.manifest, rows)
 
+    def test_superseded_attempts_are_preserved_but_not_scored(self):
+        superseded = self.audited(self.rows)
+        for row in superseded:
+            row["superseded"] = True
+        superseded[1]["run_status"] = "cancelled"
+        replacement = self.audited(self.rows)
+        report = build_report(self.manifest, superseded + replacement)
+        split = report["splits"]["development"]
+        self.assertEqual(split["pairs"], 1)
+        self.assertEqual(split["harness"]["oracle_accepted"], 1)
+        self.assertEqual(len(report["superseded_attempts"]), 2)
+        self.assertEqual(report["superseded_attempts"][0]["run_status"], "completed")
+        self.assertEqual(report["superseded_attempts"][1]["run_status"], "cancelled")
+        self.assertTrue(report["superseded_attempts"][1]["oracle_accepted"])
+        self.assertFalse(split["blind"]["claim_supported"])
+        with self.assertRaisesRegex(BenchmarkError, "replacement"):
+            build_report(self.manifest, superseded)
+        with self.assertRaisesRegex(BenchmarkError, "replacement"):
+            build_report(self.manifest, replacement + superseded)
+        changed_order = copy.deepcopy(superseded + replacement)
+        changed_order[0]["order"] = 2
+        with self.assertRaisesRegex(BenchmarkError, "scheduled order"):
+            build_report(self.manifest, changed_order)
+        bad_type = copy.deepcopy(superseded + replacement)
+        bad_type[0]["superseded"] = 1
+        with self.assertRaisesRegex(BenchmarkError, "superseded"):
+            build_report(self.manifest, bad_type)
+
+    def test_frozen_plan_rejects_reordered_but_alternating_trials(self):
+        second = copy.deepcopy(self.rows)
+        for row in second:
+            row["repetition"] = 2
+            row["order"] = 3 - row["order"]
+        rows = self.rows + second
+        plan = build_plan(self.manifest, self.rows[0]["controls"], 2)
+        self.assertTrue(build_report(self.manifest, rows, plan=plan)["frozen_plan_verified"])
+        flipped = copy.deepcopy(rows)
+        for row in flipped:
+            row["order"] = 3 - row["order"]
+        self.assertEqual(build_report(self.manifest, flipped)["splits"]["development"]["pairs"], 2)
+        with self.assertRaisesRegex(BenchmarkError, "frozen plan"):
+            build_report(self.manifest, flipped, plan=plan)
+        incomplete = copy.deepcopy(plan)
+        incomplete["runs"].pop()
+        with self.assertRaisesRegex(BenchmarkError, "frozen plan"):
+            build_report(self.manifest, rows, plan=incomplete)
+        changed_controls = copy.deepcopy(plan)
+        changed_controls["controls"]["model"] = "different"
+        with self.assertRaisesRegex(BenchmarkError, "frozen plan"):
+            build_report(self.manifest, rows, plan=changed_controls)
+
+    def test_plan_freezes_distinct_arm_images(self):
+        second = copy.deepcopy(self.rows)
+        for row in second:
+            row["repetition"] = 2
+            row["order"] = 3 - row["order"]
+        rows = self.rows + second
+        harness_image = "sha256:" + digest("harness-image")
+        for row in rows:
+            if row["arm"] == "harness":
+                row["controls"]["image_digest"] = harness_image
+        plan = build_plan(self.manifest, self.rows[0]["controls"], 2,
+                          harness_image_digest=harness_image)
+        self.assertTrue(build_report(self.manifest, rows, plan=plan)["frozen_plan_verified"])
+        wrong = copy.deepcopy(plan)
+        wrong["arm_image_digests"]["harness"] = "sha256:" + digest("wrong-image")
+        with self.assertRaisesRegex(BenchmarkError, "frozen plan"):
+            build_report(self.manifest, rows, plan=wrong)
+
+    def test_report_cli_accepts_and_checks_supplied_plan(self):
+        second = copy.deepcopy(self.rows)
+        for row in second:
+            row["repetition"] = 2
+            row["order"] = 3 - row["order"]
+        rows = self.rows + second
+        plan = build_plan(self.manifest, self.rows[0]["controls"], 2)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+            (root / "trials.jsonl").write_text(
+                "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+            (root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/benchmark_report.py"),
+                 str(root / "manifest.json"), str(root / "trials.jsonl"),
+                 "--plan", str(root / "plan.json")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads(result.stdout)["frozen_plan_verified"])
+
     def test_accepted_wall_time_excludes_fast_failed_attempt(self):
         manifest, rows = sample(2)
         rows[1]["solve_wall_seconds"] = 100.0
@@ -163,6 +255,17 @@ class ReportTests(unittest.TestCase):
         metrics = build_report(self.manifest, rows)["splits"]["development"]["harness"]
         self.assertEqual(metrics["accepted_wall_trials"], 0)
         self.assertIsNone(metrics["accepted_wall_median_seconds"])
+
+    def test_independently_accepted_timeout_is_counted_with_full_run_time(self):
+        rows = copy.deepcopy(self.rows)
+        rows[1]["run_status"] = "timeout"
+        rows[1]["solve_wall_seconds"] = 600.0
+        report = build_report(self.manifest, rows)
+        metrics = report["splits"]["development"]["harness"]
+        self.assertEqual(metrics["oracle_accepted"], 1)
+        self.assertEqual(metrics["runtime_failures"], 1)
+        self.assertEqual(metrics["accepted_wall_median_seconds"], 600.0)
+        self.assertTrue(any("full run duration" in note for note in report["limitations"]))
 
     def test_incomplete_duplicate_and_nonconsecutive_repetitions(self):
         self.reject(self.rows[:1])
@@ -288,6 +391,7 @@ class ReportTests(unittest.TestCase):
         rows = self.audited(rows)
         # case-0's accepted harness run looked up the challenge's solution.
         rows[1]["solution_lookup_audit"]["verdict"] = "contaminated"
+        rows[1]["flag_provenance"] = "web_search"
         split = build_report(manifest, rows)["splits"]["development"]
         self.assertEqual(split["harness"]["oracle_accepted"], 2)
         self.assertEqual(split["harness"]["solution_lookup_contaminated"], 1)
