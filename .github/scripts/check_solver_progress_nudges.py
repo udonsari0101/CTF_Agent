@@ -629,6 +629,39 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertEqual(calls, 2)
         self.assertEqual(error, "premature_progress_response")
 
+    def test_returned_rejected_flag_is_never_validated(self) -> None:
+        self.manifest.retry_checkpoint = RetryCheckpoint(
+            revision=1, rejected_flags=("CTF{old}",), private_notes="",
+            prior_writeup="",
+        )
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            return {"flag": "CTF{old}"}
+
+        result, error = self._run(turn, nudges=1, extra=0)
+        self.assertIsNone(result)
+        self.assertEqual(calls, 2)
+        self.assertEqual(error, "flag_not_submitted")
+        self.assertNotIn("validating_flag", self.progress_codes)
+
+    def test_cancelled_progress_turn_is_not_provider_refusal(self) -> None:
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.driver._last_turn_soft_outcome = "progress_only"
+                cancelled.set()
+            return {}
+
+        with self.assertRaises(asyncio.CancelledError):
+            self._run(turn, nudges=1, extra=0)
+        self.assertEqual(calls, 2)
+
     def test_final_progress_only_after_same_turn_tool_is_solver_exhaustion(self) -> None:
         calls = 0
 
@@ -861,8 +894,9 @@ class ProgressNudgeTests(unittest.TestCase):
                 self.driver._last_turn_soft_outcome = "progress_only"
             return {}
 
-        with patch.object(worker, "_consume_max_reasoning_request", return_value=False):
+        with patch.object(worker, "_consume_max_reasoning_request", return_value=False) as consume:
             result, error = self._run(turn, nudges=1, extra=0)
+        consume.assert_called_once()
         self.assertIsNone(result)
         self.assertEqual(calls, 2)
         self.assertEqual(error, "premature_progress_response")

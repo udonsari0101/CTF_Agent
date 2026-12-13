@@ -5504,6 +5504,8 @@ is a fresh isolated job; do not repeat completed work.
                 )
                 await progress("provider_retrying")
                 continue
+            if cancelled.is_set():
+                raise asyncio.CancelledError
             returned = ""
             interrupted_candidate = ""
             if self.structured_discovery:
