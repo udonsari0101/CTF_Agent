@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import hashlib
 import sqlite3
 import tempfile
 import unittest
@@ -235,6 +236,489 @@ class AtMostOnceTests(unittest.TestCase):
         # The real worker records file cleanup after the release event.
         with self.service.db() as db:
             db.execute("UPDATE solver_jobs SET released_at=5.0 WHERE id=?", (source_id,))
+
+    def _own_submission_solver(self, *, release=False):
+        """Use the real flag hook to enqueue this solver's own CTFd attempt."""
+        with self.service.db() as db:
+            db.execute("DELETE FROM ctfd_submit_jobs WHERE challenge_id=?", (self.challenge_id,))
+        source_id = self._start_solver(created_at=1.0)
+        coordinator = self.app.state.solver_jobs
+        self._emit_solver_result(source_id)
+        self.assertTrue(coordinator._deliver_pending_hooks(source_id))
+        with self.service.db() as db:
+            submission = db.execute(
+                "SELECT status,source_solver_job_id FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertIsNotNone(submission)
+        self.assertEqual((submission["status"], submission["source_solver_job_id"]),
+                         ("queued", source_id))
+        coordinator._commit_event(
+            {"id": source_id, "workspace_id": self.workspace_id,
+             "challenge_id": self.challenge_id},
+            {"protocol": 1, "job_id": source_id, "sequence": 2,
+             "kind": "writeup", "created_at": 4.0,
+             "flag": FLAG, "writeup_markdown": "# first candidate"},
+        )
+        coordinator._deliver_pending_hooks(source_id)
+        if release:
+            self._release_solver(source_id)
+        return source_id
+
+    def test_own_submission_keeps_writeup_private_before_verdict(self):
+        source_id = self._own_submission_solver()
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            challenge = db.execute(
+                "SELECT status FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+            held = db.execute(
+                "SELECT writeup_ctfd_hold FROM solver_jobs WHERE id=?", (source_id,),
+            ).fetchone()[0]
+            view = self.app.state.storage_layout.challenge_path(
+                self.workspace_id, self.challenge_id, db=db,
+            ) / "writeup.md"
+        self.assertIsNone(published)
+        self.assertEqual(challenge["status"], "flag_found")
+        self.assertEqual(held, 1)
+        self.assertFalse(view.exists())
+        self.assertEqual(self.remote.submit_calls, 0)
+
+    def test_own_correct_verdict_restarts_then_publishes_writeup_and_file(self):
+        source_id = self._own_submission_solver(release=True)
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone())
+            self.assertEqual(db.execute(
+                "SELECT status FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()[0], "correct")
+        restarted = CTFdSubmitService(self.app, self.service.settings)
+        self.assertTrue(restarted.process_once())
+        with restarted.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            challenge = db.execute(
+                "SELECT status,flag FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+            job = db.execute(
+                "SELECT writeup_ctfd_hold,writeup_hooked FROM solver_jobs WHERE id=?",
+                (source_id,),
+            ).fetchone()
+            view = self.app.state.storage_layout.challenge_path(
+                self.workspace_id, self.challenge_id, db=db,
+            ) / "writeup.md"
+        self.assertEqual(published["markdown"], "# first candidate")
+        self.assertEqual(tuple(challenge), ("solved", FLAG))
+        self.assertEqual(tuple(job), (0, 1))
+        self.assertEqual(view.read_text(encoding="utf-8"), "# first candidate")
+        self.assertEqual(self.remote.submit_calls, 1)
+
+    def test_own_already_solved_verdict_publishes_after_release(self):
+        self._own_submission_solver(release=True)
+        self.remote.submit_mode = "already_solved"
+        self.assertTrue(self.service.process_once())
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            status = db.execute(
+                "SELECT status FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()[0]
+        self.assertEqual(status, "already_solved")
+        self.assertEqual(published["markdown"], "# first candidate")
+
+    def test_own_confirmed_draft_reconciles_before_unrelated_queued_submit(self):
+        self._own_submission_solver(release=True)
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            generation = db.execute(
+                "SELECT generation FROM ctfd_submit_connections WHERE workspace_id=?",
+                (self.workspace_id,),
+            ).fetchone()[0]
+            unrelated_id = uuid.uuid4().hex
+            db.execute(
+                """INSERT INTO ctfd_submit_jobs
+                   (id,workspace_id,challenge_id,owner_user_id,connection_generation,
+                    ctfd_id,flag_digest,completion_source,status,attempts,next_attempt_at,
+                    created_at,updated_at)
+                   VALUES(?,?,?,?,?,17,?,'manual','queued',0,0,'2026-12-14','2026-12-14')""",
+                (unrelated_id, self.workspace_id, self.challenge_id, self.owner_id,
+                 generation, hashlib.sha256(FLAG2.encode()).hexdigest()),
+            )
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            unrelated_status = db.execute(
+                "SELECT status FROM ctfd_submit_jobs WHERE id=?", (unrelated_id,),
+            ).fetchone()[0]
+        self.assertEqual(published["markdown"], "# first candidate")
+        self.assertEqual(unrelated_status, "queued")
+        self.assertEqual(self.remote.submit_calls, 1)
+
+    def test_own_verified_writeup_file_hook_retries_after_failure(self):
+        source_id = self._own_submission_solver(release=True)
+        self.assertTrue(self.service.process_once())
+        coordinator = self.app.state.solver_jobs
+        with patch.object(coordinator.primary, "on_writeup_committed",
+                          side_effect=OSError("synthetic file hook failure")):
+            self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            hooked = db.execute(
+                "SELECT writeup_hooked FROM solver_jobs WHERE id=?", (source_id,),
+            ).fetchone()[0]
+            view = self.app.state.storage_layout.challenge_path(
+                self.workspace_id, self.challenge_id, db=db,
+            ) / "writeup.md"
+        self.assertEqual(published["markdown"], "# first candidate")
+        self.assertEqual(hooked, 0)
+        self.assertFalse(view.exists())
+        self.assertTrue(coordinator._deliver_pending_hooks(source_id))
+        self.assertEqual(view.read_text(encoding="utf-8"), "# first candidate")
+
+    def test_own_incorrect_verdict_never_publishes_writeup(self):
+        source_id = self._own_submission_solver(release=True)
+        self.remote.submit_mode = "incorrect"
+        self.assertTrue(self.service.process_once())
+        self.service.process_once()
+        with self.service.db() as db:
+            challenge = db.execute(
+                "SELECT status,flag FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+            job = db.execute(
+                "SELECT flag_rejected_at,writeup_ctfd_hold FROM solver_jobs WHERE id=?",
+                (source_id,),
+            ).fetchone()
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            view = self.app.state.storage_layout.challenge_path(
+                self.workspace_id, self.challenge_id, db=db,
+            ) / "writeup.md"
+        self.assertEqual(tuple(challenge), ("pending", None))
+        self.assertIsNotNone(job["flag_rejected_at"])
+        self.assertEqual(job["writeup_ctfd_hold"], 0)
+        self.assertIsNone(published)
+        self.assertFalse(view.exists())
+
+    def test_own_unknown_verdict_stays_private_until_exact_history_confirms(self):
+        source_id = self._own_submission_solver(release=True)
+        self.remote.submit_mode = "response_lost"
+        self.assertTrue(self.service.process_once())
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            submission = db.execute(
+                "SELECT status,result_code FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            held = db.execute(
+                "SELECT writeup_ctfd_hold FROM solver_jobs WHERE id=?", (source_id,),
+            ).fetchone()[0]
+            published = db.execute(
+                "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(submission["status"], "network_error")
+        self.assertEqual(held, 1)
+        self.assertIsNone(published)
+        self.remote.history = "correct"
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET result_code='outcome_unknown' WHERE challenge_id=?",
+                (self.challenge_id,),
+            )
+        self.assertTrue(self.service.process_once())
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(published["markdown"], "# first candidate")
+        self.assertEqual(self.remote.submit_calls, 1)
+
+    def test_own_queued_draft_releases_when_auto_submit_is_disabled(self):
+        self._own_submission_solver(release=True)
+        response = self.http.put(
+            f"/api/workspaces/{self.workspace_id}/ctfd/settings",
+            json={"auto_submit": False},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(published["markdown"], "# first candidate")
+        self.assertEqual(self.remote.submit_calls, 0)
+
+    def test_own_proven_incorrect_stays_rejected_after_auto_submit_off(self):
+        source_id = self._own_submission_solver(release=True)
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET status='incorrect',result_code='incorrect' "
+                "WHERE challenge_id=?", (self.challenge_id,),
+            )
+        response = self.http.put(
+            f"/api/workspaces/{self.workspace_id}/ctfd/settings",
+            json={"auto_submit": False},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            challenge = db.execute(
+                "SELECT flag,status FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+            job = db.execute(
+                "SELECT flag_rejected_at,writeup_ctfd_hold FROM solver_jobs WHERE id=?",
+                (source_id,),
+            ).fetchone()
+            published = db.execute(
+                "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertIsNone(challenge["flag"])
+        self.assertEqual(challenge["status"], "pending")
+        self.assertIsNotNone(job["flag_rejected_at"])
+        self.assertEqual(job["writeup_ctfd_hold"], 0)
+        self.assertIsNone(published)
+
+    def test_completed_noop_flag_hook_does_not_hold_after_auto_submit_on(self):
+        response = self.http.put(
+            f"/api/workspaces/{self.workspace_id}/ctfd/settings",
+            json={"auto_submit": False},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        with self.service.db() as db:
+            db.execute("DELETE FROM ctfd_submit_jobs WHERE challenge_id=?", (self.challenge_id,))
+        source_id = self._start_solver(created_at=1.0)
+        coordinator = self.app.state.solver_jobs
+        self._emit_solver_result(source_id)
+        self.assertTrue(coordinator._deliver_pending_hooks(source_id))
+        with self.service.db() as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone())
+        response = self.http.put(
+            f"/api/workspaces/{self.workspace_id}/ctfd/settings",
+            json={"auto_submit": True},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        coordinator._commit_event(
+            {"id": source_id, "workspace_id": self.workspace_id,
+             "challenge_id": self.challenge_id},
+            {"protocol": 1, "job_id": source_id, "sequence": 2,
+             "kind": "writeup", "created_at": 4.0,
+             "flag": FLAG, "writeup_markdown": "# local no-op"},
+        )
+        self._release_solver(source_id)
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            held = db.execute(
+                "SELECT writeup_ctfd_hold FROM solver_jobs WHERE id=?", (source_id,),
+            ).fetchone()[0]
+        self.assertEqual(published["markdown"], "# local no-op")
+        self.assertEqual(held, 0)
+
+    def test_held_draft_releases_if_late_flag_hook_completed_noop(self):
+        with self.service.db() as db:
+            db.execute("DELETE FROM ctfd_submit_jobs WHERE challenge_id=?", (self.challenge_id,))
+        source_id = self._start_solver(created_at=1.0)
+        coordinator = self.app.state.solver_jobs
+        self._emit_solver_result(source_id, writeup=True)
+        self._release_solver(source_id)
+        with self.service.db() as db:
+            self.assertEqual(db.execute(
+                "SELECT writeup_ctfd_hold FROM solver_jobs WHERE id=?", (source_id,),
+            ).fetchone()[0], 1)
+        base = f"/api/workspaces/{self.workspace_id}/ctfd/settings"
+        self.assertEqual(self.http.put(base, json={"auto_submit": False}).status_code, 200)
+        self.assertTrue(coordinator._deliver_pending_hooks(source_id))
+        self.assertEqual(self.http.put(base, json={"auto_submit": True}).status_code, 200)
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            held = db.execute(
+                "SELECT writeup_ctfd_hold FROM solver_jobs WHERE id=?", (source_id,),
+            ).fetchone()[0]
+        self.assertEqual(published["markdown"], "# second candidate")
+        self.assertEqual(held, 0)
+        self.assertEqual(self.remote.submit_calls, 0)
+
+    def test_broken_held_reconciliation_does_not_block_submit_queue(self):
+        self._own_submission_solver(release=True)
+        coordinator = self.app.state.solver_jobs
+        with patch.object(coordinator, "finalize_ctfd_held_writeup",
+                          side_effect=sqlite3.OperationalError("synthetic held DB failure")):
+            self.assertTrue(self.service.process_once())
+        self.assertEqual(self.remote.submit_calls, 1)
+        self.assertEqual(self.job()["status"], "correct")
+
+    def test_own_queued_draft_releases_when_connection_is_removed(self):
+        self._own_submission_solver(release=True)
+        response = self.http.delete(
+            f"/api/workspaces/{self.workspace_id}/ctfd/connection"
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(published["markdown"], "# first candidate")
+        self.assertEqual(self.remote.submit_calls, 0)
+
+    def test_own_writeup_stays_private_while_flag_hook_is_pending(self):
+        with self.service.db() as db:
+            db.execute("DELETE FROM ctfd_submit_jobs WHERE challenge_id=?", (self.challenge_id,))
+        source_id = self._start_solver(created_at=1.0)
+        coordinator = self.app.state.solver_jobs
+        self._emit_solver_result(source_id)
+        coordinator._commit_event(
+            {"id": source_id, "workspace_id": self.workspace_id,
+             "challenge_id": self.challenge_id},
+            {"protocol": 1, "job_id": source_id, "sequence": 2,
+             "kind": "writeup", "created_at": 4.0,
+             "flag": FLAG, "writeup_markdown": "# first candidate"},
+        )
+        self._release_solver(source_id)
+        with self.service.db() as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone())
+            self.assertEqual(db.execute(
+                "SELECT writeup_ctfd_hold FROM solver_jobs WHERE id=?",
+                (source_id,),
+            ).fetchone()[0], 1)
+        self.assertFalse(self.service.process_once())
+        self.assertTrue(coordinator._deliver_pending_hooks(source_id))
+        self.assertTrue(self.service.process_once())
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(published["markdown"], "# first candidate")
+
+    def _assert_old_connection_verdict_cannot_judge_new_solver(self, stale_status):
+        # The real hook sees the existing same-digest row, but its old
+        # connection generation must not verify this new solver result.
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET connection_generation=?,status=? "
+                "WHERE challenge_id=?",
+                ("prior-generation", stale_status, self.challenge_id),
+            )
+        source_id = self._start_solver(created_at=1.0)
+        coordinator = self.app.state.solver_jobs
+        self._emit_solver_result(source_id, writeup=True)
+        coordinator._deliver_pending_hooks(source_id)
+        self._release_solver(source_id)
+        with self.service.db() as db:
+            challenge = db.execute(
+                "SELECT status FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+            published = db.execute(
+                "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            job = db.execute(
+                "SELECT flag_rejected_at,writeup_ctfd_hold FROM solver_jobs WHERE id=?",
+                (source_id,),
+            ).fetchone()
+        self.assertEqual(challenge["status"], "flag_found")
+        self.assertIsNone(published)
+        self.assertIsNone(job["flag_rejected_at"])
+        self.assertEqual(job["writeup_ctfd_hold"], 1)
+        self.assertFalse(self.service.process_once())
+        # A local opt-out releases a draft that the new connection cannot
+        # judge because the old attempt already owns the unique digest row.
+        response = self.http.put(
+            f"/api/workspaces/{self.workspace_id}/ctfd/settings",
+            json={"auto_submit": False},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(published["markdown"], "# second candidate")
+
+    def test_old_connection_correct_cannot_publish_new_solver_writeup(self):
+        self._assert_old_connection_verdict_cannot_judge_new_solver("correct")
+
+    def test_old_connection_incorrect_cannot_reject_new_solver_writeup(self):
+        self._assert_old_connection_verdict_cannot_judge_new_solver("incorrect")
+
+    def test_unresolved_wrong_hold_does_not_starve_later_correct_hold(self):
+        first_id = self._start_solver(status="completed", created_at=1.0)
+        second_id = self._start_solver(status="completed", created_at=2.0)
+        digest = hashlib.sha256(FLAG.encode()).hexdigest()
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE solver_jobs SET writeup_ctfd_hold=1,writeup_ctfd_flag_digest=? "
+                "WHERE id IN (?,?)",
+                (digest, first_id, second_id),
+            )
+        coordinator = self.app.state.solver_jobs
+        with patch.object(coordinator, "finalize_ctfd_held_writeup",
+                          side_effect=["incorrect", "published"]) as finalize, \
+                patch.object(self.service, "_reject_incorrect_solver_candidate",
+                             return_value=False), \
+                patch.object(coordinator, "_deliver_pending_hooks", return_value=True):
+            self.assertTrue(self.service._reconcile_held_writeup_once())
+        self.assertEqual([call.args[0] for call in finalize.call_args_list],
+                         [first_id, second_id])
+
+    def test_held_reconciliation_advances_bounded_page_past_unknown_jobs(self):
+        digest = hashlib.sha256(FLAG.encode()).hexdigest()
+        for i in range(65):
+            source_id = self._start_solver(status="completed", created_at=float(i + 1))
+            with self.service.db() as db:
+                db.execute(
+                    "UPDATE solver_jobs SET writeup_ctfd_hold=1,"
+                    "writeup_ctfd_flag_digest=? WHERE id=?", (digest, source_id),
+                )
+        coordinator = self.app.state.solver_jobs
+        with patch.object(coordinator, "finalize_ctfd_held_writeup",
+                          side_effect=[*["pending"] * 64, "published"]) as finalize, \
+                patch.object(coordinator, "_deliver_pending_hooks", return_value=True):
+            self.assertFalse(self.service._reconcile_held_writeup_once())
+            self.assertEqual(finalize.call_count, 64)
+            self.assertTrue(self.service._reconcile_held_writeup_once())
+            self.assertEqual(finalize.call_count, 65)
 
     def test_new_solver_reusing_confirmed_incorrect_flag_is_rejected_by_hook(self):
         self._previous_incorrect_solver()
@@ -927,11 +1411,15 @@ class AtMostOnceTests(unittest.TestCase):
                 (self.challenge_id,),
             ).fetchone()
             held = db.execute(
-                "SELECT writeup_ctfd_hold FROM solver_jobs WHERE id=?",
+                "SELECT writeup_ctfd_hold,writeup_ctfd_flag_digest FROM solver_jobs WHERE id=?",
                 (second_id,),
-            ).fetchone()[0]
-        self.assertEqual(writeup["markdown"], "# newer candidate")
-        self.assertEqual(held, 0)
+            ).fetchone()
+        # The old Flag's CTFd attempt cannot judge this different candidate.
+        # Its own auto-submit hook has not run yet, so its draft stays private.
+        self.assertIsNone(writeup)
+        self.assertEqual(held["writeup_ctfd_hold"], 1)
+        self.assertEqual(held["writeup_ctfd_flag_digest"],
+                         hashlib.sha256(FLAG2.encode()).hexdigest())
 
     def test_late_incorrect_first_verdict_rejects_duplicate_completed_writeup(self):
         self._pending_first_solver()
@@ -1549,7 +2037,13 @@ class AtMostOnceTests(unittest.TestCase):
         def publish_new_writeup_then_remove(workspace_id, challenge_id, **kwargs):
             # A second solve publishes through the real event and view paths
             # after rejection has committed but before cleanup unlinks the file.
+            # Auto-submit is disabled for this local candidate; otherwise its
+            # own pending verdict correctly keeps the new write-up private.
             with self.service.db() as db:
+                db.execute(
+                    "UPDATE ctfd_submit_connections SET auto_submit=0 WHERE workspace_id=?",
+                    (self.workspace_id,),
+                )
                 db.execute(
                     """INSERT INTO solver_jobs
                        (id,owner_user_id,workspace_id,challenge_id,account_id,

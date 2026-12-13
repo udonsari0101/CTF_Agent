@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from .remote_relay import RemoteAccessError, parse_connection_info
+from .ctfd import CTFdError, normalize_url
 from .agent_workspace import normalize_categories
 from .solver_continuation import ContinuationInvalid, stage_workspace_only
 from .solver import ModelConfiguration, SelectedAccount, normalize_provider_diagnostic, normalize_rate_limit_context
@@ -2655,7 +2656,7 @@ class SolverExchangeCoordinator:
     def finalize_ctfd_held_writeup(
         self, job_id: str, owner_user_id: str, expected_flag_digest: str,
     ) -> str:
-        """Publish a held duplicate only after its first CTFd verdict settles.
+        """Publish a held solver write-up only after its CTFd verdict settles.
 
         Returns pending, incorrect, published, or dropped. The verdict and
         ownership are checked in the same write transaction as publication.
@@ -2679,23 +2680,13 @@ class SolverExchangeCoordinator:
             ).fetchone()
             if row is None or not row["writeup_ctfd_hold"]:
                 return "dropped"
-            submission = db.execute(
-                """SELECT s.status,s.result_code,s.ctfd_id,s.connection_generation,
-                          x.generation AS active_generation,x.auto_submit
-                   FROM ctfd_submit_jobs s
-                   LEFT JOIN ctfd_submit_connections x
-                     ON x.workspace_id=s.workspace_id AND x.owner_user_id=s.owner_user_id
-                   WHERE s.workspace_id=? AND s.challenge_id=? AND s.owner_user_id=?
-                     AND s.flag_digest=? AND s.source_solver_job_id IS NOT NULL
-                     AND s.source_solver_job_id<>?""",
-                (row["workspace_id"], row["challenge_id"], owner_user_id,
-                 expected_flag_digest, job_id),
-            ).fetchone()
+            eligible, submission = _ctfd_verdict_context(db, row, expected_flag_digest)
             if submission and submission["ctfd_id"] == row["challenge_ctfd_id"]:
-                active = bool(
-                    submission["active_generation"] == submission["connection_generation"]
+                judges_candidate = bool(
+                    submission["source_solver_job_id"] == job_id
+                    or submission["active_generation"] == submission["connection_generation"]
                 )
-                if active and (
+                if judges_candidate and (
                     submission["status"] == "incorrect"
                     or (submission["status"] == "network_error" and
                         submission["result_code"] == "remote_submission_incorrect")
@@ -2711,8 +2702,13 @@ class SolverExchangeCoordinator:
                     or (submission["status"] == "network_error" and
                         submission["result_code"] == "remote_submission_correct")
                 )
-                if active and not confirmed_correct:
+                if eligible and not (judges_candidate and confirmed_correct):
                     return "pending"
+            elif eligible and (submission is not None or not row["flag_hooked"]):
+                # A flag hook can still be pending after a storage or process
+                # failure. A stale generation or changed challenge mapping also
+                # cannot verify the current Flag. Do not publish either draft.
+                return "pending"
             if row["status"] in _OPEN_STATUSES or not row["released_ingested"]:
                 return "pending"
             valid = bool(
@@ -5128,11 +5124,11 @@ class SolverExchangeCoordinator:
                 elif (
                     (current["writeup_ctfd_hold"] and
                      current["writeup_ctfd_flag_digest"] == _flag_hook_digest(event["flag"]))
-                    or _pending_other_ctfd_verdict(db, current, event["flag"])
+                    or _pending_ctfd_verdict(db, current, event["flag"])
                 ):
-                    # The first solver's identical submission can still fail.
-                    # Keep this draft private until that verdict is durable;
-                    # the CTFd reconciler publishes or rejects it after release.
+                    # A first solver or a duplicate can finish before CTFd
+                    # judges the same Flag. Keep its draft private until the
+                    # verdict is durable; a failed enqueue hook is also held.
                     updates.update(
                         status="writing", writeup_markdown=event["writeup_markdown"],
                         writeup_ctfd_hold=1,
@@ -6825,33 +6821,82 @@ def _flag_hook_digest(flag: str) -> str:
     return hashlib.sha256(flag.encode("utf-8")).hexdigest()
 
 
-def _pending_other_ctfd_verdict(db: sqlite3.Connection, job: Mapping[str, Any], flag: str) -> bool:
-    """Hold a duplicate's write-up while the first same-Flag verdict is unknown.
+def _ctfd_verdict_context(
+    db: sqlite3.Connection, job: Mapping[str, Any], flag_digest: str,
+) -> tuple[bool, sqlite3.Row | None]:
+    """Return whether auto-submit can judge this Flag and its durable attempt.
 
-    This is deliberately limited to an existing, active CTFd connection and a
-    different solver job. It does not alter standalone or manual solves.
+    Both reads run inside the caller's transaction. The attempt may be absent
+    while the flag hook is awaiting retry; that is still an unverified result
+    when an active, matching auto-submit connection exists.
     """
 
     if not db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ctfd_submit_jobs'"
     ).fetchone():
-        return False
-    return db.execute(
-        """SELECT 1 FROM ctfd_submit_jobs s
-           JOIN ctfd_submit_connections x
+        return False, None
+    target = db.execute(
+        """SELECT c.flag AS challenge_flag,c.ctfd_id,c.ctfd_url,
+                  x.url,x.generation,x.auto_submit,x.max_attempts,
+                  u.active AS owner_active,b.challenge_id AS blocked
+           FROM challenges c
+           JOIN workspaces w ON w.id=c.workspace_id AND w.owner_user_id=?
+           JOIN users u ON u.id=w.owner_user_id
+           LEFT JOIN ctfd_submit_connections x
+             ON x.workspace_id=c.workspace_id AND x.owner_user_id=?
+           LEFT JOIN ctfd_submit_blocks b
+             ON b.workspace_id=c.workspace_id AND b.challenge_id=c.id
+            AND b.owner_user_id=?
+           WHERE c.id=? AND c.workspace_id=?""",
+        (job["owner_user_id"], job["owner_user_id"], job["owner_user_id"],
+         job["challenge_id"], job["workspace_id"]),
+    ).fetchone()
+    eligible = False
+    if (target and target["owner_active"] == 1 and target["auto_submit"] == 1
+            and target["blocked"] is None and target["challenge_flag"] == job["flag"]
+            and type(target["ctfd_id"]) is int and target["ctfd_url"] and target["url"]
+            and type(target["max_attempts"]) is int
+            and 1 <= target["max_attempts"] <= 3):
+        try:
+            eligible = normalize_url(target["ctfd_url"], site=True) == target["url"]
+        except CTFdError:
+            pass
+    submission = db.execute(
+        """SELECT s.status,s.result_code,s.ctfd_id,s.connection_generation,
+                  s.source_solver_job_id,
+                  x.generation AS active_generation
+           FROM ctfd_submit_jobs s
+           LEFT JOIN ctfd_submit_connections x
              ON x.workspace_id=s.workspace_id AND x.owner_user_id=s.owner_user_id
-            AND x.generation=s.connection_generation
-           JOIN challenges c ON c.id=s.challenge_id AND c.workspace_id=s.workspace_id
            WHERE s.workspace_id=? AND s.challenge_id=? AND s.owner_user_id=?
-             AND s.flag_digest=? AND s.ctfd_id=c.ctfd_id
-             AND s.completion_source='agent' AND s.source_solver_job_id IS NOT NULL
-             AND s.source_solver_job_id<>?
-             AND s.status NOT IN ('correct','already_solved')
-             AND NOT (s.status='network_error' AND
-                      COALESCE(s.result_code,'')='remote_submission_correct') LIMIT 1""",
-        (job["workspace_id"], job["challenge_id"], job["owner_user_id"],
-         _flag_hook_digest(flag), job["id"]),
-    ).fetchone() is not None
+             AND s.flag_digest=?""",
+        (job["workspace_id"], job["challenge_id"], job["owner_user_id"], flag_digest),
+    ).fetchone()
+    return eligible, submission
+
+
+def _pending_ctfd_verdict(db: sqlite3.Connection, job: Mapping[str, Any], flag: str) -> bool:
+    """Hold an unverified own or duplicate Flag only when auto-submit applies."""
+
+    eligible, submission = _ctfd_verdict_context(db, job, _flag_hook_digest(flag))
+    if not eligible:
+        return False
+    if submission is None:
+        # A delivered flag hook with no row was a deliberate no-op while
+        # auto-submit was off (or otherwise ineligible). It will not rerun.
+        return not bool(job["flag_hooked"])
+    challenge = db.execute(
+        "SELECT ctfd_id FROM challenges WHERE id=? AND workspace_id=?",
+        (job["challenge_id"], job["workspace_id"]),
+    ).fetchone()
+    if (not challenge or submission["ctfd_id"] != challenge["ctfd_id"]
+            or submission["connection_generation"] != submission["active_generation"]):
+        return True
+    return not (
+        submission["status"] in {"correct", "already_solved"}
+        or (submission["status"] == "network_error"
+            and submission["result_code"] == "remote_submission_correct")
+    )
 
 
 def _public_guidance(row: Mapping[str, Any]) -> dict[str, Any]:
