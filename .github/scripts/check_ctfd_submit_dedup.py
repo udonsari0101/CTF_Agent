@@ -460,6 +460,180 @@ class AtMostOnceTests(unittest.TestCase):
         self.assertIsNotNone(row["flag_rejected_at"])
         self.assertEqual(row["writeup_ctfd_hold"], 0)
 
+    def test_unverified_terminal_result_cannot_mark_held_writeup_solved(self):
+        self._pending_first_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id, writeup=True)
+        self._release_solver(second_id)
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET status='network_error',"
+                "result_code='remote_check_unavailable' WHERE challenge_id=?",
+                (self.challenge_id,),
+            )
+        self.assertFalse(self.service.process_once())
+        with self.service.db() as db:
+            challenge = db.execute(
+                "SELECT status FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+            held = db.execute(
+                "SELECT writeup_ctfd_hold FROM solver_jobs WHERE id=?", (second_id,),
+            ).fetchone()[0]
+            published = db.execute(
+                "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(challenge["status"], "flag_found")
+        self.assertEqual(held, 1)
+        self.assertIsNone(published)
+
+    def test_later_duplicate_stays_private_after_unverified_terminal_result(self):
+        self._pending_first_solver()
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET status='network_error',"
+                "result_code='remote_check_unavailable' WHERE challenge_id=?",
+                (self.challenge_id,),
+            )
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id, writeup=True)
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            held = db.execute(
+                "SELECT writeup_ctfd_hold FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()[0]
+        self.assertIsNone(published)
+        self.assertEqual(held, 1)
+
+    def test_exact_remote_correct_history_releases_held_writeup(self):
+        self._pending_first_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id, writeup=True)
+        self._release_solver(second_id)
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET status='network_error',"
+                "result_code='remote_submission_correct' WHERE challenge_id=?",
+                (self.challenge_id,),
+            )
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(published["markdown"], "# second candidate")
+
+    def test_newer_unverified_flag_does_not_get_overwritten_by_older_held_writeup(self):
+        self._pending_first_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id, writeup=True)
+        self._release_solver(second_id)
+        third_id = self._start_solver(created_at=10.0)
+        newer_flag = "test{newer_offline_candidate}"
+        self._emit_solver_result(third_id, flag=newer_flag)
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET status='correct',result_code='accepted' "
+                "WHERE challenge_id=?", (self.challenge_id,),
+            )
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            challenge_flag = db.execute(
+                "SELECT flag FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()[0]
+            second = db.execute(
+                "SELECT writeup_markdown,writeup_ctfd_hold FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()
+        self.assertIsNone(published)
+        self.assertEqual(challenge_flag, newer_flag)
+        # The older draft remains in its job record for review, while its
+        # automatic publication request is deliberately superseded.
+        self.assertEqual(second["writeup_markdown"], "# second candidate")
+        self.assertEqual(second["writeup_ctfd_hold"], 0)
+
+    def test_changed_flag_cannot_stall_later_held_wrong_duplicate(self):
+        self._pending_first_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id, writeup=True)
+        coordinator = self.app.state.solver_jobs
+        second_ref = {"id": second_id, "workspace_id": self.workspace_id,
+                      "challenge_id": self.challenge_id}
+        coordinator._commit_event(second_ref, {
+            "protocol": 1, "job_id": second_id, "sequence": 3,
+            "kind": "flag", "created_at": 5.0,
+            "flag": "test{different_offline_candidate}",
+        })
+        coordinator._commit_event(second_ref, {
+            "protocol": 1, "job_id": second_id, "sequence": 4,
+            "kind": "released", "created_at": 6.0,
+            "status": "failed", "flag": "test{different_offline_candidate}",
+        })
+        third_id = self._start_solver(created_at=10.0)
+        self._emit_solver_result(third_id, writeup=True)
+        self._release_solver(third_id)
+        self.remote.submit_mode = "incorrect"
+        self.assertTrue(self.service.process_once())
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            third = db.execute(
+                "SELECT flag_rejected_at,writeup_ctfd_hold FROM solver_jobs WHERE id=?",
+                (third_id,),
+            ).fetchone()
+        self.assertIsNotNone(third["flag_rejected_at"])
+        self.assertEqual(third["writeup_ctfd_hold"], 0)
+
+    def test_new_flag_clears_stale_held_writeup(self):
+        self._pending_first_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id, writeup=True)
+        coordinator = self.app.state.solver_jobs
+        next_flag = "test{different_offline_candidate}"
+        coordinator._commit_event(
+            {"id": second_id, "workspace_id": self.workspace_id,
+             "challenge_id": self.challenge_id},
+            {"protocol": 1, "job_id": second_id, "sequence": 3,
+             "kind": "flag", "created_at": 5.0, "flag": next_flag},
+        )
+        with self.service.db() as db:
+            job = db.execute(
+                "SELECT flag,writeup_markdown,writeup_ctfd_hold,"
+                "writeup_ctfd_flag_digest FROM solver_jobs WHERE id=?", (second_id,),
+            ).fetchone()
+        self.assertEqual(job["flag"], next_flag)
+        self.assertIsNone(job["writeup_markdown"])
+        self.assertEqual(job["writeup_ctfd_hold"], 0)
+        self.assertIsNone(job["writeup_ctfd_flag_digest"])
+
+    def test_failed_duplicate_stays_private_after_correct_first_verdict(self):
+        self._pending_first_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id, writeup=True)
+        self._release_solver(second_id, status="failed")
+        self.assertTrue(self.service.process_once())
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            job = db.execute(
+                "SELECT writeup_markdown,writeup_ctfd_hold FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()
+        self.assertIsNone(published)
+        self.assertEqual(job["writeup_markdown"], "# second candidate")
+        self.assertEqual(job["writeup_ctfd_hold"], 0)
+
     def test_no_ctfd_connection_keeps_immediate_local_writeup_behavior(self):
         response = self.http.delete(
             f"/api/workspaces/{self.workspace_id}/ctfd/connection"
@@ -739,6 +913,46 @@ class AtMostOnceTests(unittest.TestCase):
         self.assertIsNone(challenge["flag"])
         self.assertEqual(challenge["status"], "pending")
         self.assertIsNotNone(second["flag_rejected_at"])
+
+    def test_terminal_first_job_late_writeup_cannot_follow_incorrect_verdict(self):
+        first_id = self._pending_first_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id)
+        self.app.state.solver_jobs._commit_event(
+            {"id": second_id, "workspace_id": self.workspace_id,
+             "challenge_id": self.challenge_id},
+            {"protocol": 1, "job_id": second_id, "sequence": 2,
+             "kind": "released", "created_at": 5.0,
+             "status": "flag_found", "flag": FLAG},
+        )
+        self.remote.submit_mode = "incorrect"
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            first = db.execute(
+                "SELECT status,flag_rejected_at FROM solver_jobs WHERE id=?",
+                (first_id,),
+            ).fetchone()
+        self.assertEqual(first["status"], "failed")
+        self.assertIsNone(first["flag_rejected_at"])
+        self.app.state.solver_jobs._commit_event(
+            {"id": first_id, "workspace_id": self.workspace_id,
+             "challenge_id": self.challenge_id},
+            {"protocol": 1, "job_id": first_id, "sequence": 3,
+             "kind": "writeup", "created_at": 6.0,
+             "flag": FLAG, "writeup_markdown": "# stale first draft"},
+        )
+        with self.service.db() as db:
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            first = db.execute(
+                "SELECT status,writeup_hooked FROM solver_jobs WHERE id=?",
+                (first_id,),
+            ).fetchone()
+        self.assertIsNone(published)
+        self.assertEqual(first["status"], "failed")
+        self.assertEqual(first["writeup_hooked"], 1)
 
     def test_network_error_duplicate_is_not_treated_as_confirmed_incorrect(self):
         with self.service.db() as db:

@@ -1488,16 +1488,17 @@ class CTFdSubmitService:
                    WHERE h.writeup_ctfd_hold=1
                      AND h.writeup_ctfd_flag_digest IS NOT NULL
                      AND (
-                       s.status='incorrect' OR s.result_code='remote_submission_incorrect'
+                       s.status='incorrect'
+                       OR (s.status='network_error' AND
+                           s.result_code='remote_submission_incorrect')
                        OR (h.released_ingested=1
                            AND h.status IN ('completed','cancelled','failed','refused','needs_input')
                            AND (
                              s.id IS NULL OR s.ctfd_id IS NOT c.ctfd_id
                              OR x.generation IS NOT s.connection_generation
-                             OR x.auto_submit IS NOT 1
-                             OR (s.status NOT IN ('queued','running','retry')
-                                 AND NOT (s.status='network_error' AND
-                                          s.result_code IN ('outcome_unknown','outcome_unknown_checking')))
+                             OR s.status IN ('correct','already_solved')
+                             OR (s.status='network_error' AND
+                                 s.result_code='remote_submission_correct')
                            ))
                      )
                    ORDER BY h.updated_at,h.id LIMIT 1"""

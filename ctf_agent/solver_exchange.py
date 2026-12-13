@@ -2694,7 +2694,6 @@ class SolverExchangeCoordinator:
             if submission and submission["ctfd_id"] == row["challenge_ctfd_id"]:
                 active = bool(
                     submission["active_generation"] == submission["connection_generation"]
-                    and submission["auto_submit"]
                 )
                 if (
                     submission["status"] == "incorrect"
@@ -2707,11 +2706,12 @@ class SolverExchangeCoordinator:
                     and row["challenge_flag"] == row["flag"]
                 ):
                     return "incorrect"
-                if active and (
-                    submission["status"] in {"queued", "running", "retry"}
+                confirmed_correct = (
+                    submission["status"] in {"correct", "already_solved"}
                     or (submission["status"] == "network_error" and
-                        submission["result_code"] in {"outcome_unknown", "outcome_unknown_checking"})
-                ):
+                        submission["result_code"] == "remote_submission_correct")
+                )
+                if active and not confirmed_correct:
                     return "pending"
             if row["status"] in _OPEN_STATUSES or not row["released_ingested"]:
                 return "pending"
@@ -4873,12 +4873,15 @@ class SolverExchangeCoordinator:
                 and challenge["status"] == "solved"
                 and challenge["completion_source"] == "manual"
             )
+            late_terminal_writeup = bool(
+                event["kind"] == "writeup" and current["released_ingested"]
+            )
             stored_event = event
             refinement_error = None
             prior_writeup_error = _optional_json(current["error_json"])
             publication_error = (
                 _unsafe_writeup_error()
-                if event["kind"] == "writeup"
+                if event["kind"] == "writeup" and not late_terminal_writeup
                 and (
                     contains_internal_operation(event["writeup_markdown"])
                     or isinstance(prior_writeup_error, dict)
@@ -4913,7 +4916,7 @@ class SolverExchangeCoordinator:
                     "error": release_publication_error,
                 }
                 stored_event.pop("writeup_markdown", None)
-            if is_refinement and publication_error is None and event["kind"] in {"flag", "writeup"}:
+            if is_refinement and publication_error is None and not late_terminal_writeup and event["kind"] in {"flag", "writeup"}:
                 if event["kind"] == "flag":
                     refinement_error = ExchangeError(
                         "writeup_refinement_flag_event",
@@ -4973,7 +4976,9 @@ class SolverExchangeCoordinator:
                         "terminal": False,
                         "created_at": event["created_at"],
                     }
-            if manual_override and event["kind"] == "writeup" and refinement_error is None and publication_error is None:
+            if late_terminal_writeup or (manual_override and event["kind"] == "writeup" and refinement_error is None and publication_error is None):
+                # A higher-sequence event can arrive after release during a
+                # worker/file race. A terminal job cannot publish a write-up.
                 stored_event = {
                     "protocol": event["protocol"],
                     "job_id": event["job_id"],
@@ -4991,7 +4996,9 @@ class SolverExchangeCoordinator:
             if not inserted:
                 return
             updates: dict[str, Any] = {"last_event_sequence": event["sequence"], "updated_at": timestamp}
-            kind = event["kind"]
+            kind = "late_writeup_ignored" if late_terminal_writeup else event["kind"]
+            if late_terminal_writeup and current["writeup_markdown"] is None:
+                updates["writeup_hooked"] = 1
             # Only provider-originated activity is a defensible first-output
             # proxy. Progress heartbeats and worker preparation are not model
             # responses; the public metric is deliberately named first activity.
@@ -5084,6 +5091,15 @@ class SolverExchangeCoordinator:
                         flag=event["flag"],
                         flag_hooked=(int(already_delivered) if candidate_changed else current["flag_hooked"]),
                     )
+                    if candidate_changed and current["writeup_ctfd_hold"]:
+                        # The private draft belongs to the previous Flag.
+                        # Clear it before it can monopolize held reconciliation
+                        # or be delivered as the new candidate's file hook.
+                        updates.update(
+                            writeup_markdown=None, writeup_at=None,
+                            writeup_hooked=0, writeup_ctfd_hold=0,
+                            writeup_ctfd_flag_digest=None,
+                        )
                     if manual_override:
                         updates.update(cancel_requested=1, flag_hooked=1, writeup_hooked=1)
                     else:
@@ -6824,16 +6840,15 @@ def _pending_other_ctfd_verdict(db: sqlite3.Connection, job: Mapping[str, Any], 
         """SELECT 1 FROM ctfd_submit_jobs s
            JOIN ctfd_submit_connections x
              ON x.workspace_id=s.workspace_id AND x.owner_user_id=s.owner_user_id
-            AND x.generation=s.connection_generation AND x.auto_submit=1
+            AND x.generation=s.connection_generation
            JOIN challenges c ON c.id=s.challenge_id AND c.workspace_id=s.workspace_id
            WHERE s.workspace_id=? AND s.challenge_id=? AND s.owner_user_id=?
              AND s.flag_digest=? AND s.ctfd_id=c.ctfd_id
              AND s.completion_source='agent' AND s.source_solver_job_id IS NOT NULL
              AND s.source_solver_job_id<>?
-             AND (s.status IN ('queued','running','retry','incorrect')
-                  OR (s.status='network_error' AND s.result_code IN
-                      ('outcome_unknown','outcome_unknown_checking',
-                       'remote_submission_incorrect'))) LIMIT 1""",
+             AND s.status NOT IN ('correct','already_solved')
+             AND NOT (s.status='network_error' AND
+                      COALESCE(s.result_code,'')='remote_submission_correct') LIMIT 1""",
         (job["workspace_id"], job["challenge_id"], job["owner_user_id"],
          _flag_hook_digest(flag), job["id"]),
     ).fetchone() is not None
