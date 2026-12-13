@@ -29,6 +29,51 @@ class Clock:
 
 
 class ProviderTimingTests(unittest.TestCase):
+    def test_cancelled_turn_clips_overlapping_tool_and_retry_time(self) -> None:
+        clock = Clock()
+        ledger = ProviderTurnTiming(clock)
+        clock.at(1)
+        ledger.provider_event()
+        clock.at(2)
+        ledger.tool_started("first")
+        clock.at(3)
+        ledger.tool_started("second")
+        clock.at(6)
+        ledger.tool_completed("first")
+        clock.at(8)
+        ledger.provider_event()
+        clock.at(10)
+        ledger.retry_started()
+        clock.at(12)
+        result = ledger.finish("cancelled")
+        self.assertEqual(result["tool_inflight_ms"], 8_000)
+        self.assertEqual(result["retry_inflight_ms"], 2_000)
+        self.assertEqual(result["unknown_identity_ms"], 0)
+        self.assertEqual(result["unattributed_ms"], 0)
+        self.assertEqual(result["unpaired_tool_count"], 1)
+        self.assertFalse(result["timing_complete"])
+        self.assertEqual(sum(result[key] for key in (
+            "await_first_event_ms", "tool_ms", "tool_inflight_ms",
+            "retry_ms", "retry_inflight_ms", "provider_gap_ms",
+            "unknown_identity_ms", "unattributed_ms",
+        )), result["total_ms"])
+
+    def test_unknown_tool_identity_does_not_become_inflight_tool_time(self) -> None:
+        clock = Clock()
+        ledger = ProviderTurnTiming(clock)
+        clock.at(1)
+        ledger.provider_event()
+        clock.at(2)
+        ledger.tool_started("first")
+        clock.at(4)
+        ledger.tool_completed("never-started")
+        clock.at(10)
+        result = ledger.finish("cancelled")
+        self.assertEqual(result["tool_inflight_ms"], 0)
+        self.assertEqual(result["unknown_identity_ms"], 8_000)
+        self.assertEqual(result["unattributed_ms"], 0)
+        self.assertFalse(result["timing_complete"])
+
     def test_retry_and_tool_buckets_account_for_full_turn(self) -> None:
         clock = Clock()
         ledger = ProviderTurnTiming(clock)
@@ -61,7 +106,7 @@ class ProviderTimingTests(unittest.TestCase):
         self.assertTrue(snapshot["timing_complete"])
         self.assertNotIn(private_content, repr(snapshot))
 
-    def test_unfinished_tool_is_unattributed_and_overlap_not_double_counted(self) -> None:
+    def test_unfinished_tool_is_clipped_and_overlap_not_double_counted(self) -> None:
         clock = Clock()
         ledger = ProviderTurnTiming(clock)
         clock.at(1)
@@ -89,7 +134,8 @@ class ProviderTimingTests(unittest.TestCase):
         clock.at(10)
         result = ledger.finish("provider_failed")
         self.assertEqual(result["tool_ms"], 0)
-        self.assertEqual(result["unattributed_ms"], 8_000)
+        self.assertEqual(result["tool_inflight_ms"], 8_000)
+        self.assertEqual(result["unattributed_ms"], 0)
         self.assertEqual(result["unpaired_tool_count"], 1)
         self.assertFalse(result["timing_complete"])
 
@@ -159,7 +205,7 @@ class ProviderTimingTests(unittest.TestCase):
         result = ledger.finish("completed")
         self.assertEqual(result["total_ms"], 2_000)
 
-    def test_tool_identity_overflow_is_conservatively_unattributed(self) -> None:
+    def test_tool_identity_overflow_is_conservatively_unknown(self) -> None:
         clock = Clock()
         ledger = ProviderTurnTiming(clock)
         clock.at(1)
@@ -170,7 +216,9 @@ class ProviderTimingTests(unittest.TestCase):
         clock.at(10)
         result = ledger.finish("completed")
         self.assertEqual(result["tool_count"], 64)
-        self.assertEqual(result["unattributed_ms"], 8_000)
+        self.assertEqual(result["unknown_identity_ms"], 8_000)
+        self.assertEqual(result["tool_inflight_ms"], 0)
+        self.assertEqual(result["unattributed_ms"], 0)
         self.assertTrue(result["tool_overflow"])
         self.assertFalse(result["timing_complete"])
 
@@ -191,7 +239,8 @@ class ProviderTimingTests(unittest.TestCase):
             result = ledger.finish("completed")
             self.assertTrue(result["tool_identity_incomplete"], operation)
             self.assertFalse(result["timing_complete"], operation)
-            self.assertEqual(result["unattributed_ms"], 8_000, operation)
+            self.assertEqual(result["unknown_identity_ms"], 8_000, operation)
+            self.assertEqual(result["unattributed_ms"], 0, operation)
 
     def test_private_exchange_record_rejects_content_and_bad_totals(self) -> None:
         clock = Clock()
@@ -209,12 +258,21 @@ class ProviderTimingTests(unittest.TestCase):
         legacy = {key: value for key, value in event.items()
                   if key != "provider_events_during_tool"}
         self.assertEqual(_validate_event(legacy, "j" * 32, 1), legacy)
+        old_buckets = {key: value for key, value in event.items()
+                       if key not in {"tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms"}}
+        self.assertEqual(_validate_event(old_buckets, "j" * 32, 1), old_buckets)
+        oldest = {key: value for key, value in old_buckets.items()
+                  if key != "provider_events_during_tool"}
+        self.assertEqual(_validate_event(oldest, "j" * 32, 1), oldest)
         private_fields = ("prompt", "body", "token", "flag", "command", "output")
         bad_events = [{**event, field: "secret"} for field in private_fields]
         bad_events.append({**event, "total_ms": 3_000})
         bad_events.append({**event, "tool_identity_incomplete": True})
         bad_events.append({**event, "provider_events_during_tool": True})
         bad_events.append({**event, "provider_events_during_tool": 2})
+        bad_events.append({key: value for key, value in event.items()
+                           if key != "tool_inflight_ms"})
+        bad_events.append({**event, "unknown_identity_ms": 1})
         bad_events.append({**legacy, "retry_count": None})
         bad_events.append({key: value for key, value in legacy.items()
                            if key != "retry_count"})

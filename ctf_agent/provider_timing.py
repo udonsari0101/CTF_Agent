@@ -6,6 +6,9 @@ time outside observed tools and explicit retries; it does not distinguish
 model inference from network or client overhead. ``tool_ms`` is wall-clock
 time with a completed root tool active, not time exclusively blocked on that
 tool: provider events and other work may overlap it.
+``tool_inflight_ms`` is the clipped wall time in an undrained overlap group;
+it can include completed tools that overlapped an unfinished one. Neither
+bucket measures time exclusively blocked on a tool.
 """
 
 from __future__ import annotations
@@ -126,16 +129,27 @@ class ProviderTurnTiming:
         self._advance()
         self.finished = True
         self.max_gap_ns = max(self.max_gap_ns, self.current_gap_ns)
-        self.unknown_ns += self.pending_tool_ns + self.pending_retry_ns
+        identified_tools = not (self.tool_overflow or self.tool_identity_incomplete)
+        tool_inflight_ns = (
+            self.pending_tool_ns if identified_tools and self.active_tools else 0
+        )
+        retry_inflight_ns = self.pending_retry_ns if self.retry_active else 0
+        self.unknown_ns += (
+            self.pending_tool_ns - tool_inflight_ns
+            + self.pending_retry_ns - retry_inflight_ns
+        )
         total_ms = (self.last_ns - self.started_ns) // 1_000_000
         parts = {
             "await_first_event_ms": self.await_ns // 1_000_000,
             "tool_ms": self.tool_ns // 1_000_000,
+            "tool_inflight_ms": tool_inflight_ns // 1_000_000,
             "retry_ms": self.retry_ns // 1_000_000,
+            "retry_inflight_ms": retry_inflight_ns // 1_000_000,
             "provider_gap_ms": self.provider_gap_ns // 1_000_000,
+            "unknown_identity_ms": self.unknown_ns // 1_000_000,
         }
-        # Sub-millisecond remainders and unfinished tool/retry intervals are
-        # intentionally left unattributed; the exported buckets sum exactly.
+        # Only sub-millisecond rounding remains unattributed. Pending intervals
+        # are clipped by _advance() at the turn end and exported separately.
         parts["unattributed_ms"] = total_ms - sum(parts.values())
         return {
             "outcome": outcome,

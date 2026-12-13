@@ -6983,6 +6983,7 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
         "provider_timing": common | {
             "provider", "outcome", "turn_index", "total_ms", "first_event_ms",
             "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
+            "tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms",
             "unattributed_ms", "max_provider_gap_ms", "event_count", "tool_count",
             "provider_events_during_tool",
             "retry_count", "unpaired_tool_count", "tool_overflow",
@@ -7040,17 +7041,25 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
         elif present:
             raise ExchangeError("invalid_worker_event", "worker 진행 이벤트 형식을 확인할 수 없습니다.", category="safety")
     if kind == "provider_timing":
+        # Older workers omit these private diagnostics. Accept the new set only
+        # as a complete group so the bucket sum has one unambiguous meaning.
+        new_duration_fields = {
+            "tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms",
+        }
+        present_new_fields = new_duration_fields & set(value)
+        has_new_buckets = present_new_fields == new_duration_fields
         duration_fields = (
             "total_ms", "await_first_event_ms", "tool_ms", "retry_ms",
             "provider_gap_ms", "unattributed_ms", "max_provider_gap_ms",
-        )
+        ) + (tuple(sorted(new_duration_fields)) if has_new_buckets else ())
         count_fields = ("event_count", "tool_count", "retry_count", "unpaired_tool_count")
         first_event = value.get("first_event_ms")
         if (
             # A coordinator can ingest durable records from a worker that
             # started before this private diagnostic field was introduced.
-            set(value) - {"provider_events_during_tool"}
-            != allowed[kind] - {"provider_events_during_tool"}
+            set(value) - {"provider_events_during_tool"} - new_duration_fields
+            != allowed[kind] - {"provider_events_during_tool"} - new_duration_fields
+            or present_new_fields not in (set(), new_duration_fields)
             or value.get("provider") not in {"codex", "claude"}
             or value.get("outcome") not in {"completed", "cancelled", "provider_failed", "worker_failed"}
             or type(value.get("turn_index")) is not int
@@ -7074,11 +7083,16 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             or (value["timing_complete"] and (
                 value["tool_overflow"] or value["tool_identity_incomplete"]
                 or value["unpaired_tool_count"] > 0
+                or (has_new_buckets and (
+                    value["tool_inflight_ms"] > 0
+                    or value["retry_inflight_ms"] > 0
+                    or value["unknown_identity_ms"] > 0
+                ))
             ))
             or sum(value[key] for key in (
                 "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
                 "unattributed_ms",
-            )) != value["total_ms"]
+            ) + (tuple(sorted(new_duration_fields)) if has_new_buckets else ())) != value["total_ms"]
             or value["max_provider_gap_ms"] > value["provider_gap_ms"]
             or (first_event is None and value["event_count"] != 0)
             or (first_event is not None and value["event_count"] == 0)
