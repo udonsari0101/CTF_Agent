@@ -751,7 +751,7 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                 active = [context.pages[0] if context.pages else context.new_page()]
                 restore_cdp = None
                 restore_identifier = None
-                restore_failure = False
+                restore_state = "absent"
                 if (storage_path is not None and target_origin is not None
                         and storage_origins.get(target_origin)):
                     try:
@@ -766,50 +766,66 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                         restore_identifier = response.get("identifier")
                         if not isinstance(restore_identifier, str) or not restore_identifier:
                             raise ValueError("browser session restore setup failed")
+                        restore_state = "pending"
                     except (OSError, ValueError, PlaywrightError):
                         # Protocol errors may echo the secret-bearing source.
                         raise ValueError("browser session restore setup failed") from None
 
-                    def remove_on_first_commit(frame) -> None:
-                        nonlocal restore_identifier, restore_failure, storage_unsafe
-                        if frame != active[0].main_frame or restore_identifier is None:
+                    def remove_restore_script() -> None:
+                        nonlocal restore_identifier, restore_state, storage_unsafe
+                        if restore_state != "pending":
                             return
+                        identifier = restore_identifier
+                        # Playwright can deliver a frame event while a CDP send
+                        # yields. Claim the removal before sending so another
+                        # callback cannot remove the same identifier twice.
+                        restore_state = "removing"
                         try:
                             restore_cdp.send(
                                 "Page.removeScriptToEvaluateOnNewDocument",
-                                {"identifier": restore_identifier},
+                                {"identifier": identifier},
                             )
                         except (OSError, PlaywrightError):
-                            restore_failure = True
+                            restore_state = "failed"
                             storage_unsafe = True
                         else:
                             restore_identifier = None
+                            restore_state = "removed"
+
+                    def remove_on_first_commit(frame) -> None:
+                        if frame != active[0].main_frame:
+                            return
+                        remove_restore_script()
 
                     active[0].on("framenavigated", remove_on_first_commit)
                     observations["session_state"]["restored_origin"] = target_origin
 
                 def finish_initial_restore() -> None:
-                    nonlocal restore_identifier, storage_unsafe
-                    if restore_failure:
-                        raise ValueError("browser session restore cleanup failed")
-                    if restore_identifier is None:
+                    nonlocal storage_unsafe
+                    if restore_state == "absent":
                         return
+                    # A frame callback may be inside its synchronous CDP send
+                    # when the navigation call returns. Give it a bounded turn
+                    # to complete before any later page action.
+                    for _ in range(5):
+                        if restore_state != "removing":
+                            break
+                        try:
+                            active[0].wait_for_timeout(20)
+                        except (OSError, PlaywrightError):
+                            break
+                    if restore_state == "removed":
+                        return
+                    if restore_state in ("failed", "removing"):
+                        storage_unsafe = True
+                        raise ValueError("browser session restore cleanup failed")
                     # No commit callback has removed the source yet. Remove it
                     # before any later page action, including same-document
                     # navigations that do not fire a frame event.
-                    try:
-                        restore_cdp.send(
-                            "Page.removeScriptToEvaluateOnNewDocument",
-                            {"identifier": restore_identifier},
-                        )
-                    except (OSError, PlaywrightError):
-                        # A frame event may run while the synchronous send
-                        # yields to Playwright and remove the script first.
-                        if restore_identifier is None and not restore_failure:
-                            return
+                    remove_restore_script()
+                    if restore_state != "removed":
                         storage_unsafe = True
-                        raise ValueError("browser session restore cleanup failed") from None
-                    restore_identifier = None
+                        raise ValueError("browser session restore cleanup failed")
                     observations["session_state"]["restored_origin"] = None
                     observations["session_state"]["skipped"] = "commit_not_observed"
 
