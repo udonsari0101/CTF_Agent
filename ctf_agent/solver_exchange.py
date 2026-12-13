@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from .remote_relay import RemoteAccessError, parse_connection_info
+from .agent_workspace import normalize_categories
 from .solver_continuation import ContinuationInvalid, stage_workspace_only
 from .solver import ModelConfiguration, SelectedAccount, normalize_provider_diagnostic, normalize_rate_limit_context
 from .solver_worker import (
@@ -196,6 +197,7 @@ CREATE TABLE IF NOT EXISTS solver_jobs (
     continuation_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(continuation_confirmed IN (0,1)),
     writeup_instruction TEXT NOT NULL DEFAULT '',
     writeup_locale TEXT NOT NULL DEFAULT 'ko' CHECK(writeup_locale IN ('ko','en')),
+    web_entry TEXT NOT NULL DEFAULT 'full' CHECK(web_entry IN ('full','quick')),
     source_writeup_sha256 TEXT,
     source_solver_job_id TEXT,
     followup_source_job_id TEXT,
@@ -972,6 +974,8 @@ class SolverExchangeCoordinator:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN writeup_instruction TEXT NOT NULL DEFAULT ''")
             if "writeup_locale" not in columns:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN writeup_locale TEXT NOT NULL DEFAULT 'ko' CHECK(writeup_locale IN ('ko','en'))")
+            if "web_entry" not in columns:
+                db.execute("ALTER TABLE solver_jobs ADD COLUMN web_entry TEXT NOT NULL DEFAULT 'full' CHECK(web_entry IN ('full','quick'))")
             if "source_writeup_sha256" not in columns:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN source_writeup_sha256 TEXT")
             if "source_solver_job_id" not in columns:
@@ -1188,6 +1192,7 @@ class SolverExchangeCoordinator:
         job_mode: str = "solve",
         writeup_instruction: str | None = None,
         writeup_locale: str = "ko",
+        web_entry: str | None = None,
         confirm_no_remote: bool = False,
         followup_source_job_id: str | None = None,
         followup_prompt: str | None = None,
@@ -1210,6 +1215,10 @@ class SolverExchangeCoordinator:
                 raise ExchangeError("invalid_followup", "후속 질문 설정이 다른 실행 설정과 충돌합니다.", category="input")
         if writeup_locale not in {"ko", "en"}:
             raise ExchangeError("invalid_writeup_locale", "지원하지 않는 write-up 언어입니다.", category="output")
+        if web_entry is not None and (type(web_entry) is not str or web_entry not in {"full", "quick"}):
+            raise ExchangeError("invalid_web_entry", "Unsupported web entry variant.", category="input")
+        if web_entry == "quick" and job_mode != "solve":
+            raise ExchangeError("invalid_web_entry", "Quick web entry is only available for solve jobs.", category="input")
         if type(confirm_no_remote) is not bool or (confirm_no_remote and job_mode != "solve"):
             raise ExchangeError("invalid_remote_confirmation", "원격 정보 없음 확인 요청을 확인할 수 없습니다.", category="input")
         instruction = normalize_writeup_refinement_instruction(writeup_instruction)
@@ -1306,7 +1315,7 @@ class SolverExchangeCoordinator:
                         db.commit()
                         return self.get(existing_ultra["id"], owner_user_id)
                 challenge = db.execute(
-                    """SELECT c.status,c.remote_mode,c.description,c.flag,c.completion_source,w.owner_user_id
+                    """SELECT c.status,c.category,c.remote_mode,c.description,c.flag,c.completion_source,w.owner_user_id
                               FROM challenges c
                        JOIN workspaces w ON w.id=c.workspace_id
                        JOIN users u ON u.id=w.owner_user_id
@@ -1316,6 +1325,10 @@ class SolverExchangeCoordinator:
                 ).fetchone()
                 if not challenge:
                     raise ExchangeError("challenge_not_found", "문제를 찾을 수 없습니다.")
+                if web_entry == "quick":
+                    categories = normalize_categories(challenge["category"] or "")
+                    if categories != ("unknown",) and "web" not in categories:
+                        raise ExchangeError("invalid_web_entry", "Quick web entry requires a web challenge.", category="input")
                 if job_mode == "solve" and followup_source_job_id is None and challenge["status"] == "solved":
                     raise ExchangeError("challenge_completed", "완료를 취소한 뒤 다시 풀이를 시작해 주세요.")
                 followup_source = None
@@ -1868,17 +1881,52 @@ class SolverExchangeCoordinator:
                             "Ultra 전환 원본, 풀이 기록 또는 현재 문제 입력이 일치하지 않습니다.",
                             category="input",
                         )
+                variant_source_id = (
+                    followup_source_job_id or ultra_source_job_id or continuation_source_job_id
+                )
+                variant_source = db.execute(
+                    """SELECT web_entry FROM solver_jobs WHERE id=? AND owner_user_id=?
+                       AND workspace_id=? AND challenge_id=?""",
+                    (variant_source_id, owner_user_id, workspace_id, challenge_id),
+                ).fetchone() if variant_source_id else None
+                stateful_variant = bool(
+                    followup_source_job_id or ultra_source_job_id
+                    or continuation_mode != "fresh"
+                )
+                inherited_web_entry = variant_source["web_entry"] if variant_source and stateful_variant else None
+                if stateful_variant and inherited_web_entry is None:
+                    # A missing continuation source cannot establish the quick arm.
+                    if web_entry == "quick":
+                        raise ExchangeError(
+                            "web_entry_mismatch",
+                            "The source web entry variant is unavailable.",
+                            category="input",
+                        )
+                    inherited_web_entry = "full"
+                if (
+                    inherited_web_entry is not None
+                    and web_entry is not None
+                    and web_entry != inherited_web_entry
+                ):
+                    raise ExchangeError(
+                        "web_entry_mismatch",
+                        "A continued solve must keep its source web entry variant.",
+                        category="input",
+                    )
+                effective_web_entry = (
+                    inherited_web_entry or web_entry or "full"
+                )
                 db.execute(
                     """INSERT INTO solver_jobs
                        (id,job_mode,owner_user_id,workspace_id,challenge_id,account_id,account_label,provider,auth_kind,model,
                          reasoning_effort,subagents_enabled,ultra_escalation_mode,ultra_source_job_id,ultracode,max_reasoning_available,service_tier,codex_version,codex_runtime_sha256,claude_version,claude_runtime_sha256,
-                         retry_checkpoint_json,continuation_mode,continuation_source_job_id,writeup_instruction,writeup_locale,source_writeup_sha256,source_solver_job_id,followup_source_job_id,followup_prompt,
+                         retry_checkpoint_json,continuation_mode,continuation_source_job_id,writeup_instruction,writeup_locale,web_entry,source_writeup_sha256,source_solver_job_id,followup_source_job_id,followup_prompt,
                         challenge_input_sha256,challenge_base_sha256,challenge_description,remote_mode,remote_absence_confirmed,status,previous_challenge_status,flag,private_notes,
                         solver_artifact_json,flag_hooked,created_at,updated_at)
                        VALUES(:id,:job_mode,:owner_user_id,:workspace_id,:challenge_id,:account_id,
                                 :account_label,:provider,:auth_kind,:model,:reasoning_effort,:subagents_enabled,:ultra_escalation_mode,:ultra_source_job_id,:ultracode,:max_reasoning_available,:service_tier,:codex_version,
                                :codex_runtime_sha256,:claude_version,:claude_runtime_sha256,:retry_checkpoint_json,:continuation_mode,:continuation_source_job_id,
-                               :writeup_instruction,:writeup_locale,:source_writeup_sha256,:source_solver_job_id,:followup_source_job_id,:followup_prompt,
+                               :writeup_instruction,:writeup_locale,:web_entry,:source_writeup_sha256,:source_solver_job_id,:followup_source_job_id,:followup_prompt,
                               :challenge_input_sha256,:challenge_base_sha256,:challenge_description,:remote_mode,:remote_absence_confirmed,'queued',:previous_challenge_status,:flag,
                               :private_notes,:solver_artifact_json,:flag_hooked,:created_at,:updated_at)""",
                     {
@@ -1911,6 +1959,7 @@ class SolverExchangeCoordinator:
                         "continuation_source_job_id": continuation_source_job_id,
                         "writeup_instruction": instruction,
                         "writeup_locale": writeup_locale,
+                        "web_entry": effective_web_entry,
                         "source_writeup_sha256": source_writeup_sha256,
                         "source_solver_job_id": source_solver_job_id,
                         "followup_source_job_id": followup_source_job_id,
@@ -2110,7 +2159,7 @@ class SolverExchangeCoordinator:
             )
         with self._connect() as db:
             row = db.execute(
-                "SELECT account_id,model,service_tier,workspace_id,challenge_id,writeup_locale,subagents_enabled FROM solver_jobs WHERE id=? AND owner_user_id=?",
+                "SELECT account_id,model,service_tier,workspace_id,challenge_id,writeup_locale,web_entry,subagents_enabled FROM solver_jobs WHERE id=? AND owner_user_id=?",
                 (job_id, owner_user_id),
             ).fetchone()
         if not row:
@@ -4162,6 +4211,7 @@ class SolverExchangeCoordinator:
                     "job_id": job["id"],
                     "job_mode": job["job_mode"],
                     "writeup_locale": job["writeup_locale"],
+                    **({"web_entry": job["web_entry"]} if job["web_entry"] != "full" else {}),
                     "challenge_name": record.get("canonical_name") or record["name"],
                     "challenge_text": record["description"],
                     "related_context": related_context,
@@ -6755,6 +6805,7 @@ def _public_job(
         "id": row["id"],
         "job_mode": row["job_mode"],
         "writeup_locale": row["writeup_locale"],
+        "web_entry": row["web_entry"],
         "workspace_id": row["workspace_id"],
         "challenge_id": row["challenge_id"],
         "account_id": row["account_id"],

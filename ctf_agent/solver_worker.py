@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Protocol
 
 from .codex_native import native_codex_binary as _native_codex_binary
-from .agent_workspace import INITIAL_GOAL, NUDGE, POISON_REGOAL, _asset_text, normalize_categories, prepare_agent_workspace
+from .agent_workspace import INITIAL_GOAL, NUDGE, POISON_REGOAL, WEB_ENTRY_VARIANTS, _asset_text, normalize_categories, prepare_agent_workspace
 from .archive_workspace import ArchiveSafetyError
 from .flag_provenance import scan_supplied_inputs
 from .solver_continuation import (
@@ -756,6 +756,7 @@ class JobManifest:
     followup_source_job_id: str | None = None
     followup_prompt: str = field(default="", repr=False)
     challenge_input_sha256: str = ""
+    web_entry: str = "full"
 
     @classmethod
     def load(cls, active: Path) -> "JobManifest":
@@ -799,6 +800,7 @@ class JobManifest:
             "followup_source_job_id",
             "followup_prompt",
             "challenge_input_sha256",
+            "web_entry",
         }
         if set(payload) - allowed or payload.get("protocol") != EXCHANGE_PROTOCOL:
             raise WorkerRefusal("invalid_manifest", "작업 교환 형식을 확인할 수 없습니다.")
@@ -808,6 +810,7 @@ class JobManifest:
         related_context = payload.get("related_context", "")
         name, text = payload.get("challenge_name"), payload.get("challenge_text")
         category = payload.get("category", "")
+        web_entry = payload.get("web_entry", "full")
         flag_format = payload.get("flag_format", "")
         remote = payload.get("remote", "")
         remote_mode = payload.get("remote_mode", "endpoint" if remote else "unknown")
@@ -843,6 +846,8 @@ class JobManifest:
             raise WorkerRefusal("invalid_manifest", "후속 질문 문맥을 확인할 수 없습니다.")
         if writeup_locale not in {"ko", "en"}:
             raise WorkerRefusal("invalid_manifest", "write-up 언어를 확인할 수 없습니다.")
+        if not isinstance(web_entry, str) or web_entry not in WEB_ENTRY_VARIANTS:
+            raise WorkerRefusal("invalid_manifest", "웹 가이드 실험 설정을 확인할 수 없습니다.")
         if (not isinstance(related_context, str) or len(related_context.encode("utf-8")) > 32_768
                 or _CONTROL.search(related_context)):
             raise WorkerRefusal("invalid_manifest", "연관 문제 문맥을 확인할 수 없습니다.")
@@ -1116,6 +1121,7 @@ class JobManifest:
             followup_source_job_id=followup_source_job_id,
             followup_prompt=followup_prompt,
             challenge_input_sha256=challenge_input_sha256,
+            web_entry=web_entry,
         )
 
 
@@ -8350,6 +8356,7 @@ class SolverWorker:
                         remote=manifest.remote,
                         remote_mode=manifest.remote_mode,
                         remote_access=manifest.network_enabled,
+                        web_entry=manifest.web_entry,
                         readonly_source_view=(
                             self.input_root / "active" / "challenge"
                             if self.input_root is not None
@@ -8403,6 +8410,7 @@ class SolverWorker:
                                 remote=manifest.remote,
                                 remote_mode=manifest.remote_mode,
                                 remote_access=manifest.network_enabled,
+                                web_entry=manifest.web_entry,
                                 readonly_source_view=(
                                     self.input_root / "active" / "challenge"
                                     if self.input_root is not None else None
