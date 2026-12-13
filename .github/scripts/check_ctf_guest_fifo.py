@@ -10,6 +10,7 @@ from io import StringIO
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -246,6 +247,62 @@ class GuestFifo(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(self._run("send", "dying", "--text", "again").returncode, 4)
 
+    def test_stop_reaps_child_that_changes_process_group(self) -> None:
+        script = (
+            "import os,time;os.setpgid(0,0);"
+            "print('CHILD:'+str(os.getpid()),flush=True);time.sleep(30)"
+        )
+        self._start("separated", fifo=False, command=[
+            "/bin/sh", "-c", f"{sys.executable} -u -c {script!r}; :",
+        ])
+        observed = self._wait("separated", "CHILD:")
+        self.assertEqual(observed.returncode, 0, observed.stderr + observed.stdout)
+        match = re.search(r"CHILD:(\d+)", self._log("separated").read_text())
+        self.assertIsNotNone(match)
+        child_pid = int(match.group(1))
+        try:
+            state = self._state("separated")
+            self.assertEqual(os.getsid(child_pid), state["pid"])
+            self.assertNotEqual(os.getpgid(child_pid), state["pid"])
+            stopped = self._run("stop", "separated")
+            self.assertEqual(stopped.returncode, 0, stopped.stderr + stopped.stdout)
+            try:
+                stat_text = Path(f"/proc/{child_pid}/stat").read_text()
+            except FileNotFoundError:
+                pass
+            else:
+                self.assertIn(stat_text[stat_text.rfind(") ") + 2], "ZX")
+        finally:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def test_status_keeps_session_child_after_leader_exits(self) -> None:
+        script = (
+            "import os,time\n"
+            "child=os.fork()\n"
+            "if child:\n"
+            " time.sleep(0.5);print('CHILD:'+str(child),flush=True);os._exit(0)\n"
+            "os.setpgid(0,0);time.sleep(30)\n"
+        )
+        self._start("orphan", fifo=False, command=[sys.executable, "-u", "-c", script])
+        self.assertEqual(self._wait("orphan", "CHILD:").returncode, 0)
+        match = re.search(r"CHILD:(\d+)", self._log("orphan").read_text())
+        self.assertIsNotNone(match)
+        child_pid = int(match.group(1))
+        try:
+            state = self._state("orphan")
+            self.assertEqual(os.getsid(child_pid), state["pid"])
+            self.assertNotEqual(os.getpgid(child_pid), state["pid"])
+            self.assertEqual(self._run("status", "orphan").returncode, 0)
+            self.assertEqual(self._run("stop", "orphan").returncode, 0)
+        finally:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux FIFO and procfs required")
 class GuestFifoEdgeCases(unittest.TestCase):
@@ -324,6 +381,39 @@ class GuestFifoEdgeCases(unittest.TestCase):
                     result = self.subject._send("edge", "hello", None, False)
         self.assertEqual(result, 5, output.getvalue())
         self.assertIn("state=running input=closed", output.getvalue())
+
+    def test_oversized_cumulative_log_allows_new_cursor_span(self) -> None:
+        fifo = self.directory / "stdin.fifo"
+        os.mkfifo(fifo, 0o600)
+        info = fifo.lstat()
+        self.state.update(stdin="fifo", stdin_id=[info.st_dev, info.st_ino])
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        self.log.write_bytes(b"x" * 5000)
+        with self._patch_state() as patched:
+            patched["_paths"].return_value = (self.directory, self.directory / ".lock",
+                                               self.directory / "state.json")
+            patched["_read_state"].return_value = self.state
+            with mock.patch.object(self.subject, "MAX_LOG_SCAN", 4096), \
+                 mock.patch.object(self.subject, "_same_guest_group", return_value=True):
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(self.subject._send("edge", "ping", None, False), 0)
+                cursor = CURSOR.search(output.getvalue()).group(1)
+                self.assertEqual(cursor, "serial-1:5000")
+                self.assertEqual(os.read(reader, 5), b"ping\n")
+                with self.log.open("ab") as stream:
+                    stream.write(b"TARGET")
+                observed = StringIO()
+                with redirect_stdout(observed):
+                    self.assertEqual(self.subject._wait("edge", "TARGET", 0, cursor), 0)
+                self.assertIn("marker=observed", observed.getvalue())
+                captured = StringIO()
+                with redirect_stdout(captured):
+                    self.assertEqual(self.subject._capture("edge", cursor, 10), 0)
+                self.assertIn("TARGET", captured.getvalue())
+                with self.assertRaisesRegex(ValueError, r"cursor=serial-1:5006"):
+                    self.subject._wait("edge", "missing", 0)
 
     def test_retry_cursor_works_when_next_marker_is_longer(self) -> None:
         self.log.write_bytes(b"log")

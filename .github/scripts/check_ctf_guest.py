@@ -29,13 +29,11 @@ class GuestLifecycle(unittest.TestCase):
         module = module_from_spec(spec)
         loader.exec_module(module)
         state = {"pid": 424242, "start_ticks": 700}
-        with patch.object(module, "_process_info", return_value=(700, "Z")), \
-             patch.object(module, "_group_exists", return_value=True), \
-             patch.object(module, "_group_has_live_members", return_value=False):
+        with patch.object(module, "_process_info", return_value=(700, "Z", 424242)), \
+             patch.object(module, "_session_live_groups", return_value=set()):
             self.assertFalse(module._same_guest_group(state))
-        with patch.object(module, "_process_info", return_value=(700, "Z")), \
-             patch.object(module, "_group_exists", return_value=True), \
-             patch.object(module, "_group_has_live_members", return_value=True):
+        with patch.object(module, "_process_info", return_value=(700, "Z", 424242)), \
+             patch.object(module, "_session_live_groups", return_value={424243}):
             self.assertTrue(module._same_guest_group(state))
 
     def setUp(self) -> None:
@@ -59,6 +57,28 @@ class GuestLifecycle(unittest.TestCase):
     def _stop_all(self) -> None:
         for name in self.names:
             self._run("stop", name)
+
+    def test_stop_signals_children_if_leader_exits_during_identity_check(self) -> None:
+        loader = SourceFileLoader("ctf_guest_exit_race_test", str(HELPER))
+        spec = spec_from_loader(loader.name, loader)
+        module = module_from_spec(spec)
+        loader.exec_module(module)
+        directory = self.workdir / "tmp" / "guests" / "race"
+        directory.mkdir(parents=True)
+        state_path = directory / "state.json"
+        state = {"pid": 424242, "start_ticks": 700, "log": "serial-1.log"}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        with patch.object(module, "_paths", return_value=(directory, directory / ".lock", state_path)), \
+             patch.object(module, "_read_state", return_value=state), \
+             patch.object(module, "_same_guest_group", return_value=True), \
+             patch.object(module, "_alive", return_value=True), \
+             patch.object(module.os, "getsid", side_effect=ProcessLookupError), \
+             patch.object(module, "_session_live_groups", side_effect=[{424243}, set(), set()]), \
+             patch.object(module, "_process_start_ticks", return_value=None), \
+             patch.object(module.os, "killpg") as killed:
+            self.assertEqual(module._stop("race"), 0)
+        killed.assert_called_once_with(424243, signal.SIGTERM)
+        self.assertFalse(state_path.exists())
 
     def test_survives_parent_group_kill_and_reuses_same_pid(self) -> None:
         stub = self.workdir / "tmp" / "stub.py"
