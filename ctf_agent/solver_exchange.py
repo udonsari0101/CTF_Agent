@@ -6984,7 +6984,8 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             "provider", "outcome", "turn_index", "total_ms", "first_event_ms",
             "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
             "unattributed_ms", "max_provider_gap_ms", "event_count", "tool_count",
-            "retry_count", "unpaired_tool_count", "tool_overflow", "timing_complete",
+            "retry_count", "unpaired_tool_count", "tool_overflow",
+            "tool_identity_incomplete", "timing_complete",
         },
         "agent": common | {"agent_id", "parent_id", "label", "status", "provider", "model"},
         "context_usage": common | {
@@ -7059,6 +7060,12 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             ))
             or type(value.get("timing_complete")) is not bool
             or type(value.get("tool_overflow")) is not bool
+            or type(value.get("tool_identity_incomplete")) is not bool
+            or value["unpaired_tool_count"] > 64
+            or (value["timing_complete"] and (
+                value["tool_overflow"] or value["tool_identity_incomplete"]
+                or value["unpaired_tool_count"] > 0
+            ))
             or sum(value[key] for key in (
                 "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
                 "unattributed_ms",

@@ -24,6 +24,7 @@ class ProviderTurnTiming:
         self.first_event_ns: int | None = None
         self.active_tools: set[str] = set()
         self.tool_overflow = False
+        self.tool_identity_incomplete = False
         self.retry_active = False
         self.pending_tool_ns = 0
         self.pending_retry_ns = 0
@@ -43,7 +44,7 @@ class ProviderTurnTiming:
         now = max(self.last_ns, self.clock_ns())
         delta = now - self.last_ns
         self.last_ns = now
-        if self.tool_overflow:
+        if self.tool_overflow or self.tool_identity_incomplete:
             self.unknown_ns += delta
         elif self.retry_active:
             self.pending_retry_ns += delta
@@ -67,11 +68,14 @@ class ProviderTurnTiming:
             self.current_gap_ns = 0
 
     def tool_started(self, activity_id: str | None) -> None:
-        if self.finished or not activity_id:
+        if self.finished:
             return
         self._advance()
         self.max_gap_ns = max(self.max_gap_ns, self.current_gap_ns)
         self.current_gap_ns = 0
+        if not activity_id:
+            self.tool_identity_incomplete = True
+            return
         if len(self.active_tools) < MAX_ACTIVE_TOOLS and activity_id not in self.active_tools:
             self.active_tools.add(activity_id)
             self.tool_count = min(MAX_COUNT, self.tool_count + 1)
@@ -81,9 +85,12 @@ class ProviderTurnTiming:
             self.tool_overflow = True
 
     def tool_completed(self, activity_id: str | None) -> None:
-        if self.finished or not activity_id or activity_id not in self.active_tools:
+        if self.finished:
             return
         self._advance()
+        if not activity_id or activity_id not in self.active_tools:
+            self.tool_identity_incomplete = True
+            return
         self.active_tools.remove(activity_id)
         if not self.active_tools:
             self.tool_ns += self.pending_tool_ns
@@ -136,6 +143,10 @@ class ProviderTurnTiming:
             "retry_count": self.retry_count,
             "unpaired_tool_count": len(self.active_tools),
             "tool_overflow": self.tool_overflow,
-            "timing_complete": not self.active_tools and not self.retry_active and not self.tool_overflow,
+            "tool_identity_incomplete": self.tool_identity_incomplete,
+            "timing_complete": not (
+                self.active_tools or self.retry_active or self.tool_overflow
+                or self.tool_identity_incomplete
+            ),
             **parts,
         }

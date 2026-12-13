@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -13,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 from ctf_agent.provider_timing import ProviderTurnTiming  # noqa: E402
 from ctf_agent.solver_exchange import ExchangeError, _validate_event  # noqa: E402
-from ctf_agent.solver_worker import AppServerFailure, CodexAppServer, EXCHANGE_PROTOCOL  # noqa: E402
+from ctf_agent.solver_worker import AppServerFailure, ClaudePrintDriver, CodexAppServer, EXCHANGE_PROTOCOL  # noqa: E402
 
 
 class Clock:
@@ -123,6 +124,25 @@ class ProviderTimingTests(unittest.TestCase):
         self.assertTrue(result["tool_overflow"])
         self.assertFalse(result["timing_complete"])
 
+    def test_missing_or_unmatched_tool_identity_cannot_report_complete(self) -> None:
+        for operation in ("start_missing", "end_missing", "end_unmatched"):
+            clock = Clock()
+            ledger = ProviderTurnTiming(clock)
+            clock.at(1)
+            ledger.provider_event()
+            clock.at(2)
+            if operation == "start_missing":
+                ledger.tool_started(None)
+            elif operation == "end_missing":
+                ledger.tool_completed(None)
+            else:
+                ledger.tool_completed("never-started")
+            clock.at(10)
+            result = ledger.finish("completed")
+            self.assertTrue(result["tool_identity_incomplete"], operation)
+            self.assertFalse(result["timing_complete"], operation)
+            self.assertEqual(result["unattributed_ms"], 8_000, operation)
+
     def test_private_exchange_record_rejects_content_and_bad_totals(self) -> None:
         clock = Clock()
         ledger = ProviderTurnTiming(clock)
@@ -139,6 +159,7 @@ class ProviderTimingTests(unittest.TestCase):
         private_fields = ("prompt", "body", "token", "flag", "command", "output")
         bad_events = [{**event, field: "secret"} for field in private_fields]
         bad_events.append({**event, "total_ms": 3_000})
+        bad_events.append({**event, "tool_identity_incomplete": True})
         for bad in bad_events:
             with self.assertRaises(ExchangeError):
                 _validate_event(bad, "j" * 32, 1)
@@ -205,6 +226,94 @@ class ProviderTimingTests(unittest.TestCase):
         self.assertEqual(len(records), 129)
         self.assertEqual(records[127]["turn_index"], 128)
         self.assertEqual(failure, "provider_error")
+
+    def test_claude_stub_turn_uses_inherited_timing_helpers(self) -> None:
+        async def scenario() -> list[dict]:
+            configuration = SimpleNamespace(model="claude-sonnet-4-6", reasoning_effort="high")
+            driver = ClaudePrintDriver(
+                Path("/tmp/claude-home"), Path("/tmp/challenge"), configuration,
+                command_prefix=["claude"],
+            )
+            self.assertIsInstance(driver, CodexAppServer)
+            records: list[dict] = []
+            driver.timing_reporter = lambda **value: records.append(value)
+
+            async def once(_manifest, _prompt, _schema, _cancelled, _progress):
+                driver._provider_timing.provider_event()
+                driver._current_event_agent_id = "root"
+                await driver._report_activity("started", "shell", "tool", activity_id="a" * 32)
+                await driver._report_activity("completed", "shell", "tool", activity_id="a" * 32)
+                return {"response": "ok"}
+
+            driver._turn_once = once
+            result = await driver._turn(
+                SimpleNamespace(), "exact prompt", {}, asyncio.Event(), None,
+            )
+            self.assertEqual(result, {"response": "ok"})
+            return records
+
+        records = asyncio.run(scenario())
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["event_count"], 1)
+        self.assertEqual(records[0]["tool_count"], 1)
+        self.assertTrue(records[0]["timing_complete"])
+
+    def test_claude_api_retry_event_is_timed_until_next_root_response(self) -> None:
+        async def scenario() -> dict:
+            clock = Clock()
+            configuration = SimpleNamespace(
+                model="claude-sonnet-4-6", reasoning_effort="high", ultracode=False,
+            )
+            driver = ClaudePrintDriver(
+                Path("/tmp/claude-home"), Path("/tmp/challenge"), configuration,
+                command_prefix=["claude"],
+            )
+            driver.session_id = "root-session"
+            ledger = ProviderTurnTiming(clock)
+            driver._provider_timing = ledger
+            events = [
+                {"type": "system", "subtype": "init", "session_id": "root-session",
+                 "model": configuration.model, "effort": "high",
+                 "claude_code_version": driver.expected_version,
+                 "permissionMode": "dontAsk", "slash_commands": [],
+                 "tools": [*driver.ALLOWED_TOOLS, "StructuredOutput"], "mcp_servers": []},
+                {"type": "system", "subtype": "api_retry", "session_id": "root-session"},
+                {"type": "assistant", "session_id": "root-session",
+                 "message": {"content": [{"type": "text", "text": "working"}]}},
+                {"type": "result", "subtype": "success", "session_id": "root-session",
+                 "is_error": False, "result": "",
+                 "structured_output": {"flag": "", "private_notes": ""}},
+            ]
+
+            class TimedStdout:
+                index = 0
+
+                async def readline(self):
+                    if self.index >= len(events):
+                        return b""
+                    clock.at((1, 2, 10, 11)[self.index])
+                    raw = json.dumps(events[self.index]).encode() + b"\n"
+                    self.index += 1
+                    return raw
+
+            class FakeProcess:
+                stdout = TimedStdout()
+                returncode = 0
+
+                async def wait(self):
+                    return self.returncode
+
+            async def progress(_code):
+                return None
+
+            await driver._read_stream(FakeProcess(), SimpleNamespace(configuration=configuration), progress)
+            return ledger.finish("completed")
+
+        result = asyncio.run(scenario())
+        self.assertEqual(result["first_event_ms"], 1_000)
+        self.assertEqual(result["retry_ms"], 8_000)
+        self.assertEqual(result["retry_count"], 1)
+        self.assertTrue(result["timing_complete"])
 
 
 if __name__ == "__main__":

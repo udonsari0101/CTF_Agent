@@ -6622,6 +6622,10 @@ class ClaudePrintDriver(CodexAppServer):
             timing = getattr(self, "_provider_timing", None)
             if timing is not None and not subagent_event:
                 timing.provider_event()
+                if event_type == "system" and event.get("subtype") == "api_retry":
+                    timing.retry_started()
+                elif event_type == "assistant" and timing.retry_active:
+                    timing.retry_recovered()
             if self._policy_refusal(event):
                 policy: dict[str, Any] = {
                     "code": "policy_security",

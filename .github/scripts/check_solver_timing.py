@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import json
 import sys
 import tempfile
 import unittest
@@ -18,8 +19,9 @@ from local_test_client import TestClient
 
 from ctf_agent.db import Settings
 from ctf_agent.main import create_app
-from ctf_agent.solver_exchange import ExchangeError, SolverExchangeCoordinator
-from ctf_agent.solver_worker import EXCHANGE_PROTOCOL
+from ctf_agent.provider_timing import ProviderTurnTiming
+from ctf_agent.solver_exchange import ExchangeError, SolverExchangeCoordinator, _validate_event
+from ctf_agent.solver_worker import EXCHANGE_PROTOCOL, EventWriter
 
 
 class SolverTimingTests(unittest.TestCase):
@@ -105,23 +107,42 @@ class SolverTimingTests(unittest.TestCase):
         self.assertIsNone(observed["flag_to_writeup_seconds"])
 
     def test_private_provider_timing_is_stored_but_not_public_activity(self) -> None:
-        self.event(
-            "provider_timing", 1, provider="codex", outcome="completed",
-            turn_index=1, total_ms=2000, first_event_ms=1000,
-            await_first_event_ms=1000, tool_ms=0, retry_ms=0,
-            provider_gap_ms=1000, unattributed_ms=0, max_provider_gap_ms=1000,
-            event_count=1, tool_count=0, retry_count=0,
-            unpaired_tool_count=0, tool_overflow=False, timing_complete=True,
-        )
+        active = Path(self.temp.name) / "worker-active"
+        active.mkdir()
+        writer = EventWriter(active, self.job_id)
+        now = [0]
+        clock = lambda: now[0]
+
+        no_event = ProviderTurnTiming(clock)
+        now[0] = 2_000_000_000
+        writer.emit("provider_timing", provider="codex", turn_index=1,
+                    **no_event.finish("completed"))
+
+        now[0] = 0
+        normal = ProviderTurnTiming(clock)
+        now[0] = 1_000_000_000
+        normal.provider_event()
+        now[0] = 2_000_000_000
+        writer.emit("provider_timing", provider="claude", turn_index=2,
+                    **normal.finish("completed"))
+
+        for sequence in (1, 2):
+            event = json.loads((active / "events" / f"{sequence:08d}.json").read_text(encoding="utf-8"))
+            self.assertEqual(_validate_event(event, self.job_id, sequence), event)
+        with self.coordinator._connect() as db:
+            job = dict(db.execute("SELECT * FROM solver_jobs WHERE id=?", (self.job_id,)).fetchone())
+        self.assertTrue(self.coordinator._ingest_events(job, active))
         with self.coordinator._connect() as db:
             stored = db.execute(
-                "SELECT event_json FROM solver_job_events WHERE job_id=? AND sequence=1",
+                "SELECT sequence,event_json FROM solver_job_events WHERE job_id=? ORDER BY sequence",
                 (self.job_id,),
-            ).fetchone()
-        self.assertIsNotNone(stored)
+            ).fetchall()
+        self.assertEqual(len(stored), 2)
+        self.assertIsNone(json.loads(stored[0]["event_json"])["first_event_ms"])
+        self.assertEqual(json.loads(stored[1]["event_json"])["first_event_ms"], 1000)
         public = self.coordinator.get(self.job_id, self.owner_id)
         self.assertEqual(public["events"], [])
-        self.assertEqual(public["event_cursor"], 1)
+        self.assertEqual(public["event_cursor"], 2)
 
     def test_additive_schema_migration(self) -> None:
         with self.coordinator._connect() as db:
