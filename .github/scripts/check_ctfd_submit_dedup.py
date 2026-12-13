@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import sqlite3
 import tempfile
 import unittest
 import uuid
@@ -21,6 +22,7 @@ from ctf_agent.solver_exchange import ExchangeError
 
 SITE = "https://ctfd.example.test"
 FLAG = "test{offline_dedup_only}"
+FLAG2 = "test{newer_candidate_only}"
 
 
 class SubmissionReadinessTests(unittest.TestCase):
@@ -240,6 +242,152 @@ class AtMostOnceTests(unittest.TestCase):
             self.owner_id, self.workspace_id, self.challenge_id, FLAG,
             source_solver_job_id=source_id,
         ))
+        self.assertEqual(self.remote.submit_calls, 1)
+
+    def test_late_incorrect_verdict_does_not_reject_new_flag_from_same_job(self):
+        source_id = uuid.uuid4().hex
+        coordinator = self.app.state.solver_jobs
+        with self.service.db() as db:
+            db.execute(
+                """INSERT INTO solver_jobs
+                   (id,owner_user_id,workspace_id,challenge_id,account_id,
+                    provider,model,reasoning_effort,status,flag,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'codex','test-model','medium','writing',?,?,?)""",
+                (source_id, self.owner_id, self.workspace_id, self.challenge_id,
+                 uuid.uuid4().hex, FLAG, 1.0, 1.0),
+            )
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET source_solver_job_id=? WHERE challenge_id=?",
+                (source_id, self.challenge_id),
+            )
+
+        def verdict_after_new_candidate(_challenge_id, submitted_flag):
+            self.assertEqual(submitted_flag, FLAG)
+            self.remote.submit_calls += 1
+            coordinator._commit_event(
+                {"id": source_id, "workspace_id": self.workspace_id,
+                 "challenge_id": self.challenge_id},
+                {"protocol": 1, "job_id": source_id, "sequence": 1,
+                 "kind": "flag", "created_at": 2.0, "flag": FLAG2},
+            )
+            return {"status": "incorrect"}
+
+        self.remote.submit = verdict_after_new_candidate
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            challenge = db.execute(
+                "SELECT flag,status FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+            source = db.execute(
+                "SELECT flag,flag_rejected_at,cancel_requested FROM solver_jobs WHERE id=?",
+                (source_id,),
+            ).fetchone()
+            submission = db.execute(
+                "SELECT status,solver_rejection_state FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(submission["status"], "incorrect")
+        self.assertEqual(submission["solver_rejection_state"], "skipped")
+        self.assertEqual(source["flag"], FLAG2)
+        self.assertIsNone(source["flag_rejected_at"])
+        self.assertEqual(source["cancel_requested"], 0)
+        self.assertEqual(challenge["flag"], FLAG2)
+        self.assertEqual(challenge["status"], "flag_found")
+        self.assertEqual(self.remote.submit_calls, 1)
+
+    def test_local_rejection_error_retries_without_redispatch(self):
+        source_id = uuid.uuid4().hex
+        coordinator = self.app.state.solver_jobs
+        with self.service.db() as db:
+            db.execute(
+                """INSERT INTO solver_jobs
+                   (id,owner_user_id,workspace_id,challenge_id,account_id,
+                    provider,model,reasoning_effort,status,flag,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'codex','test-model','medium','writing',?,?,?)""",
+                (source_id, self.owner_id, self.workspace_id, self.challenge_id,
+                 uuid.uuid4().hex, FLAG, 1.0, 1.0),
+            )
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET source_solver_job_id=? WHERE challenge_id=?",
+                (source_id, self.challenge_id),
+            )
+        original = coordinator.reject_candidate
+        failures = iter((sqlite3.OperationalError("temporary database failure"), None))
+
+        def fail_once(*args, **kwargs):
+            failure = next(failures)
+            if failure is not None:
+                raise failure
+            return original(*args, **kwargs)
+
+        self.remote.submit_mode = "incorrect"
+        with patch.object(coordinator, "reject_candidate", side_effect=fail_once):
+            self.assertTrue(self.service.process_once())
+            with self.service.db() as db:
+                first = db.execute(
+                    "SELECT status,solver_rejection_state FROM ctfd_submit_jobs "
+                    "WHERE challenge_id=?", (self.challenge_id,),
+                ).fetchone()
+            self.assertEqual(first["status"], "incorrect")
+            self.assertIsNone(first["solver_rejection_state"])
+            self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            final = db.execute(
+                "SELECT solver_rejection_state FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            source = db.execute(
+                "SELECT flag_rejected_at FROM solver_jobs WHERE id=?", (source_id,),
+            ).fetchone()
+        self.assertEqual(final["solver_rejection_state"], "applied")
+        self.assertIsNotNone(source["flag_rejected_at"])
+        self.assertEqual(self.remote.submit_calls, 1)
+
+    def test_unknown_rejection_code_stays_pending_then_retries(self):
+        source_id = uuid.uuid4().hex
+        coordinator = self.app.state.solver_jobs
+        with self.service.db() as db:
+            db.execute(
+                """INSERT INTO solver_jobs
+                   (id,owner_user_id,workspace_id,challenge_id,account_id,
+                    provider,model,reasoning_effort,status,flag,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'codex','test-model','medium','writing',?,?,?)""",
+                (source_id, self.owner_id, self.workspace_id, self.challenge_id,
+                 uuid.uuid4().hex, FLAG, 1.0, 1.0),
+            )
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET source_solver_job_id=? WHERE challenge_id=?",
+                (source_id, self.challenge_id),
+            )
+        original = coordinator.reject_candidate
+        failures = iter((ExchangeError("retry_checkpoint_full", "temporary block"), None))
+
+        def fail_once(*args, **kwargs):
+            failure = next(failures)
+            if failure is not None:
+                raise failure
+            return original(*args, **kwargs)
+
+        self.remote.submit_mode = "incorrect"
+        with patch.object(coordinator, "reject_candidate", side_effect=fail_once):
+            self.assertTrue(self.service.process_once())
+            with self.service.db() as db:
+                first = db.execute(
+                    "SELECT solver_rejection_state FROM ctfd_submit_jobs WHERE challenge_id=?",
+                    (self.challenge_id,),
+                ).fetchone()
+            self.assertIsNone(first["solver_rejection_state"])
+            self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            final = db.execute(
+                "SELECT solver_rejection_state FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            source = db.execute(
+                "SELECT flag_rejected_at FROM solver_jobs WHERE id=?", (source_id,),
+            ).fetchone()
+        self.assertEqual(final["solver_rejection_state"], "applied")
+        self.assertIsNotNone(source["flag_rejected_at"])
         self.assertEqual(self.remote.submit_calls, 1)
 
     def test_incorrect_solver_retries_after_release_race(self):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -1388,17 +1389,34 @@ class CTFdSubmitService:
         if coordinator is None:
             return False
         try:
-            coordinator.reject_candidate(source_id, submission["owner_user_id"])
+            coordinator.reject_candidate(
+                source_id, submission["owner_user_id"],
+                expected_flag_digest=submission["flag_digest"],
+            )
         except ExchangeError as exc:
             if exc.code != "candidate_already_rejected":
-                try:
-                    coordinator.cancel(source_id, submission["owner_user_id"])
-                except ExchangeError:
-                    pass
-                if exc.code == "candidate_still_active":
+                if exc.code in {"candidate_still_active", "candidate_retry_active"}:
+                    if exc.code == "candidate_still_active":
+                        try:
+                            coordinator.cancel(source_id, submission["owner_user_id"])
+                        except ExchangeError:
+                            pass
                     return False
-                self._finish_solver_rejection(submission, "skipped")
-                return True
+                if exc.code in {
+                    "candidate_changed", "candidate_not_found", "candidate_superseded",
+                    "candidate_not_rejectable", "candidate_inputs_changed",
+                    "job_not_found", "manual_completion_preserved",
+                }:
+                    if exc.code in {"candidate_inputs_changed", "manual_completion_preserved"}:
+                        try:
+                            coordinator.cancel(source_id, submission["owner_user_id"])
+                        except ExchangeError:
+                            pass
+                    self._finish_solver_rejection(submission, "skipped")
+                    return True
+                # Unknown errors, including checkpoint storage failures, must
+                # stay pending so a later reconciliation can retry them.
+                return False
         if not self._remove_rejected_solver_view(submission):
             return False
         self._finish_solver_rejection(submission, "applied")
@@ -1413,7 +1431,7 @@ class CTFdSubmitService:
                 return False
             row = db.execute(
                 """SELECT j.id,j.owner_user_id,j.workspace_id,j.challenge_id,
-                          j.completion_source,j.source_solver_job_id
+                          j.completion_source,j.source_solver_job_id,j.flag_digest
                    FROM ctfd_submit_jobs j
                    WHERE j.status='incorrect' AND j.completion_source='agent'
                      AND j.source_solver_job_id IS NOT NULL
@@ -1570,8 +1588,16 @@ class CTFdSubmitService:
             solve=local_status in {"correct", "already_solved"}, job=job,
         )
         if finished and local_status == "incorrect" and job.get("source_solver_job_id"):
-            self._reject_incorrect_solver_candidate(job)
-            self.wakeup.set()
+            try:
+                self._reject_incorrect_solver_candidate(job)
+            except Exception as exc:
+                # The remote verdict is already durable. Leave its rejection
+                # pending and let the reconciler retry after a local failure.
+                logging.getLogger(__name__).warning(
+                    "CTFd candidate rejection deferred after %s", type(exc).__name__
+                )
+            finally:
+                self.wakeup.set()
 
     def _finish(self, job_id: str, status: str, code: str, message: str, *,
                 solve: bool = False, job: dict | None = None) -> bool:

@@ -2429,7 +2429,8 @@ class SolverExchangeCoordinator:
                 "observation": observation, "requested_delivery": requested_delivery,
                 "delivery_status": "queued"}
 
-    def reject_candidate(self, job_id: str, owner_user_id: str) -> dict[str, Any]:
+    def reject_candidate(self, job_id: str, owner_user_id: str, *,
+                         expected_flag_digest: str | None = None) -> dict[str, Any]:
         """Record one agent candidate as wrong for the next isolated job.
 
         An active result can be excluded immediately. Its worker is asked to
@@ -2464,6 +2465,18 @@ class SolverExchangeCoordinator:
                     "candidate_not_rejectable",
                     "write-up 보완 작업에서는 검증된 Flag를 오답으로 처리할 수 없습니다.",
                 )
+            # A CTFd verdict belongs to the submitted Flag, not to every
+            # later candidate produced by this solver job. Compare inside the
+            # same write transaction that rejects the candidate.
+            if expected_flag_digest is not None:
+                if (not isinstance(expected_flag_digest, str) or
+                        not re.fullmatch(r"[0-9a-f]{64}", expected_flag_digest)):
+                    raise ExchangeError("candidate_digest_invalid", "Invalid candidate digest.", category="safety")
+                if (not isinstance(row["flag"], str) or
+                        not secrets.compare_digest(
+                            _flag_hook_digest(row["flag"]), expected_flag_digest
+                        )):
+                    raise ExchangeError("candidate_changed", "The judged Flag is no longer current.")
             if row["flag_rejected_at"] is not None:
                 raise ExchangeError("candidate_already_rejected", "이미 오답으로 처리한 Flag입니다.")
             active_candidate = row["status"] in _OPEN_STATUSES and not row["released_ingested"]
