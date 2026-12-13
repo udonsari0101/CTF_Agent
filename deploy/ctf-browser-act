@@ -320,6 +320,8 @@ def _summary(page, observations: dict, actions: list[dict]) -> dict:
         result["api_json_dropped_events"] = observations["api_json_dropped_events"]
     if "session_state" in observations:
         result["session_state"] = observations["session_state"]
+    if observations.get("page_fallbacks"):
+        result["page_fallbacks"] = observations["page_fallbacks"]
     return result
 
 
@@ -344,6 +346,23 @@ def _select_page(context, step: dict):
     if index >= len(pages):
         raise ValueError(f"page index {index} is unavailable; open pages: {len(pages)}")
     return pages[index]
+
+
+def _live_page(context, active: list, history: list, *, allow_fallback: bool = True):
+    """Use the selected tab while open, or return to the last live tab."""
+    selected = active[0]
+    if not selected.is_closed():
+        return selected, False
+    if not allow_fallback:
+        raise ValueError("selected browser page closed; use select_page")
+    for page in list(reversed(history)) + list(reversed(context.pages)):
+        if not page.is_closed():
+            active[0] = page
+            if page in history:
+                history.remove(page)
+            history.append(page)
+            return page, True
+    raise ValueError("no browser page remains open")
 
 
 def _response_event(response) -> dict:
@@ -689,6 +708,7 @@ def _run_browser(arguments: argparse.Namespace) -> int:
         observations = {
             "console": [], "network": [], "dropped_events": 0,
             "network_dropped_events": 0, "console_dropped_events": 0,
+            "page_fallbacks": [],
         }
         if arguments.capture_api_json:
             observations["api_json"] = []
@@ -749,6 +769,31 @@ def _run_browser(arguments: argparse.Namespace) -> int:
             context = browser_type.launch_persistent_context(**launch_options)
             try:
                 active = [context.pages[0] if context.pages else context.new_page()]
+                active_history = [active[0]]
+                explicit_selection = [False]
+
+                def remember_page(page, *, explicit: bool = False) -> None:
+                    if page in active_history:
+                        active_history.remove(page)
+                    active_history.append(page)
+                    if len(active_history) > MAX_EVENTS:
+                        del active_history[:-MAX_EVENTS]
+                    active[0] = page
+                    explicit_selection[0] = explicit
+
+                def selected_live_page(step_index: int):
+                    page, switched = _live_page(
+                        context, active, active_history,
+                        allow_fallback=not explicit_selection[0],
+                    )
+                    if switched:
+                        pages = [item for item in context.pages if not item.is_closed()]
+                        observations["page_fallbacks"].append({
+                            "step_index": step_index, "reason": "selected_page_closed",
+                            "to_page": pages.index(page) if page in pages else None,
+                        })
+                    return page
+
                 restore_cdp = None
                 restore_identifier = None
                 restore_state = "absent"
@@ -842,7 +887,7 @@ def _run_browser(arguments: argparse.Namespace) -> int:
 
                 def on_page(page) -> None:
                     attach(page)
-                    active[0] = page
+                    remember_page(page)
 
                 context.on("page", on_page)
                 context.on("request", lambda request: add("network", _request_event(request)))
@@ -882,13 +927,26 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                         "result": navigation.status if navigation is not None else None,
                     })
                 for index, step in enumerate(steps, start=1):
+                    page = None
                     try:
                         if step["action"] == "select_page":
-                            active[0] = _select_page(context, step)
+                            remember_page(_select_page(context, step), explicit=True)
                             value = _page_catalog(context, active[0])
                         else:
                             try:
-                                value = _execute(active[0], step, job_root, arguments.timeout)
+                                page = selected_live_page(index)
+                                try:
+                                    value = _execute(page, step, job_root, arguments.timeout)
+                                except PlaywrightError:
+                                    # A close can arrive while a passive wait is
+                                    # running. Only this action can be repeated
+                                    # safely on the fallback tab.
+                                    if step["action"] != "wait" or not page.is_closed():
+                                        raise
+                                    replacement = selected_live_page(index)
+                                    if replacement is page:
+                                        raise
+                                    value = _execute(replacement, step, job_root, arguments.timeout)
                             finally:
                                 if index == 1 and step["action"] == "goto":
                                     finish_initial_restore()
@@ -900,15 +958,37 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                             "truncated": True, "text": encoded[:MAX_ACTION_RESULT]
                         }
                     except (OSError, TypeError, ValueError, PlaywrightError) as error:
+                        closed_during_action = (
+                            isinstance(error, PlaywrightError)
+                            and page is not None and page.is_closed()
+                            and step["action"] != "wait"
+                        )
+                        try:
+                            selected_live_page(index)
+                        except (OSError, ValueError, PlaywrightError):
+                            pass
                         actions.append({"index": index, "action": step["action"],
-                                        "error": _action_error_code(error)})
+                                        "error": (
+                                            "page_closed_during_action"
+                                            if closed_during_action else _action_error_code(error)
+                                        ), **({"effect": "unknown"} if closed_during_action else {})})
                         partial = _summary(active[0], observations, actions)
                         partial.update(_page_catalog(context, active[0]))
                         _emit_result(partial, output)
                         raise ValueError("browser step failed; partial observations emitted") from None
                     actions.append({"index": index, "action": step["action"],
                                     "result": stored})
-                page = active[0]
+                try:
+                    page = selected_live_page(len(steps) + 1)
+                except ValueError:
+                    actions.append({
+                        "index": len(steps) + 1, "action": "final_observation",
+                        "error": "no_open_page",
+                    })
+                    partial = _summary(active[0], observations, actions)
+                    partial.update(_page_catalog(context, active[0]))
+                    _emit_result(partial, output)
+                    raise ValueError("all browser pages closed; partial observations emitted") from None
                 try:
                     if not page.is_closed():
                         page.wait_for_load_state("domcontentloaded", timeout=arguments.timeout)
@@ -931,7 +1011,11 @@ def _run_browser(arguments: argparse.Namespace) -> int:
             finally:
                 if storage_path is not None and not storage_unsafe:
                     try:
-                        _save_session_storage(storage_path, storage_origins, active[0])
+                        page, _ = _live_page(
+                            context, active, active_history,
+                            allow_fallback=not explicit_selection[0],
+                        )
+                        _save_session_storage(storage_path, storage_origins, page)
                     except Exception:
                         # State preservation is best effort and must never hide
                         # the original browser error or print stored values.
@@ -959,7 +1043,8 @@ def main(argv: list[str]) -> int:
             "  click / fill / press / check / uncheck / select / upload\n"
             "  wait_for / wait / evaluate / screenshot\n"
             "A popup becomes active. The JSON result lists open pages and indices;\n"
-            "select_page 0 returns to the original page. Separate invocations\n"
+            "select_page 0 returns to the original page. A closed popup falls\n"
+            "back to the last open page. Separate invocations\n"
             "do not preserve open tabs even with --session.\n"
         ),
     )
