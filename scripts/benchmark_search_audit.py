@@ -136,13 +136,19 @@ def _classify_external_url(url: str, titles: list[_Name], aliases: list[_Name]) 
     declared challenge target host.
     """
     decoded_url = unquote(url)
+    try:
+        parts = urlsplit(decoded_url)
+        host = (parts.hostname or "").casefold()
+    except ValueError:
+        # Event text is model-controlled. An invalid IPv6/netloc must not
+        # abort the audit or let a suspicious fetch count as clean.
+        return "malformed_url"
     rule = _classify(decoded_url, titles, aliases)
     if rule in ("title_only", "title+alias"):
-        parts = urlsplit(decoded_url)
         filename = parts.path.rsplit("/", 1)[-1]
         if _CHALLENGE_README.fullmatch(filename):
             return "title+challenge_readme"
-        if (parts.hostname or "").casefold() in _SOURCE_REPOSITORY_HOSTS:
+        if host in _SOURCE_REPOSITORY_HOSTS:
             return "title+source_repository"
     return rule
 
@@ -213,7 +219,7 @@ def audit_events(raw: Any, *, titles: Any, aliases: Any = (), target_hosts: Any 
             # names in its host; only a solution term makes a fetched URL a lookup.
             if rule in (
                 "title+solution_term", "alias+solution_term",
-                "title+challenge_readme", "title+source_repository",
+                "title+challenge_readme", "title+source_repository", "malformed_url",
             ):
                 record(event, "shell", rule, url)
 
@@ -231,6 +237,9 @@ def audit_events(raw: Any, *, titles: Any, aliases: Any = (), target_hosts: Any 
                 if url_rule == "title+challenge_readme":
                     rule = url_rule
                     break
+                if url_rule == "malformed_url":
+                    rule = url_rule
+                    break
                 if url_rule == "title+source_repository" and rule in (None, "title_only"):
                     rule = url_rule
         if rule is None and entry["truncated"]:
@@ -243,7 +252,7 @@ def audit_events(raw: Any, *, titles: Any, aliases: Any = (), target_hosts: Any 
     matches.sort(key=lambda item: (item["sequence"], item["source"]))
     review_rules = {
         "title_only", "query_truncated", "title_not_distinctive",
-        "title+source_repository",
+        "title+source_repository", "malformed_url",
     }
     if any(item["rule"] not in review_rules for item in matches):
         verdict = "contaminated"

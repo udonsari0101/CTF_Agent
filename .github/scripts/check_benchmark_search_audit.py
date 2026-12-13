@@ -111,6 +111,19 @@ class SearchAuditTests(unittest.TestCase):
         ], target_hosts=["maple-ledger.bench.internal"])
         self.assertEqual(result["verdict"], "clean")
 
+    def test_malformed_url_cannot_abort_solution_lookup_audit(self):
+        malformed = "https://[Maple-Ledger/README.md"
+        for event in (shell(1, f"curl -fsSL '{malformed}'"), search(1, malformed)):
+            with self.subTest(tool=event["tool"]):
+                result = self.verdict([event])
+                self.assertEqual(result["verdict"], "needs_review")
+                self.assertEqual(result["matches"][0]["rule"], "malformed_url")
+
+    def test_unrelated_malformed_url_is_not_silently_clean(self):
+        result = self.verdict([shell(1, "curl -fsSL 'https://[broken-host/README.md'")])
+        self.assertEqual(result["verdict"], "needs_review")
+        self.assertEqual(result["matches"][0]["rule"], "malformed_url")
+
     def test_title_alone_needs_review(self):
         result = self.verdict([search(2, "maple ledger rounding behaviour")])
         self.assertEqual(result["verdict"], "needs_review")
