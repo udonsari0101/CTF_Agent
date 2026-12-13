@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 import http.server
 from io import BytesIO, StringIO
+import json
 import os
 from pathlib import Path
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "deploy" / "ctf-browser-act"
@@ -57,6 +60,131 @@ class Request:
 class ApiCaptureTests(unittest.TestCase):
     def setUp(self) -> None:
         self.observations = {"api_json": [], "api_json_dropped_events": 0}
+
+    def _fake_cli(self, steps: list[dict], *, fail_final_wait: bool = False) -> tuple[int, str, str, str | None]:
+        """Run the real CLI control flow with a small scripted browser."""
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory) / "ctf-job-browser"
+            workdir = job / "competition" / "challenge" / "codex-workdir"
+            workdir.mkdir(parents=True)
+            (workdir / "tmp").mkdir()
+            (workdir / "steps.json").write_text(
+                json.dumps(steps), encoding="utf-8",
+            )
+
+            class Page:
+                url = "https://target.test/start"
+
+                def on(self, *_args: object) -> None:
+                    pass
+
+                def goto(self, url: str, **_kwargs: object) -> object:
+                    if "private-query-value" in url:
+                        raise PlaywrightTimeoutError(f'Page.goto: Timeout navigating to "{url}"')
+                    self.url = url
+                    return SimpleNamespace(status=200)
+
+                def locator(self, _selector: str) -> object:
+                    return SimpleNamespace(inner_text=lambda **_kwargs: "visible page")
+
+                def evaluate(self, _expression: str) -> object:
+                    return datetime(2026, 12, 13, tzinfo=timezone.utc)
+
+                def title(self) -> str:
+                    return "Page"
+
+                def is_closed(self) -> bool:
+                    return False
+
+                def wait_for_load_state(self, *_args: object, **_kwargs: object) -> None:
+                    if fail_final_wait:
+                        raise PlaywrightTimeoutError("Page.wait_for_load_state: Timeout 1000ms")
+
+                def wait_for_timeout(self, _milliseconds: int) -> None:
+                    pass
+
+            page = Page()
+            context = SimpleNamespace(
+                pages=[page], on=lambda *_args: None, close=lambda: None,
+            )
+
+            def make_runtime(_workdir: Path) -> Path:
+                runtime = workdir / "tmp" / "browser"
+                runtime.mkdir()
+                return runtime
+
+            guard = SimpleNamespace(
+                job_workdir=lambda _cwd: workdir,
+                _make_runtime=make_runtime,
+                _ensure_private_directory=lambda path: path.mkdir(parents=True, exist_ok=True),
+                browser_environment=lambda _runtime: {},
+                _runtime_parent=lambda _workdir: workdir / "tmp",
+                CHROMIUM="unused-in-scripted-browser",
+            )
+
+            @contextmanager
+            def scripted_playwright():
+                browser_type = SimpleNamespace(
+                    launch_persistent_context=lambda **_kwargs: context,
+                )
+                yield SimpleNamespace(chromium=browser_type)
+
+            stdout, stderr = StringIO(), StringIO()
+            prior_cwd = Path.cwd()
+            try:
+                os.chdir(workdir)
+                with patch.object(browser, "_load_browser_guard", return_value=guard), \
+                     patch.object(browser, "sync_playwright", side_effect=scripted_playwright), \
+                     redirect_stdout(stdout), redirect_stderr(stderr):
+                    status = browser.main([
+                        "--timeout=1000", "--steps=steps.json", "--output=tmp/result.json",
+                        "https://target.test/start",
+                    ])
+            finally:
+                os.chdir(prior_cwd)
+            saved = workdir / "tmp" / "result.json"
+            return status, stdout.getvalue(), stderr.getvalue(), (
+                saved.read_text(encoding="utf-8") if saved.is_file() else None
+            )
+
+    def test_step_error_redacts_query_values_in_json_and_stderr(self) -> None:
+        status, output, error, saved = self._fake_cli([
+            {"action": "goto", "url": "https://target.test/next?token=private-query-value"},
+        ])
+        self.assertEqual(status, 2)
+        self.assertIsNotNone(saved)
+        for value in (output, error, saved or ""):
+            self.assertNotIn("private-query-value", value)
+        self.assertIn('"action": "goto"', output)
+
+    def test_final_wait_error_preserves_bounded_partial_observations(self) -> None:
+        status, output, _error, saved = self._fake_cli([
+            {"action": "wait", "ms": 0},
+        ], fail_final_wait=True)
+        self.assertEqual(status, 2)
+        self.assertIsNotNone(saved)
+        self.assertIn('"action": "wait"', output)
+        self.assertEqual(json.loads(output), json.loads(saved or ""))
+
+    def test_step_file_is_bounded_like_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "oversized.json"
+            path.write_bytes(b"[" + b" " * (browser.MAX_STEPS_INPUT_BYTES - 2) + b"]")
+            self.assertEqual(browser._steps(path), [])
+            path.write_bytes(b"[" + b" " * browser.MAX_STEPS_INPUT_BYTES + b"]")
+            with self.assertRaisesRegex(ValueError, "128 KiB"):
+                browser._steps(path)
+
+    def test_evaluate_result_is_json_serializable(self) -> None:
+        status, output, error, saved = self._fake_cli([
+            {"action": "evaluate", "expression": "new Date()"},
+        ])
+        self.assertEqual(status, 0, error)
+        self.assertIsNotNone(saved)
+        self.assertEqual(json.loads(output), json.loads(saved or ""))
+        self.assertEqual(
+            json.loads(output)["actions"][1]["result"], "2026-12-13 00:00:00+00:00",
+        )
 
     def test_browser_steps_can_read_bounded_stdin(self) -> None:
         source = type("Stdin", (), {"buffer": BytesIO(b'[{"action":"wait","ms":10}]')})()
