@@ -201,6 +201,8 @@ class ToolPlaybookContract(unittest.TestCase):
         for executable in ("ffuf", "gp", "qemu-x86_64", "ghidra_headless", "jadx", "stegseek"):
             self.assertIn(executable, dockerfile + smoke)
             self.assertIn(executable, smoke, f"{executable} needs image smoke coverage")
+        self.assertIn("qemu-system-arm", dockerfile)
+        self.assertIn('("qemu-system-aarch64", ("--version",))', smoke)
         for package in ("fpylll", "owiener", "pwntools", "sympy", "z3-solver", "pillow"):
             self.assertIn(package, dependencies.lower())
         self.assertIn("The image includes", asset("skill_forensics.md"))

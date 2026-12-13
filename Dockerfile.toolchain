@@ -39,7 +39,7 @@ RUN apt-get update \
         dnsutils ffmpeg file fonts-liberation fonts-noto-cjk foremost gdb gdb-multiarch gdbserver git john jq \
         libffi-dev libgmp-dev libimage-exiftool-perl libmagic1 \
         libmpfr-dev libssl-dev ltrace mediainfo multimon-ng netcat-openbsd nmap openssl p7zip-full pari-gp patchelf \
-        pkg-config pngcheck poppler-utils procps qemu-system-x86 qemu-user ripgrep ruby ruby-dev sleuthkit sqlmap \
+        pkg-config pngcheck poppler-utils procps qemu-system-arm qemu-system-x86 qemu-user ripgrep ruby ruby-dev sleuthkit sqlmap \
         socat sox steghide strace tesseract-ocr testdisk tshark tmux unzip wabt whois xxd xz-utils yara zbar-tools \
     && curl --fail --silent --show-error --location --retry 3 \
         --output /tmp/radare2.deb \
