@@ -103,6 +103,61 @@ class ReportTests(unittest.TestCase):
         rows = copy.deepcopy(self.rows)
         rows[1]["order"] = 1
         self.reject(rows)
+        rows = copy.deepcopy(self.rows)
+        rows[0]["order"] = 1.0
+        self.reject(rows)
+
+    def test_repeated_case_must_counterbalance_arm_order(self):
+        second = copy.deepcopy(self.rows)
+        for row in second:
+            row["repetition"] = 2
+        # Each pair has opposite positions, but both repetitions put the
+        # baseline first. This violates the frozen AB/BA schedule.
+        self.reject(self.rows + second)
+        second[0]["order"], second[1]["order"] = 2, 1
+        report = build_report(self.manifest, self.rows + second)
+        self.assertEqual(report["splits"]["development"]["pairs"], 2)
+        self.assertEqual(report["splits"]["development"]["baseline_first_pairs"], 1)
+
+    def test_timeout_requires_elapsed_wall_budget(self):
+        rows = copy.deepcopy(self.rows)
+        rows[1]["run_status"] = "timeout"
+        rows[1]["solve_wall_seconds"] = 0.0
+        self.reject(rows)
+        rows[1]["solve_wall_seconds"] = 600.0
+        self.assertEqual(build_report(self.manifest, rows)["splits"]["development"]
+                         ["harness"]["runtime_failures"], 1)
+
+    def test_cancelled_trial_cannot_support_a_paired_claim(self):
+        rows = self.audited(self.rows)
+        rows[0]["run_status"] = "cancelled"
+        rows[0]["solve_wall_seconds"] = 0.5
+        self.reject(rows)
+
+    def test_accepted_wall_time_excludes_fast_failed_attempt(self):
+        manifest, rows = sample(2)
+        rows[1]["solve_wall_seconds"] = 100.0
+        rows[3]["run_status"] = "failed"
+        rows[3]["solve_wall_seconds"] = 0.5
+        rows[3]["oracle"] = {"verdict": "not_submitted", "source": None,
+                             "evidence_sha256": None}
+        rows[3]["flag_provenance"] = "none"
+        rows[3]["failure_code"] = "runtime_error"
+        metrics = build_report(manifest, rows)["splits"]["development"]["harness"]
+        self.assertEqual(metrics["accepted_wall_trials"], 1)
+        self.assertEqual(metrics["accepted_wall_median_seconds"], 100.0)
+        self.assertEqual(metrics["trial_wall_median_seconds"], 50.25)
+        self.assertNotIn("solve_wall_median_seconds", metrics)
+        self.assertEqual(metrics["runtime_failures"], 1)
+
+    def test_no_accepted_attempt_has_no_accepted_wall_time(self):
+        rows = copy.deepcopy(self.rows)
+        rows[1]["oracle"] = {"verdict": "not_submitted", "source": None,
+                             "evidence_sha256": None}
+        rows[1]["flag_provenance"] = "none"
+        metrics = build_report(self.manifest, rows)["splits"]["development"]["harness"]
+        self.assertEqual(metrics["accepted_wall_trials"], 0)
+        self.assertIsNone(metrics["accepted_wall_median_seconds"])
 
     def test_incomplete_duplicate_and_nonconsecutive_repetitions(self):
         self.reject(self.rows[:1])
@@ -116,6 +171,21 @@ class ReportTests(unittest.TestCase):
         manifest, rows = sample(2)
         for row in rows[2:]:
             row["controls"]["model"] = "other"
+        self.reject(rows, manifest)
+
+    def test_arm_images_may_differ_but_are_frozen_per_arm(self):
+        manifest, rows = sample(2)
+        same_image_controls = build_report(manifest, copy.deepcopy(rows))["common_controls_sha256"]
+        baseline_image = "sha256:" + digest("image")
+        harness_image = "sha256:" + digest("harness-image")
+        for row in rows:
+            if row["arm"] == "harness":
+                row["controls"]["image_digest"] = harness_image
+        report = build_report(manifest, rows)
+        self.assertEqual(report["arm_image_digests"],
+                         {"baseline": baseline_image, "harness": harness_image})
+        self.assertEqual(report["common_controls_sha256"], same_image_controls)
+        rows[3]["controls"]["image_digest"] = "sha256:" + digest("third-image")
         self.reject(rows, manifest)
 
     def test_splits_remain_separate(self):

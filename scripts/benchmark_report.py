@@ -207,13 +207,18 @@ def _validate_trial(raw: Any, benchmark_id: str, cases: dict[str, dict[str, Any]
         _fail(f"{where}: input digest mismatch")
     _integer(row["repetition"], f"{where}.repetition", positive=True)
     _choice(row["arm"], _ARMS, f"{where}.arm")
-    if row["order"] not in (1, 2) or isinstance(row["order"], bool):
+    if type(row["order"]) is not int or row["order"] not in (1, 2):
         _fail(f"{where}.order: expected 1 or 2")
     _validate_controls(row["controls"], f"{where}.controls")
     _choice(row["run_status"], _STATUSES, f"{where}.run_status")
     _number(row["solve_wall_seconds"], f"{where}.solve_wall_seconds")
-    if row["solve_wall_seconds"] > row["controls"]["wall_budget_seconds"] + 30:
+    wall_budget = row["controls"]["wall_budget_seconds"]
+    if row["solve_wall_seconds"] > wall_budget + 30:
         _fail(f"{where}: wall time exceeds budget plus shutdown grace")
+    if row["run_status"] == "timeout" and row["solve_wall_seconds"] < wall_budget:
+        _fail(f"{where}: timeout before wall budget elapsed")
+    if row["run_status"] == "cancelled":
+        _fail(f"{where}: cancelled trial cannot support a paired comparison")
     oracle = _validate_oracle(row["oracle"], cases[case_id], f"{where}.oracle")
     provenance = _choice(row["flag_provenance"], _PROVENANCE, f"{where}.flag_provenance")
     if oracle["verdict"] != "not_submitted" and provenance == "none":
@@ -266,6 +271,8 @@ def _cluster_interval(differences: list[float], *, seed: int = 0,
 def _arm_metrics(rows: list[dict[str, Any]], arm: str) -> dict[str, Any]:
     selected = [row for row in rows if row["arm"] == arm]
     times = [float(row["solve_wall_seconds"]) for row in selected]
+    accepted_times = [float(row["solve_wall_seconds"]) for row in selected
+                      if row["oracle"]["verdict"] == "accepted"]
     tokens = [row["input_tokens"] + row["output_tokens"] for row in selected
               if row["input_tokens"] is not None]
     costs = [float(row["cost_usd"]) for row in selected if row["cost_usd"] is not None]
@@ -273,8 +280,12 @@ def _arm_metrics(rows: list[dict[str, Any]], arm: str) -> dict[str, Any]:
     return {
         "trials": len(selected),
         "oracle_accepted": sum(row["oracle"]["verdict"] == "accepted" for row in selected),
-        "solve_wall_median_seconds": round(statistics.median(times), 3),
-        "solve_wall_p90_seconds": round(_quantile(times, 0.9), 3),
+        "trial_wall_median_seconds": round(statistics.median(times), 3),
+        "trial_wall_p90_seconds": round(_quantile(times, 0.9), 3),
+        "accepted_wall_trials": len(accepted_times),
+        "accepted_wall_median_seconds": (
+            round(statistics.median(accepted_times), 3) if accepted_times else None
+        ),
         "tokens_reported_trials": len(tokens),
         "tokens_median": statistics.median(tokens) if len(tokens) == len(selected) else None,
         "cost_reported_trials": len(costs),
@@ -350,14 +361,20 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
     grouped: dict[tuple[str, int], dict[str, dict[str, Any]]] = defaultdict(dict)
     common_controls: dict[str, Any] | None = None
     case_network_policy: dict[str, str] = {}
+    arm_image_digests: dict[str, str] = {}
     for line, raw in enumerate(trials, 1):
         row = _validate_trial(raw, benchmark_id, cases, line)
         controls = {key: value for key, value in row["controls"].items()
-                    if key != "network_policy_sha256"}
+                    if key not in {"network_policy_sha256", "image_digest"}}
         if common_controls is None:
             common_controls = controls
         elif controls != common_controls:
             _fail(f"trial line {line}: execution controls differ across the experiment")
+        arm = row["arm"]
+        image = row["controls"]["image_digest"]
+        if arm in arm_image_digests and arm_image_digests[arm] != image:
+            _fail(f"trial line {line}: image digest changed within the {arm} arm")
+        arm_image_digests[arm] = image
         network = row["controls"]["network_policy_sha256"]
         prior_network = case_network_policy.setdefault(row["case_id"], network)
         if prior_network != network:
@@ -385,10 +402,19 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
         baseline, harness = pair["baseline"], pair["harness"]
         if {baseline["order"], harness["order"]} != {1, 2}:
             _fail(f"case {case_id} repetition {repetition}: invalid paired order")
-        if baseline["controls"] != harness["controls"]:
+        baseline_shared = {key: value for key, value in baseline["controls"].items()
+                           if key != "image_digest"}
+        harness_shared = {key: value for key, value in harness["controls"].items()
+                          if key != "image_digest"}
+        if baseline_shared != harness_shared:
             _fail(f"case {case_id} repetition {repetition}: unmatched execution controls")
         if baseline["input_sha256"] != harness["input_sha256"]:
             _fail(f"case {case_id} repetition {repetition}: mismatched challenge input")
+    for case_id in cases:
+        repetitions = sorted(rep for name, rep in grouped if name == case_id)
+        baseline_orders = [grouped[(case_id, rep)]["baseline"]["order"] for rep in repetitions]
+        if any(left == right for left, right in zip(baseline_orders, baseline_orders[1:])):
+            _fail(f"case {case_id}: arm order must alternate across repetitions")
     split_reports: dict[str, Any] = {}
     for split in _SPLITS:
         split_cases = sorted(case_id for case_id, case in cases.items() if case["split"] == split)
@@ -408,6 +434,7 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
         split_reports[split] = {
             "cases": len(split_cases),
             "pairs": len(split_pairs),
+            "baseline_first_pairs": sum(pair["baseline"]["order"] == 1 for pair in split_pairs),
             "category_case_counts": {
                 category: sum(cases[case_id]["category"] == category for case_id in split_cases)
                 for category in sorted({cases[case_id]["category"] for case_id in split_cases})
@@ -428,6 +455,7 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
         "schema_version": 1,
         "benchmark_id": benchmark_id,
         "comparison": "paired baseline versus harness",
+        "arm_image_digests": {arm: arm_image_digests[arm] for arm in _ARMS},
         "common_controls_sha256": hashlib.sha256(
             json.dumps(common_controls, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest(),
@@ -438,6 +466,8 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
             "Arm metrics outside the blind section include runs that looked up the "
             "challenge's solution or were never audited.",
             "Missing token or cost measurements remain null; account quota is not a substitute.",
+            "Trial wall time includes failed and timed-out attempts; accepted wall time is the "
+            "full run duration for accepted attempts, not the timestamp of oracle acceptance.",
             "A three-repeat pilot does not establish an improvement.",
         ],
     }
