@@ -482,6 +482,86 @@ class AtMostOnceTests(unittest.TestCase):
         self.assertFalse(view.exists())
         self.assertEqual(self.remote.submit_calls, 1)
 
+    def test_rejected_view_cleanup_preserves_concurrent_new_writeup(self):
+        source_id = uuid.uuid4().hex
+        next_id = uuid.uuid4().hex
+        next_flag = "test{new_verified_candidate}"
+        next_writeup = "# new verified write-up"
+        coordinator = self.app.state.solver_jobs
+        layout = self.app.state.storage_layout
+        with self.service.db() as db:
+            db.execute(
+                """INSERT INTO solver_jobs
+                   (id,owner_user_id,workspace_id,challenge_id,account_id,
+                    provider,model,reasoning_effort,status,flag,
+                    released_at,released_ingested,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'codex','test-model','medium','completed',?,
+                          2,1,1,1)""",
+                (source_id, self.owner_id, self.workspace_id,
+                 self.challenge_id, uuid.uuid4().hex, FLAG),
+            )
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET source_solver_job_id=? WHERE challenge_id=?",
+                (source_id, self.challenge_id),
+            )
+        layout.write_writeup(self.workspace_id, self.challenge_id, "# old write-up")
+        with self.service.db() as db:
+            view = layout.challenge_path(
+                self.workspace_id, self.challenge_id, db=db
+            ) / "writeup.md"
+        original_remove = layout.remove_writeup
+
+        def publish_new_writeup_then_remove(workspace_id, challenge_id, **kwargs):
+            # A second solve publishes through the real event and view paths
+            # after rejection has committed but before cleanup unlinks the file.
+            with self.service.db() as db:
+                db.execute(
+                    """INSERT INTO solver_jobs
+                       (id,owner_user_id,workspace_id,challenge_id,account_id,
+                        provider,model,reasoning_effort,status,created_at,updated_at)
+                       VALUES(?,?,?,?,?,'codex','test-model','medium','running',3,3)""",
+                    (next_id, self.owner_id, self.workspace_id,
+                     self.challenge_id, uuid.uuid4().hex),
+                )
+            job_ref = {"id": next_id, "workspace_id": self.workspace_id,
+                       "challenge_id": self.challenge_id}
+            coordinator._commit_event(job_ref, {
+                "protocol": 1, "job_id": next_id, "sequence": 1,
+                "kind": "flag", "created_at": 3.0, "flag": next_flag,
+            })
+            coordinator._commit_event(job_ref, {
+                "protocol": 1, "job_id": next_id, "sequence": 2,
+                "kind": "writeup", "created_at": 4.0,
+                "flag": next_flag, "writeup_markdown": next_writeup,
+            })
+            with self.service.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                layout.sync_challenge(db, self.workspace_id, self.challenge_id)
+            self.assertEqual(view.read_text(encoding="utf-8"), next_writeup)
+            original_remove(workspace_id, challenge_id, **kwargs)
+
+        self.remote.submit_mode = "incorrect"
+        with patch.object(layout, "remove_writeup", side_effect=publish_new_writeup_then_remove):
+            self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            challenge = db.execute(
+                "SELECT flag,status FROM challenges WHERE id=?", (self.challenge_id,)
+            ).fetchone()
+            writeup = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            submission = db.execute(
+                "SELECT solver_rejection_state FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(challenge["flag"], next_flag)
+        self.assertEqual(challenge["status"], "solved")
+        self.assertEqual(writeup["markdown"], next_writeup)
+        self.assertEqual(view.read_text(encoding="utf-8"), next_writeup)
+        self.assertEqual(submission["solver_rejection_state"], "applied")
+        self.assertEqual(self.remote.submit_calls, 1)
+
     def test_late_incorrect_response_after_submit_disabled_keeps_candidate(self):
         source_id = uuid.uuid4().hex
         layout = self.app.state.storage_layout

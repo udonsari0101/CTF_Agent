@@ -1353,26 +1353,10 @@ class CTFdSubmitService:
         layout = getattr(self.app.state, "storage_layout", None)
         if layout is None:
             return True
-        with self.db() as db:
-            challenge = db.execute(
-                "SELECT notes FROM challenges WHERE id=? AND workspace_id=?",
-                (submission["challenge_id"], submission["workspace_id"]),
-            ).fetchone()
-            # A newer write-up must not be removed while reconciling an older
-            # submission. reject_candidate already deleted the old DB row.
-            writeup = db.execute(
-                "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
-                (submission["challenge_id"],),
-            ).fetchone()
-        if challenge is None or writeup is not None:
-            return True
         try:
-            layout.write_notes(
-                submission["workspace_id"], submission["challenge_id"],
-                challenge["notes"] or "",
-            )
             layout.remove_writeup(
                 submission["workspace_id"], submission["challenge_id"],
+                rejected_candidate_cleanup=True,
             )
         except Exception:
             # The DB rejection remains durable. Keep the submission pending so

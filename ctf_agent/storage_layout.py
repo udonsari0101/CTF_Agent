@@ -1390,9 +1390,26 @@ class StorageLayout:
             self._write_artifact(path, payload)
             self._record_state(db, kind, challenge_id, path, payload)
 
-    def remove_writeup(self, workspace_id: str, challenge_id: str) -> None:
+    def remove_writeup(
+        self, workspace_id: str, challenge_id: str, *,
+        rejected_candidate_cleanup: bool = False,
+    ) -> None:
         with self.database() as db:
             db.execute("BEGIN IMMEDIATE")
+            notes_payload = None
+            if rejected_candidate_cleanup:
+                challenge = db.execute(
+                    "SELECT notes FROM challenges WHERE id=? AND workspace_id=?",
+                    (challenge_id, workspace_id),
+                ).fetchone()
+                if challenge is None or db.execute(
+                    "SELECT 1 FROM challenge_writeups WHERE challenge_id=?",
+                    (challenge_id,),
+                ).fetchone():
+                    # A newer solve can publish between rejection and view
+                    # cleanup. Check under the same writer lock as the unlink.
+                    return
+                notes_payload = (challenge["notes"] or "").encode("utf-8")
             path = self.challenge_path(workspace_id, challenge_id, db=db) / "writeup.md"
             details = _lstat(path)
             if details and not stat.S_ISREG(details.st_mode):
@@ -1404,6 +1421,10 @@ class StorageLayout:
                 "DELETE FROM readable_text_state WHERE kind='writeup' AND challenge_id=?",
                 (challenge_id,),
             )
+            if notes_payload is not None:
+                notes_path = path.with_name("notes.md")
+                self._write_artifact(notes_path, notes_payload)
+                self._record_state(db, "notes", challenge_id, notes_path, notes_payload)
 
     @staticmethod
     def forget(db, kind: str, entity_id: str) -> None:
