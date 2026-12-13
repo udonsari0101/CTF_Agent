@@ -470,7 +470,7 @@ def _load_session_storage(path: Path) -> tuple[dict[str, dict[str, str]], str | 
 
 
 def _restore_session_storage_script(origin: str, values: dict[str, str]) -> str:
-    # The values are only placed into a browser init script, never result JSON.
+    # Values stay inside an init script and never enter result JSON.
     encoded_origin = json.dumps(origin, ensure_ascii=True)
     encoded_values = json.dumps(json.dumps(values, ensure_ascii=True), ensure_ascii=True)
     return (
@@ -679,6 +679,10 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                 storage_path = runtime / "session-storage.json"
                 storage_origins, skipped = _load_session_storage(storage_path)
                 storage_unsafe = skipped == "unsafe_state"
+                if not storage_unsafe:
+                    # Consume before launching. An uncapturable final page or
+                    # abrupt exit must not leave a stale snapshot to replay.
+                    guard._invalidate_session_storage(runtime)
             else:
                 guard._invalidate_session_storage(runtime)
         guard._ensure_private_directory(runtime / "downloads")
@@ -747,6 +751,7 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                 active = [context.pages[0] if context.pages else context.new_page()]
                 restore_cdp = None
                 restore_identifier = None
+                restore_failure = False
                 if (storage_path is not None and target_origin is not None
                         and storage_origins.get(target_origin)):
                     try:
@@ -762,31 +767,51 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                         if not isinstance(restore_identifier, str) or not restore_identifier:
                             raise ValueError("browser session restore setup failed")
                     except (OSError, ValueError, PlaywrightError):
-                        # A protocol exception may echo the script and secret
-                        # values. Stop this call instead of leaving a replaying
-                        # init script installed, and never print that exception.
+                        # Protocol errors may echo the secret-bearing source.
                         raise ValueError("browser session restore setup failed") from None
+
+                    def remove_on_first_commit(frame) -> None:
+                        nonlocal restore_identifier, restore_failure, storage_unsafe
+                        if frame != active[0].main_frame or restore_identifier is None:
+                            return
+                        try:
+                            restore_cdp.send(
+                                "Page.removeScriptToEvaluateOnNewDocument",
+                                {"identifier": restore_identifier},
+                            )
+                        except (OSError, PlaywrightError):
+                            restore_failure = True
+                            storage_unsafe = True
+                        else:
+                            restore_identifier = None
+
+                    active[0].on("framenavigated", remove_on_first_commit)
                     observations["session_state"]["restored_origin"] = target_origin
 
-                def stop_initial_restore() -> None:
+                def finish_initial_restore() -> None:
                     nonlocal restore_identifier, storage_unsafe
+                    if restore_failure:
+                        raise ValueError("browser session restore cleanup failed")
                     if restore_identifier is None:
                         return
+                    # No commit callback has removed the source yet. Remove it
+                    # before any later page action, including same-document
+                    # navigations that do not fire a frame event.
                     try:
                         restore_cdp.send(
                             "Page.removeScriptToEvaluateOnNewDocument",
                             {"identifier": restore_identifier},
                         )
                     except (OSError, PlaywrightError):
-                        # Closing the context below removes the script. Do not
-                        # perform any more page actions after removal fails.
+                        # A frame event may run while the synchronous send
+                        # yields to Playwright and remove the script first.
+                        if restore_identifier is None and not restore_failure:
+                            return
                         storage_unsafe = True
                         raise ValueError("browser session restore cleanup failed") from None
                     restore_identifier = None
-                    try:
-                        restore_cdp.detach()
-                    except (OSError, PlaywrightError):
-                        pass
+                    observations["session_state"]["restored_origin"] = None
+                    observations["session_state"]["skipped"] = "commit_not_observed"
 
                 def attach(page) -> None:
                     page.on("console", lambda message: add("console", {
@@ -835,7 +860,7 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                         _emit_result(partial, output)
                         raise ValueError("initial navigation failed; partial observations emitted") from None
                     finally:
-                        stop_initial_restore()
+                        finish_initial_restore()
                     actions.append({
                         "index": 0, "action": "goto", "stage": "initial_navigation",
                         "result": navigation.status if navigation is not None else None,
@@ -850,7 +875,7 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                                 value = _execute(active[0], step, job_root, arguments.timeout)
                             finally:
                                 if index == 1 and step["action"] == "goto":
-                                    stop_initial_restore()
+                                    finish_initial_restore()
                         # A browser evaluation may return a value that is not
                         # directly JSON serializable. Store the normalized
                         # value so a late result write cannot lose all steps.

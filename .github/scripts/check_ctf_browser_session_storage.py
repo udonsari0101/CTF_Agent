@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -45,19 +46,34 @@ def _chrome() -> Path | None:
 
 class Handler(http.server.BaseHTTPRequestHandler):
     seen: list[str] = []
+    seen_referrers: list[tuple[str, str | None]] = []
+    seen_fetch_sites: list[tuple[str, str | None]] = []
 
     def do_GET(self) -> None:
         self.seen.append(self.path)
-        body = (b'<script>sessionStorage.setItem("tok","STORAGE_SECRET_1213");'
-                b'window.__mem=1;</script>set') if self.path == "/set" else (
-                    b'<script>window.__initialToken=sessionStorage.getItem("tok");</script>show'
-                )
+        self.seen_referrers.append((self.path, self.headers.get("Referer")))
+        self.seen_fetch_sites.append((self.path, self.headers.get("Sec-Fetch-Site")))
+        if self.path == "/hold":
+            time.sleep(0.5)
+        if self.path == "/set":
+            body = (b'<script>sessionStorage.setItem("tok","STORAGE_SECRET_1213");'
+                    b'window.__mem=1;</script>set')
+        elif self.path == "/logout-redirect":
+            body = (b'<script>const had=sessionStorage.getItem("tok")!==null;'
+                    b'sessionStorage.clear();location.replace("/show?had="+had)</script>'
+                    b'<img src="/hold">')
+        else:
+            body = b'<script>window.__initialToken=sessionStorage.getItem("tok");</script>show'
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError):
+            # The redirect cancels the intentionally delayed /hold resource.
+            pass
 
     def log_message(self, *_args: object) -> None:
         pass
@@ -75,6 +91,8 @@ class BrowserSessionStorageTests(unittest.TestCase):
         self.server_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         Handler.seen = []
+        Handler.seen_referrers = []
+        Handler.seen_fetch_sites = []
         self.threads = [
             threading.Thread(target=server.serve_forever, daemon=True)
             for server in (self.server_a, self.server_b)
@@ -245,6 +263,25 @@ class BrowserSessionStorageTests(unittest.TestCase):
                                  steps=check)
         self.assertIs(later["actions"][-1]["result"], False)
 
+    def test_client_redirect_during_initial_navigation_does_not_replay(self) -> None:
+        self.run_browser("redirect-logout", self.a + "/set", keep=True)
+        result = self.run_browser("redirect-logout", self.a + "/logout-redirect",
+                                  keep=True, steps=[{"action": "evaluate", "expression":
+                                                     "sessionStorage.getItem('tok') === null"}])
+        self.assertIn("/show?had=true", Handler.seen)
+        self.assertIs(result["actions"][-1]["result"], True)
+
+    def test_uncapturable_final_state_does_not_retain_old_snapshot(self) -> None:
+        self.run_browser("oversize", self.a + "/set", keep=True)
+        self.run_browser("oversize", self.a + "/show", keep=True,
+                         steps=[{"action": "evaluate", "expression":
+                                 "sessionStorage.clear(); sessionStorage.setItem('big','x'.repeat(300*1024)); 1"}])
+        check = [{"action": "evaluate", "expression":
+                  "sessionStorage.getItem('tok') === 'STORAGE_SECRET_1213'"}]
+        later = self.run_browser("oversize", self.a + "/show", keep=True,
+                                 steps=check)
+        self.assertIs(later["actions"][-1]["result"], False)
+
     def test_initial_goto_step_restores_once(self) -> None:
         self.run_browser("goto-only", self.a + "/set", keep=True)
         steps = [{"action": "goto", "url": self.a + "/show"},
@@ -252,6 +289,18 @@ class BrowserSessionStorageTests(unittest.TestCase):
                   "sessionStorage.getItem('tok') === 'STORAGE_SECRET_1213'"}]
         result = self.run_browser("goto-only", "", keep=True, steps=steps)
         self.assertIs(result["actions"][-1]["result"], True)
+
+    def test_restored_navigation_matches_fresh_fetch_site_and_history(self) -> None:
+        self.run_browser("baseline", self.a + "/show", keep=False)
+        normal_site = [site for path, site in Handler.seen_fetch_sites if path == "/show"][-1]
+        self.run_browser("history", self.a + "/set", keep=True)
+        result = self.run_browser("history", self.a + "/show", keep=True,
+                                  steps=[{"action": "back"}])
+        self.assertEqual(result["url"], "about:blank")
+        restored_site = [site for path, site in Handler.seen_fetch_sites if path == "/show"][-1]
+        self.assertEqual(restored_site, normal_site)
+        self.assertTrue(all(referrer is None for path, referrer in Handler.seen_referrers
+                            if path == "/show"))
 
     def test_option_requires_named_session(self) -> None:
         output, error = StringIO(), StringIO()
