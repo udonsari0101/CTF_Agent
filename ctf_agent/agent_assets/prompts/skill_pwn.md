@@ -206,6 +206,15 @@ ctf-guest stop vm
 
 Each `send` writes at most 4096 bytes and appends a newline unless `--no-newline` is set. Use `--hex` for raw bytes. `wait --after` scans only new serial output and its cursor is boot-specific; a stale cursor is rejected. If a very large serial log makes `wait` reject a scan, its error includes an end cursor. Use that cursor with `--after` to observe future output without restarting the guest; this skips older output, so preserve any earlier evidence you still need first.
 
+If a serial shell needs a locally built file, use the optional verified transfer instead of pasting a long base64 line. The source must be inside this challenge workdir and the destination must be an unused absolute guest path. Each call is bounded; repeat the same command after `upload=pending` until it says `upload=verified`. It never replaces an existing guest file or reports success without a matching guest SHA-256. It requires the guest shell to provide `base64`, `sha256sum`, and, when compression is selected, `gzip`:
+
+```
+ctf-guest upload vm --source tmp/probe.bin --dest /tmp/probe.bin --deadline 20
+# If the result says upload=pending, run the same command again.
+```
+
+Only use the uploaded file after `upload=verified`. If the source changed or the guest rebooted, inspect the partial result and use `--reset` to begin a new transfer. Run `ctf-guest upload-abort vm` to discard local transfer state and allow normal `send` calls again; a guest command already sent may still finish, so stop the guest if you need to guarantee no further write. A failed, pending, or aborted upload has not established that the guest received a valid file.
+
 The FIFO does not provide terminal control, so a guest that requires a host PTY still needs job-local `tmux`. Keep its socket in this job's `tmp/` directory and attach a serial log immediately:
 
 ```
