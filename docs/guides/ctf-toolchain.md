@@ -115,6 +115,17 @@ Named Firefox and Chromium sessions use separate profiles. The optional
 download requires network access; a failed browser launch is a tool error, not
 evidence that a challenge payload failed.
 
+`ctf-browser-act --session NAME --keep-session-storage` optionally saves up to
+256 KiB of the active top-level HTTP(S) page's `sessionStorage` in a private,
+job-local file and restores it for the next call's initial exact origin. The
+file is written atomically with mode 0600 under the existing session lock.
+Only origin and diagnostic status appear in the JSON result; storage values
+remain in the browser state file. This does not restore tabs, history,
+JavaScript heap, or WebSockets, and it does not automatically revisit a URL.
+Without this flag, the existing fresh-tab behavior remains in effect.
+A named `ctf-browser-act` call without the flag also invalidates any earlier
+opt-in snapshot for that name, so a later opt-in call cannot revive stale state.
+
 QEMU system emulation uses software TCG and can run with `-nographic` and
 `-snapshot`. The solver can debug its own child processes with GDB or strace
 when the host seccomp implementation permits it. Host KVM, GPU, USB, display
