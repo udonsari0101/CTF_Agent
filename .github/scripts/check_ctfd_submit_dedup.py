@@ -19,6 +19,7 @@ from ctf_agent.ctfd import CTFdClient, CTFdError
 from ctf_agent.db import Settings
 from ctf_agent.main import create_app
 from ctf_agent.solver_exchange import ExchangeError
+from ctf_agent.writeups import merge_generated_writeup
 
 SITE = "https://ctfd.example.test"
 FLAG = "test{offline_dedup_only}"
@@ -532,14 +533,16 @@ class AtMostOnceTests(unittest.TestCase):
     def test_rejected_view_cleanup_preserves_external_text_edits(self):
         source_id = uuid.uuid4().hex
         layout = self.app.state.storage_layout
+        generated = "# stale rejected draft"
+        original_notes = merge_generated_writeup("original note", generated)
         with self.service.db() as db:
             db.execute(
                 """INSERT INTO solver_jobs
                    (id,owner_user_id,workspace_id,challenge_id,account_id,
-                    provider,model,reasoning_effort,status,flag,created_at,updated_at)
-                   VALUES(?,?,?,?,?,'codex','test-model','medium','writing',?,?,?)""",
+                    provider,model,reasoning_effort,status,flag,writeup_markdown,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'codex','test-model','medium','writing',?,?,?,?)""",
                 (source_id, self.owner_id, self.workspace_id, self.challenge_id,
-                 uuid.uuid4().hex, FLAG, 1.0, 1.0),
+                 uuid.uuid4().hex, FLAG, generated, 1.0, 1.0),
             )
             db.execute(
                 "UPDATE ctfd_submit_jobs SET source_solver_job_id=? WHERE challenge_id=?",
@@ -547,10 +550,10 @@ class AtMostOnceTests(unittest.TestCase):
             )
             db.execute(
                 "UPDATE challenges SET notes=? WHERE id=?",
-                ("original note", self.challenge_id),
+                (original_notes, self.challenge_id),
             )
-        layout.write_writeup(self.workspace_id, self.challenge_id, "# stale rejected draft")
-        layout.write_notes(self.workspace_id, self.challenge_id, "original note")
+        layout.write_writeup(self.workspace_id, self.challenge_id, generated)
+        layout.write_notes(self.workspace_id, self.challenge_id, original_notes)
         with self.service.db() as db:
             folder = layout.challenge_path(self.workspace_id, self.challenge_id, db=db)
         view, notes = folder / "writeup.md", folder / "notes.md"
@@ -558,7 +561,7 @@ class AtMostOnceTests(unittest.TestCase):
         with patch.object(layout, "remove_writeup", side_effect=OSError("temporary IO error")):
             self.assertTrue(self.service.process_once())
         view.write_text("# external write-up edit", encoding="utf-8")
-        notes.write_text("external note edit", encoding="utf-8")
+        notes.write_text(original_notes + "\nexternal note edit", encoding="utf-8")
         self.assertTrue(self.service.process_once())
         with self.service.db() as db:
             challenge = db.execute(
@@ -573,8 +576,14 @@ class AtMostOnceTests(unittest.TestCase):
         preserved = list(folder.glob("writeup.external-*.md"))
         self.assertEqual(len(preserved), 1)
         self.assertEqual(preserved[0].read_text(encoding="utf-8"), "# external write-up edit")
-        self.assertEqual(notes.read_text(encoding="utf-8"), "external note edit")
-        self.assertEqual(challenge["notes"], "external note edit")
+        preserved_notes = list(folder.glob("notes.external-*.md"))
+        self.assertEqual(len(preserved_notes), 1)
+        self.assertEqual(
+            preserved_notes[0].read_text(encoding="utf-8"),
+            original_notes + "\nexternal note edit",
+        )
+        self.assertEqual(notes.read_text(encoding="utf-8"), "original note")
+        self.assertEqual(challenge["notes"], "original note")
         self.assertEqual(self.remote.submit_calls, 1)
 
     def test_rejected_view_cleanup_preserves_concurrent_new_writeup(self):

@@ -1431,16 +1431,17 @@ class StorageLayout:
             )
             if notes_payload is not None:
                 notes_path = path.with_name("notes.md")
-                notes = self._sync_text(
-                    db, "notes", challenge_id, notes_path,
-                    notes_payload.decode("utf-8"),
-                )
-                if notes != (challenge["notes"] or ""):
-                    db.execute(
-                        "UPDATE challenges SET notes=?,updated_at=? WHERE id=? AND workspace_id=?",
-                        (notes, datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                         challenge_id, workspace_id),
-                    )
+                notes_details = _lstat(notes_path)
+                if notes_details:
+                    current_notes = self._decode_text(notes_path)
+                    state = self._state(db, "notes", challenge_id)
+                    if state is None or self._digest(current_notes) != state["content_sha256"]:
+                        # Keep the user's edit as a separate copy. The stale
+                        # readable notes may still contain the rejected Flag,
+                        # so only the already-clean DB notes become canonical.
+                        self._preserve_text(notes_path, "external", current_notes)
+                self._write_artifact(notes_path, notes_payload)
+                self._record_state(db, "notes", challenge_id, notes_path, notes_payload)
 
     @staticmethod
     def forget(db, kind: str, entity_id: str) -> None:
