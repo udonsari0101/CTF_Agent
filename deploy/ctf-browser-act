@@ -27,6 +27,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, sync_playwright
@@ -44,6 +45,8 @@ MAX_API_JSON_EVENTS = 8
 INITIAL_API_JSON_EVENTS = 2
 MAX_API_JSON_BYTES = 4096
 MAX_API_PENDING_REQUESTS = 128
+DEFAULT_API_DRAIN_MS = 1000
+MAX_API_DRAIN_MS = 5000
 MAX_SESSION_STORAGE_FILE_BYTES = 1024 * 1024
 MAX_SESSION_STORAGE_ORIGIN_BYTES = 256 * 1024
 MAX_SESSION_STORAGE_ORIGINS = 1
@@ -319,6 +322,8 @@ def _summary(page, observations: dict, actions: list[dict]) -> dict:
     if "api_json" in observations:
         result["api_json"] = observations["api_json"]
         result["api_json_dropped_events"] = observations["api_json_dropped_events"]
+        if "api_capture_wait" in observations:
+            result["api_capture_wait"] = observations["api_capture_wait"]
     if "session_state" in observations:
         result["session_state"] = observations["session_state"]
     if observations.get("page_fallbacks"):
@@ -617,7 +622,7 @@ def _record_api_json(observations: dict, request, initiator_url: str) -> None:
                    "url": _url(response.url), "body": value})
 
 
-def _attach_api_capture(context, observations: dict) -> None:
+def _attach_api_capture(context, observations: dict) -> dict[object, str]:
     """Bind each response to the page that initiated it, even after a popup opens."""
     initiators: dict[object, str] = {}
 
@@ -628,20 +633,57 @@ def _attach_api_capture(context, observations: dict) -> None:
             initiator_url = request.frame.url
         except PlaywrightError:  # Service-worker requests do not have a frame.
             return
-        if _origin(initiator_url) is None:
+        if _origin(initiator_url) is None or _origin(request.url) != _origin(initiator_url):
             return
         if len(initiators) >= MAX_API_PENDING_REQUESTS:
             del initiators[next(iter(initiators))]
         initiators[request] = initiator_url
 
     def on_finished(request) -> None:
-        initiator_url = initiators.pop(request, None)
+        initiator_url = initiators.get(request)
         if initiator_url is not None:
-            _record_api_json(observations, request, initiator_url)
+            # Keep the request pending until its body has been read. A sync
+            # Playwright body() call can dispatch nested events before it returns.
+            try:
+                _record_api_json(observations, request, initiator_url)
+            finally:
+                initiators.pop(request, None)
 
     context.on("request", on_request)
     context.on("requestfinished", on_finished)
     context.on("requestfailed", lambda request: initiators.pop(request, None))
+    return initiators
+
+
+def _drain_pending_api_requests(page, pending: dict[object, str],
+                                observations: dict, limit_ms: int) -> None:
+    """Give already-started same-origin API calls a bounded chance to finish.
+
+    Playwright click can return before a background fetch finishes. Waiting for
+    DOMContentLoaded does not drain it. Never use network-idle here: polling
+    applications may keep an API request open indefinitely.
+    """
+
+    watched = set(pending)
+    started = time.monotonic()
+    interrupted = False
+    while watched.intersection(pending) and (
+            remaining := limit_ms - (time.monotonic() - started) * 1000) > 0:
+        try:
+            page.wait_for_timeout(min(50, max(1, int(remaining))))
+        except PlaywrightError:
+            interrupted = True
+            break
+    elapsed_ms = max(0, (time.monotonic() - started) * 1000)
+    watched_remaining = len(watched.intersection(pending))
+    observations["api_capture_wait"] = {
+        "waited_ms": int(elapsed_ms),
+        "initial_pending_requests": len(watched),
+        "watched_requests_remaining": watched_remaining,
+        "pending_requests": len(pending),
+        "deadline_reached": bool(watched_remaining) and not interrupted and elapsed_ms >= limit_ms,
+        "interrupted": interrupted,
+    }
 
 
 def _record_event(observations: dict, kind: str, event: dict) -> None:
@@ -671,6 +713,11 @@ def _run_browser(arguments: argparse.Namespace) -> int:
         raise ValueError("--keep-session-storage requires --session NAME")
     if arguments.keep_session_storage and arguments.engine != "chromium":
         raise ValueError("--keep-session-storage currently requires Chromium")
+    if arguments.api_drain_ms is not None and not arguments.capture_api_json:
+        raise ValueError("--api-drain-ms requires --capture-api-json")
+    if (arguments.api_drain_ms is not None
+            and not 0 <= arguments.api_drain_ms <= MAX_API_DRAIN_MS):
+        raise ValueError(f"--api-drain-ms must be from 0-{MAX_API_DRAIN_MS}")
     if (arguments.keep_session_storage and not arguments.url
             and (not steps or steps[0]["action"] != "goto")):
         raise ValueError("--keep-session-storage requires a URL or a first goto step")
@@ -893,8 +940,10 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                 context.on("page", on_page)
                 context.on("request", lambda request: add("network", _request_event(request)))
                 context.on("response", lambda response: add("network", _response_event(response)))
-                if arguments.capture_api_json:
+                api_pending = (
                     _attach_api_capture(context, observations)
+                    if arguments.capture_api_json else None
+                )
                 context.on("requestfailed", lambda request: add("network", {
                     "event": "failure", "method": request.method,
                     "url": _url(request.url), "reason": _text(request.failure),
@@ -993,6 +1042,12 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                 try:
                     if not page.is_closed():
                         page.wait_for_load_state("domcontentloaded", timeout=arguments.timeout)
+                    if api_pending is not None:
+                        _drain_pending_api_requests(
+                            page, api_pending, observations,
+                            DEFAULT_API_DRAIN_MS if arguments.api_drain_ms is None
+                            else arguments.api_drain_ms,
+                        )
                     if html is not None:
                         html.write_text(page.content(), encoding="utf-8")
                     if screenshot is not None:
@@ -1071,6 +1126,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--capture-api-json", action="store_true",
         help="include up to 8 completed same-origin XHR/fetch JSON bodies (4 KiB each)",
+    )
+    parser.add_argument(
+        "--api-drain-ms", type=int,
+        help="with --capture-api-json, wait up to 0-5000 ms for already in-flight same-origin API calls (default 1000)",
     )
     arguments = parser.parse_args(argv)
     try:
