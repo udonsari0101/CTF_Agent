@@ -204,7 +204,9 @@ ctf-guest capture vm --after 'serial-BOOT_ID:OFFSET' --max-bytes 4096
 ctf-guest stop vm
 ```
 
-Each `send` writes at most 4096 bytes and appends a newline unless `--no-newline` is set. Use `--hex` for raw bytes. `wait --after` scans only new serial output and its cursor is boot-specific; a stale cursor is rejected. The FIFO does not provide terminal control, so a guest that requires a host PTY still needs job-local `tmux`. Keep its socket in this job's `tmp/` directory and attach a serial log immediately:
+Each `send` writes at most 4096 bytes and appends a newline unless `--no-newline` is set. Use `--hex` for raw bytes. `wait --after` scans only new serial output and its cursor is boot-specific; a stale cursor is rejected. If a very large serial log makes `wait` reject a scan, its error includes an end cursor. Use that cursor with `--after` to observe future output without restarting the guest; this skips older output, so preserve any earlier evidence you still need first.
+
+The FIFO does not provide terminal control, so a guest that requires a host PTY still needs job-local `tmux`. Keep its socket in this job's `tmp/` directory and attach a serial log immediately:
 
 ```
 mkdir -p tmp

@@ -96,11 +96,11 @@ def _write_state(path: Path, value: dict[str, object]) -> None:
         json.dump(value, output, separators=(",", ":"))
 
 
-def _process_info(pid: int) -> tuple[int, str] | None:
+def _process_info(pid: int) -> tuple[int, str, int] | None:
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
         fields = raw[raw.rfind(") ") + 2 :].split()
-        return int(fields[19]), fields[0]  # Linux stat field 22; fields begin at 3.
+        return int(fields[19]), fields[0], int(fields[3])  # start time, state, session ID.
     except (OSError, ValueError, IndexError):
         return None
 
@@ -113,7 +113,8 @@ def _process_start_ticks(pid: int) -> int | None:
 def _alive(state: dict[str, object]) -> bool:
     expected = state["start_ticks"]
     info = _process_info(state["pid"])
-    return expected is not None and info is not None and info[0] == expected and info[1] not in DEAD_PROCESS_STATES
+    return (expected is not None and info is not None and info[0] == expected
+            and info[2] == state["pid"] and info[1] not in DEAD_PROCESS_STATES)
 
 
 def _group_exists(group_id: int) -> bool:
@@ -128,17 +129,14 @@ def _same_guest_group(state: dict[str, object]) -> bool:
     pid = state["pid"]
     current = _process_info(pid)
     if current is not None:
-        if current[0] != state["start_ticks"] or not _group_exists(pid):
+        if current[0] != state["start_ticks"] or current[2] != pid:
             return False
         if current[1] not in DEAD_PROCESS_STATES:
             return True
-        # A zombie leader can retain a process-group ID without any executable
-        # guest left. A live child still makes this guest usable.
-        return _group_has_live_members(pid)
-    # Linux reserves a process-group ID while members remain, even after its
-    # leader exits. A reused PID has a different start tick and was rejected
-    # above; a remaining group still belongs to this detached guest.
-    return _group_exists(pid) and _group_has_live_members(pid)
+    # A wrapper can create a new process group while retaining this session.
+    # Linux reserves the session ID while its children remain, even if the
+    # original leader has exited or become a zombie.
+    return bool(_session_live_groups(pid))
 
 
 def _log_path(directory: Path, state: dict[str, object]) -> Path:
@@ -158,7 +156,7 @@ def _cursor_offset(directory: Path, state: dict[str, object], cursor: str) -> in
         raise ValueError("guest cursor is invalid or belongs to another boot")
     offset = int(match.group(2))
     size = _log_path(directory, state).stat().st_size
-    if size > MAX_LOG_SCAN or offset > size:
+    if offset > size:
         raise ValueError("guest cursor exceeds the current serial log")
     return offset
 
@@ -211,13 +209,19 @@ def _scan_log(
 ) -> tuple[bool, int, bytes]:
     path = _log_path(directory, state)
     size = path.stat().st_size
-    if size > MAX_LOG_SCAN:
-        raise ValueError("guest serial log exceeds 64 MiB search limit")
     if size < offset:
         raise ValueError("guest serial log was truncated during wait")
+    if size - offset > MAX_LOG_SCAN:
+        raise ValueError(
+            f"guest serial log scan exceeds {MAX_LOG_SCAN} bytes; "
+            f"resume with --after cursor={_cursor(state, size)}"
+        )
     with path.open("rb") as stream:
         stream.seek(offset)
-        while chunk := stream.read(65536):
+        while offset < size:
+            chunk = stream.read(min(65536, size - offset))
+            if not chunk:
+                break
             chunk_start = offset
             offset += len(chunk)
             sample = overlap + chunk
@@ -229,18 +233,19 @@ def _scan_log(
     return False, offset, overlap
 
 
-def _group_has_live_members(group_id: int) -> bool:
+def _session_live_groups(session_id: int) -> set[int]:
+    groups: set[int] = set()
     for item in Path("/proc").iterdir():
         if not item.name.isdigit():
             continue
         try:
             raw = (item / "stat").read_text(encoding="ascii")
             fields = raw[raw.rfind(") ") + 2 :].split()
-            if int(fields[2]) == group_id and fields[0] not in DEAD_PROCESS_STATES:
-                return True
+            if int(fields[3]) == session_id and fields[0] not in DEAD_PROCESS_STATES:
+                groups.add(int(fields[2]))
         except (OSError, ValueError, IndexError):
             continue
-    return False
+    return groups
 
 
 def _report_tail(directory: Path, state: dict[str, object], after: int = 0) -> None:
@@ -425,8 +430,6 @@ def _send(name: str, text: str | None, encoded: str | None, no_newline: bool) ->
                 raise ValueError("input exceeds this FIFO's atomic write limit")
             log = _log_path(directory, state)
             offset = log.stat().st_size
-            if offset > MAX_LOG_SCAN:
-                raise ValueError("guest serial log exceeds 64 MiB search limit")
             cursor = _cursor(state, offset)
             try:
                 sent = os.write(fd, payload)
@@ -458,6 +461,8 @@ def _capture(name: str, after: str, max_bytes: int) -> int:
     with log.open("rb") as stream:
         stream.seek(0, os.SEEK_END)
         size = stream.tell()
+        if size < offset:
+            raise ValueError("guest serial log was truncated during capture")
         stream.seek(offset)
         data = stream.read(min(max_bytes, size - offset))
     end = offset + len(data)
@@ -475,25 +480,37 @@ def _stop(name: str) -> int:
             return 0
         if _same_guest_group(state):
             pid = state["pid"]
-            try:
-                if _alive(state) and os.getpgid(pid) != pid:
-                    raise ValueError("guest process is not its own process-group leader")
-                os.killpg(pid, signal.SIGTERM)
-                until = time.monotonic() + 2
-                while _group_has_live_members(pid) and time.monotonic() < until:
+            if _alive(state):
+                try:
+                    session_id = os.getsid(pid)
+                except ProcessLookupError:
+                    # The leader exited after the identity check; descendants
+                    # still in its session must be stopped below.
+                    session_id = None
+                if session_id is not None and session_id != pid:
+                    raise ValueError("guest process is not its own session leader")
+            for group in _session_live_groups(pid):
+                try:
+                    os.killpg(group, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            until = time.monotonic() + 2
+            while _session_live_groups(pid) and time.monotonic() < until:
+                time.sleep(0.05)
+            current_start = _process_start_ticks(pid)
+            if current_start is not None and current_start != state["start_ticks"]:
+                raise ValueError("guest PID changed during shutdown")
+            if _session_live_groups(pid):
+                for group in _session_live_groups(pid):
+                    try:
+                        os.killpg(group, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                until = time.monotonic() + 1
+                while _session_live_groups(pid) and time.monotonic() < until:
                     time.sleep(0.05)
-                current_start = _process_start_ticks(pid)
-                if current_start is not None and current_start != state["start_ticks"]:
-                    raise ValueError("guest PID changed during shutdown")
-                if _group_has_live_members(pid):
-                    os.killpg(pid, signal.SIGKILL)
-                    until = time.monotonic() + 1
-                    while _group_has_live_members(pid) and time.monotonic() < until:
-                        time.sleep(0.05)
-                    if _group_has_live_members(pid):
-                        raise ValueError("guest process group did not stop")
-            except ProcessLookupError:
-                pass
+                if _session_live_groups(pid):
+                    raise ValueError("guest session did not stop")
         # A stale PID must never be signalled: it may belong to another process.
         try:
             if state.get("stdin") == "fifo":
