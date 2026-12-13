@@ -182,6 +182,46 @@ class GuestLifecycle(unittest.TestCase):
         self.assertLess(time.monotonic() - before, 2)
         self.assertIn("marker=absent", wait.stdout)
 
+    def test_start_uses_explicit_workdir_for_relative_guest_assets(self) -> None:
+        launch_dir = self.workdir / "extracted" / "chal" / "deploy"
+        launch_dir.mkdir(parents=True)
+        (launch_dir / "asset.txt").write_text("ASSET_READY\n", encoding="utf-8")
+        script = launch_dir / "run.sh"
+        script.write_text("#!/bin/sh\ncat ./asset.txt\nsleep 30\n", encoding="utf-8")
+        script.chmod(0o700)
+        self.names.append("relative")
+        started = self._run(
+            "start", "--cwd", "extracted/chal/deploy", "relative", "--", "./run.sh",
+        )
+        self.assertEqual(started.returncode, 0, started.stderr + started.stdout)
+        guest_dir = self.workdir / "tmp" / "guests" / "relative"
+        state = self._state("relative")
+        serial_log = guest_dir / str(state["log"])
+        self.assertEqual(serial_log.resolve().parent, guest_dir.resolve())
+        self.assertTrue(serial_log.resolve().is_relative_to(self.workdir.resolve()))
+        self.assertIn(str(serial_log), started.stdout)
+        waited = self._run("wait", "relative", "--contains", "ASSET_READY", "--deadline", "3")
+        self.assertEqual(waited.returncode, 0, waited.stderr + waited.stdout)
+
+    def test_start_rejects_cwd_escape_and_symlink(self) -> None:
+        launch_dir = self.workdir / "extracted"
+        launch_dir.mkdir()
+        (launch_dir / "link").symlink_to(self.workdir.parent, target_is_directory=True)
+        inside = self.workdir / "safe" / "deploy"
+        inside.mkdir(parents=True)
+        (launch_dir / "link-inside").symlink_to(inside.parent, target_is_directory=True)
+        for path in (
+            "../", str(self.workdir.parent), "extracted/link",
+            "extracted/link-inside/deploy", "extracted/missing",
+        ):
+            with self.subTest(path=path):
+                result = self._run(
+                    "start", "--cwd", path, "rejected", "--", sys.executable, "-c", "pass",
+                )
+                self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+                self.assertIn("guest cwd", result.stderr)
+                self.assertFalse((self.workdir / "tmp" / "guests" / "rejected").exists())
+
     def test_early_marker_survives_large_serial_output(self) -> None:
         self.names.append("verbose")
         command = "import time;print('GUEST_READY',flush=True);print('x'*180000,flush=True);time.sleep(30)"

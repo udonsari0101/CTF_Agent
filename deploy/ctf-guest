@@ -255,11 +255,32 @@ def _report_tail(directory: Path, state: dict[str, object], after: int = 0) -> N
         print(tail.decode("utf-8", errors="replace"))
 
 
-def _start(name: str, command: list[str], stdin_mode: str = "null") -> int:
+def _launch_directory(value: str | None) -> Path:
+    root = Path.cwd().resolve(strict=True)
+    if value is None:
+        return root
+    if not value or Path(value).is_absolute() or ".." in Path(value).parts:
+        raise ValueError("guest cwd must be a relative directory inside the challenge workdir")
+    directory = root
+    for part in Path(value).parts:
+        if part == ".":
+            continue
+        directory = directory / part
+        try:
+            details = directory.lstat()
+        except FileNotFoundError as error:
+            raise ValueError("guest cwd directory does not exist") from error
+        if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
+            raise ValueError("guest cwd cannot contain a link or non-directory")
+    return directory
+
+
+def _start(name: str, command: list[str], stdin_mode: str = "null", cwd: str | None = None) -> int:
     if command and command[0] == "--":
         command = command[1:]
     if not command:
         raise ValueError("start requires a command after --")
+    launch_directory = _launch_directory(cwd)
     directory, lock_path, state_path = _paths(name)
     with _lock(lock_path):
         previous = _read_state(state_path)
@@ -288,7 +309,7 @@ def _start(name: str, command: list[str], stdin_mode: str = "null") -> int:
             process = subprocess.Popen(
                 command, stdin=stdin_fd if stdin_fd is not None else subprocess.DEVNULL,
                 stdout=fd,
-                stderr=subprocess.STDOUT, cwd=Path.cwd(),
+                stderr=subprocess.STDOUT, cwd=launch_directory,
                 start_new_session=True, close_fds=True,
             )
         except BaseException:
@@ -527,6 +548,7 @@ def main() -> int:
     start = commands.add_parser("start", help="launch a detached job-local command")
     start.add_argument("--stdin", choices=("null", "fifo"), default="null",
                        help="opt-in FIFO input for an interactive serial guest")
+    start.add_argument("--cwd", help="relative launch directory within the challenge workdir")
     start.add_argument("name")
     start.add_argument("command", nargs=argparse.REMAINDER)
     status = commands.add_parser("status", help="check the recorded guest PID")
@@ -551,7 +573,7 @@ def main() -> int:
     arguments = parser.parse_args()
     try:
         if arguments.action == "start":
-            return _start(arguments.name, arguments.command, arguments.stdin)
+            return _start(arguments.name, arguments.command, arguments.stdin, arguments.cwd)
         if arguments.action == "status":
             return _status(arguments.name)
         if arguments.action == "wait":
