@@ -72,6 +72,7 @@ from .solver_retry import (
 from .request_remote import MAX_REQUEST_BYTES
 from .submit_flag import InvalidCandidate, validate_candidate
 from .solve_repeat import SolveRepeatObserver
+from .provider_timing import ProviderTurnTiming
 from .writeup_publication import (
     contains_internal_operation,
     public_solution_notes,
@@ -118,6 +119,7 @@ DRIVER_CLOSE_TIMEOUT_SECONDS = 15
 MODEL_WAIT_HEARTBEAT_SECONDS = 60
 MAX_PROVIDER_RETRY_SECONDS = 180
 MAX_PROVIDER_RETRY_EVENTS = 8
+MAX_PROVIDER_TIMING_TURNS = 128
 PROVIDER_RECOVERY_ITEM_TYPES = frozenset({
     "reasoning", "agentMessage", "commandExecution", "webSearch", "fileChange",
 })
@@ -3290,6 +3292,9 @@ class CodexAppServer:
         self.reader_failure_code = "provider_stream_closed"
         self.provider_failure_phase = "startup"
         self.provider_retry_events = 0
+        self.timing_reporter: Callable[..., None] | None = None
+        self._provider_timing: ProviderTurnTiming | None = None
+        self._provider_timing_turns = 0
         self.same_session_retry_attempted = False
         self.stderr_task = None
         self.stderr_categories: set[str] = set()
@@ -3373,6 +3378,12 @@ class CodexAppServer:
             not isinstance(activity_agent_id, str) or activity_agent_id not in self.agent_nodes
         ):
             activity_agent_id = None
+        timing = getattr(self, "_provider_timing", None)
+        if timing is not None and activity_agent_id == "root" and tool in {"shell", "web_search", "file", "tool"}:
+            if phase == "started":
+                timing.tool_started(activity_id)
+            elif phase == "completed":
+                timing.tool_completed(activity_id)
         if activity_agent_id == "root" and tool == "shell":
             repeat_observer = getattr(self, "_solve_repeat_observer", None)
             if repeat_observer is not None:
@@ -4673,7 +4684,45 @@ print(json.dumps(result,separators=(",",":")))
                 "codex", item.get("model") or prior.get("model"),
             )
 
+    def _begin_provider_timing(self) -> None:
+        if self.timing_reporter is None or self._provider_timing_turns >= MAX_PROVIDER_TIMING_TURNS:
+            self._provider_timing = None
+            return
+        self._provider_timing = ProviderTurnTiming()
+        self._provider_timing_turns += 1
+
+    def _finish_provider_timing(self, outcome: str) -> None:
+        timing = self._provider_timing
+        self._provider_timing = None
+        if timing is None or self.timing_reporter is None:
+            return
+        try:
+            self.timing_reporter(turn_index=self._provider_timing_turns, **timing.finish(outcome))
+        except Exception:
+            # Diagnostics must never change the solve's outcome.
+            pass
+
     async def _turn(
+        self, manifest: JobManifest, prompt: str, schema: dict[str, Any] | None,
+        cancelled: asyncio.Event, progress,
+    ) -> dict[str, Any]:
+        self._begin_provider_timing()
+        outcome = "completed"
+        try:
+            return await self._turn_impl(manifest, prompt, schema, cancelled, progress)
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except (AppServerFailure, WorkerRefusal):
+            outcome = "provider_failed"
+            raise
+        except BaseException:
+            outcome = "worker_failed"
+            raise
+        finally:
+            self._finish_provider_timing(outcome)
+
+    async def _turn_impl(
         self,
         manifest: JobManifest,
         prompt: str,
@@ -4896,6 +4945,15 @@ print(json.dumps(result,separators=(",",":")))
             method, values = message.get("method"), message.get("params", {})
             if not isinstance(values, dict):
                 continue
+            timing = self._provider_timing
+            if (
+                timing is not None
+                and isinstance(method, str)
+                and (method.startswith(("item/", "turn/")) or method == "error")
+                and values.get("threadId", thread_id) == thread_id
+                and values.get("turnId", self.turn_id) == self.turn_id
+            ):
+                timing.provider_event()
             self._current_event_agent_id = "root"
             if method == "ctf/account-refresh-required":
                 self._record_refresh_account_match(values)
@@ -4969,6 +5027,8 @@ print(json.dumps(result,separators=(",",":")))
                     and item_type in PROVIDER_RECOVERY_ITEM_TYPES
                 ):
                     provider_retry_started = None
+                    if timing is not None:
+                        timing.retry_recovered()
                 exec_create_failure = (
                     method == "item/completed" and item_type == "commandExecution"
                     and _codex_exec_create_failed(item)
@@ -5156,6 +5216,8 @@ print(json.dumps(result,separators=(",",":")))
                     raise AppServerFailure({"code": "invalid_response"})
                 provider_retry_events += 1
                 self.provider_retry_events = provider_retry_events
+                if timing is not None:
+                    timing.retry_started()
                 if provider_retry_started is None:
                     provider_retry_started = loop.time()
                 last_provider_error = failure_with_rate_limit(failure, latest_rate_limit)
@@ -6052,6 +6114,9 @@ class ClaudePrintDriver(CodexAppServer):
         self._first_solve_tool_at: float | None = None
         self._solve_repeat_observer = SolveRepeatObserver()
         self.guidance_mailbox: GuidanceMailbox | None = None
+        self.timing_reporter: Callable[..., None] | None = None
+        self._provider_timing: ProviderTurnTiming | None = None
+        self._provider_timing_turns = 0
         self.activity_reporter: Callable[..., Awaitable[None]] | None = None
         self.evidence_reporter: Callable[..., Awaitable[None]] | None = None
         self.activity_events = 0
@@ -6554,6 +6619,9 @@ class ClaudePrintDriver(CodexAppServer):
             subagent_event = isinstance(event.get("parent_tool_use_id"), str)
             if event_session is not None and event_session != session and not subagent_event:
                 raise WorkerRefusal("provider_session_mismatch", "Claude 작업 세션이 실행 중 변경되었습니다.")
+            timing = getattr(self, "_provider_timing", None)
+            if timing is not None and not subagent_event:
+                timing.provider_event()
             if self._policy_refusal(event):
                 policy: dict[str, Any] = {
                     "code": "policy_security",
@@ -6866,6 +6934,23 @@ class ClaudePrintDriver(CodexAppServer):
         return result
 
     async def _turn(self, manifest: JobManifest, prompt: str, schema: dict[str, Any], cancelled: asyncio.Event, progress) -> dict[str, Any]:
+        self._begin_provider_timing()
+        outcome = "completed"
+        try:
+            return await self._turn_impl_claude(manifest, prompt, schema, cancelled, progress)
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except (AppServerFailure, WorkerRefusal):
+            outcome = "provider_failed"
+            raise
+        except BaseException:
+            outcome = "worker_failed"
+            raise
+        finally:
+            self._finish_provider_timing(outcome)
+
+    async def _turn_impl_claude(self, manifest: JobManifest, prompt: str, schema: dict[str, Any], cancelled: asyncio.Event, progress) -> dict[str, Any]:
         try:
             return await self._turn_once(manifest, prompt, schema, cancelled, progress)
         except AppServerFailure as exc:
@@ -8554,6 +8639,9 @@ class SolverWorker:
 
             driver.activity_reporter = activity
             driver.evidence_reporter = evidence
+            driver.timing_reporter = lambda **details: writer.emit(
+                "provider_timing", provider=manifest.configuration.provider, **details,
+            )
             driver.agent_reporter = agent
             driver.context_reporter = context
 

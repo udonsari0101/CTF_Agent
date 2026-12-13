@@ -104,6 +104,25 @@ class SolverTimingTests(unittest.TestCase):
         self.assertIsNone(observed["first_activity_wait_seconds"])
         self.assertIsNone(observed["flag_to_writeup_seconds"])
 
+    def test_private_provider_timing_is_stored_but_not_public_activity(self) -> None:
+        self.event(
+            "provider_timing", 1, provider="codex", outcome="completed",
+            turn_index=1, total_ms=2000, first_event_ms=1000,
+            await_first_event_ms=1000, tool_ms=0, retry_ms=0,
+            provider_gap_ms=1000, unattributed_ms=0, max_provider_gap_ms=1000,
+            event_count=1, tool_count=0, retry_count=0,
+            unpaired_tool_count=0, tool_overflow=False, timing_complete=True,
+        )
+        with self.coordinator._connect() as db:
+            stored = db.execute(
+                "SELECT event_json FROM solver_job_events WHERE job_id=? AND sequence=1",
+                (self.job_id,),
+            ).fetchone()
+        self.assertIsNotNone(stored)
+        public = self.coordinator.get(self.job_id, self.owner_id)
+        self.assertEqual(public["events"], [])
+        self.assertEqual(public["event_cursor"], 1)
+
     def test_additive_schema_migration(self) -> None:
         with self.coordinator._connect() as db:
             for field in ("claimed_at", "staged_at", "running_at", "first_activity_at", "flag_at", "writeup_at"):
