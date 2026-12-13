@@ -21,6 +21,7 @@ from ctf_agent.solver_exchange import SCHEMA, ExchangeError, SolverExchangeCoord
 from ctf_agent.solver_service import SolveInput  # noqa: E402
 from ctf_agent.solver_worker import JobManifest  # noqa: E402
 from ctf_agent.solver_retry import encode_checkpoint, merge_continuation  # noqa: E402
+from ctf_agent.agent_workspace import prepare_agent_workspace  # noqa: E402
 
 
 class WebEntryVariantTests(unittest.TestCase):
@@ -91,8 +92,10 @@ class WebEntryVariantTests(unittest.TestCase):
         )
 
     def stage(self, job: dict) -> dict:
-        with closing(connect(self.settings)) as db:
-            row = dict(db.execute("SELECT * FROM solver_jobs WHERE id=?", (job["id"],)).fetchone())
+        row = self.coordinator._claim_next("fixture-worker")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["id"], job["id"])
+        self.assertEqual(row["web_entry"], job["web_entry"])
         auth = Path(self.temp.name) / "auth.json"
         auth.write_bytes(b"{}")
         auth.chmod(0o600)
@@ -114,6 +117,22 @@ class WebEntryVariantTests(unittest.TestCase):
         active = self.coordinator.exchange / "active"
         return json.loads((active / "manifest.json").read_text(encoding="utf-8"))
 
+    def assert_staged_prompt(self, job: dict, manifest_json: dict) -> None:
+        active = self.coordinator.exchange / "active"
+        manifest = JobManifest.load(active)
+        self.assertEqual(manifest_json.get("web_entry", "full"), job["web_entry"])
+        self.assertEqual(manifest.web_entry, job["web_entry"])
+        prepared = prepare_agent_workspace(
+            Path(self.temp.name) / ("prepared-" + uuid.uuid4().hex), active / "challenge",
+            challenge_name=manifest.challenge_name, challenge_text=manifest.challenge_text,
+            category=manifest.category, remote=manifest.remote,
+            remote_mode=manifest.remote_mode, remote_access=manifest.network_enabled,
+            web_entry=manifest.web_entry,
+        )
+        asset_name = "skill_web_quick.md" if job["web_entry"] == "quick" else "skill_web.md"
+        expected = (ROOT / "ctf_agent" / "agent_assets" / "prompts" / asset_name).read_text(encoding="utf-8")
+        self.assertEqual((prepared.skills / "web.md").read_text(encoding="utf-8"), expected.rstrip("\n") + "\n")
+
     def test_default_and_explicit_variant_are_persisted_and_public(self) -> None:
         self.assertIsNone(SolveInput().web_entry)
         self.assertEqual(SolveInput(web_entry="quick").web_entry, "quick")
@@ -134,97 +153,198 @@ class WebEntryVariantTests(unittest.TestCase):
         with closing(connect(self.settings)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM solver_jobs").fetchone()[0], 0)
 
+    def test_quick_is_scoped_to_web_solves(self) -> None:
+        for category in ("pwn", "crypto"):
+            challenge = self.challenge()
+            with closing(connect(self.settings)) as db, db:
+                db.execute("UPDATE challenges SET category=? WHERE id=?", (category, challenge))
+            with self.subTest(category=category), self.assertRaises(ExchangeError) as caught:
+                self.enqueue(challenge, web_entry="quick")
+            self.assertEqual(caught.exception.code, "invalid_web_entry")
+        with self.assertRaises(ExchangeError) as caught:
+            self.enqueue(self.challenge(), web_entry="quick", job_mode="writeup_refine")
+        self.assertEqual(caught.exception.code, "invalid_web_entry")
+        with closing(connect(self.settings)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM solver_jobs").fetchone()[0], 0)
+
+    def test_missing_stateful_source_cannot_attach_quick(self) -> None:
+        for requested in (None, "quick"):
+            with self.subTest(requested=requested):
+                challenge = self.challenge()
+                source = self.enqueue(challenge, web_entry="quick")
+                with closing(connect(self.settings)) as db, db:
+                    source_row = db.execute(
+                        "SELECT challenge_input_sha256,challenge_base_sha256 FROM solver_jobs WHERE id=?",
+                        (source["id"],),
+                    ).fetchone()
+                    db.execute("UPDATE solver_jobs SET status='refused',released_ingested=1 WHERE id=?", (source["id"],))
+                    db.execute("UPDATE challenges SET status='failed' WHERE id=?", (challenge,))
+                    db.execute(
+                        """INSERT INTO solver_retry_checkpoints
+                           (challenge_id,workspace_id,owner_user_id,checkpoint_json,input_sha256,
+                            base_input_sha256,source_remote_mode,source_job_id,created_at,updated_at)
+                           VALUES(?,?,?,?,?,?,?,?,1,1)""",
+                        (challenge, self.workspace, self.owner,
+                         encode_checkpoint(merge_continuation(None, "Observed.", "turn_limit")),
+                         source_row["challenge_input_sha256"], source_row["challenge_base_sha256"],
+                         "none", uuid.uuid4().hex),
+                    )
+                if requested == "quick":
+                    with self.assertRaises(ExchangeError) as caught:
+                        self.enqueue(challenge, web_entry=requested)
+                    self.assertEqual(caught.exception.code, "web_entry_mismatch")
+                else:
+                    resumed = self.enqueue(challenge)
+                    self.assertEqual((resumed["continuation_mode"], resumed["web_entry"]),
+                                     ("checkpoint", "full"))
+
     def test_staged_manifest_and_worker_keep_quick_selection(self) -> None:
         job = self.enqueue(self.challenge(), web_entry="quick")
         manifest_json = self.stage(job)
         self.assertEqual(manifest_json["web_entry"], "quick")
         self.assertEqual(JobManifest.load(self.coordinator.exchange / "active").web_entry, "quick")
+        self.assert_staged_prompt(job, manifest_json)
 
     def test_default_manifest_preserves_original_wire_keys(self) -> None:
         job = self.enqueue(self.challenge())
         manifest_json = self.stage(job)
         self.assertNotIn("web_entry", manifest_json)
         self.assertEqual(JobManifest.load(self.coordinator.exchange / "active").web_entry, "full")
+        self.assert_staged_prompt(job, manifest_json)
 
-    def test_quick_variant_is_preserved_across_stateful_continuations(self) -> None:
-        for mode in ("checkpoint", "workspace", "session", "followup", "ultra"):
-            for requested in (None, "quick", "full"):
-                with self.subTest(mode=mode, requested=requested):
-                    challenge = self.challenge()
-                    source = self.enqueue(
-                        challenge, web_entry="quick",
-                        ultra_escalation_mode="ask" if mode == "ultra" else "off",
-                        configuration_override=(
-                            ModelConfiguration("codex", "gpt-6-sol", "xhigh")
-                            if mode == "ultra" else ModelConfiguration("codex", "gpt-6-sol", "medium")
-                        ),
+    def assert_stateful_prompt(self, mode: str) -> None:
+        resumed = self._check_stateful_case("quick", mode, None, "full")
+        self.assertIsNotNone(resumed)
+        self.assert_staged_prompt(resumed, self.stage(resumed))
+
+    def test_checkpoint_prompt_matches_recorded_variant(self) -> None:
+        self.assert_stateful_prompt("checkpoint")
+
+    def test_workspace_prompt_matches_recorded_variant(self) -> None:
+        self.assert_stateful_prompt("workspace")
+
+    def test_session_prompt_matches_recorded_variant(self) -> None:
+        self.assert_stateful_prompt("session")
+
+    def test_followup_prompt_matches_recorded_variant(self) -> None:
+        self.assert_stateful_prompt("followup")
+
+    def test_ultra_prompt_matches_recorded_variant(self) -> None:
+        self.assert_stateful_prompt("ultra")
+
+    def test_web_variant_is_preserved_across_stateful_continuations(self) -> None:
+        for source_variant in ("quick", "full"):
+            opposite = "full" if source_variant == "quick" else "quick"
+            for mode in ("checkpoint", "workspace", "session", "followup", "ultra"):
+                for requested in (None, source_variant, opposite):
+                    with self.subTest(source_variant=source_variant, mode=mode, requested=requested):
+                        self._check_stateful_case(source_variant, mode, requested, opposite)
+
+    def _check_stateful_case(self, source_variant: str, mode: str,
+                             requested: str | None, opposite: str) -> dict | None:
+        challenge = self.challenge()
+        source = self.enqueue(
+            challenge, web_entry=source_variant,
+            ultra_escalation_mode="ask" if mode == "ultra" else "off",
+            configuration_override=(
+                ModelConfiguration("codex", "gpt-6-sol", "xhigh")
+                if mode == "ultra" else ModelConfiguration("codex", "gpt-6-sol", "medium")
+            ),
+        )
+        with closing(connect(self.settings)) as db, db:
+            source_row = db.execute(
+                "SELECT challenge_input_sha256,challenge_base_sha256 FROM solver_jobs WHERE id=?",
+                (source["id"],),
+            ).fetchone()
+            if mode == "followup":
+                db.execute(
+                "UPDATE solver_jobs SET status='refused',released_ingested=1,private_notes='Observed.' WHERE id=?",
+                    (source["id"],),
+                )
+                db.execute(
+                "UPDATE challenges SET status='failed' WHERE id=?",
+                    (challenge,),
+                )
+            else:
+                status = "needs_input" if mode == "ultra" else "refused"
+                code = "ultra_escalation_requested" if mode == "ultra" else "flag_not_submitted"
+                db.execute(
+                    "UPDATE solver_jobs SET status=?,released_ingested=1,error_json=? WHERE id=?",
+                    (status, json.dumps({"code": code}), source["id"]),
+                )
+                db.execute("UPDATE challenges SET status='failed' WHERE id=?", (challenge,))
+                checkpoint = encode_checkpoint(merge_continuation(
+                    None, "Observed one control request.",
+                    "ultra_escalation" if mode == "ultra" else "turn_limit",
+                ))
+                db.execute(
+                    """INSERT INTO solver_retry_checkpoints
+                       (challenge_id,workspace_id,owner_user_id,checkpoint_json,input_sha256,
+                        base_input_sha256,source_remote_mode,source_job_id,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,1,1)""",
+                    (challenge, self.workspace, self.owner, checkpoint,
+                     source_row["challenge_input_sha256"], source_row["challenge_base_sha256"],
+                     "none", source["id"]),
+                )
+                if mode in {"workspace", "session"}:
+                    db.execute(
+                        """INSERT INTO solver_continuations
+                           (challenge_id,workspace_id,owner_user_id,source_job_id,
+                            input_sha256,archive_sha256,archive_size,session_id,created_at)
+                           VALUES(?,?,?,?,?,?,?,?,1)""",
+                        (challenge, self.workspace, self.owner, source["id"],
+                         source_row["challenge_input_sha256"], "a" * 64, 1,
+                         uuid.uuid4().hex if mode == "session" else ""),
                     )
-                    with closing(connect(self.settings)) as db, db:
-                        source_row = db.execute(
-                            "SELECT challenge_input_sha256,challenge_base_sha256 FROM solver_jobs WHERE id=?",
-                            (source["id"],),
-                        ).fetchone()
-                        if mode == "followup":
-                            db.execute(
-                                "UPDATE solver_jobs SET status='completed',released_ingested=1,private_notes='Observed.' WHERE id=?",
-                                (source["id"],),
-                            )
-                            db.execute(
-                                "UPDATE challenges SET status='solved',completion_source='agent',flag='CTF{test}' WHERE id=?",
-                                (challenge,),
-                            )
-                        else:
-                            status = "needs_input" if mode == "ultra" else "refused"
-                            code = "ultra_escalation_requested" if mode == "ultra" else "flag_not_submitted"
-                            db.execute(
-                                "UPDATE solver_jobs SET status=?,released_ingested=1,error_json=? WHERE id=?",
-                                (status, json.dumps({"code": code}), source["id"]),
-                            )
-                            db.execute("UPDATE challenges SET status='failed' WHERE id=?", (challenge,))
-                            checkpoint = encode_checkpoint(merge_continuation(
-                                None, "Observed one control request.",
-                                "ultra_escalation" if mode == "ultra" else "turn_limit",
-                            ))
-                            db.execute(
-                                """INSERT INTO solver_retry_checkpoints
-                                   (challenge_id,workspace_id,owner_user_id,checkpoint_json,input_sha256,
-                                    base_input_sha256,source_remote_mode,source_job_id,created_at,updated_at)
-                                   VALUES(?,?,?,?,?,?,?,?,1,1)""",
-                                (challenge, self.workspace, self.owner, checkpoint,
-                                 source_row["challenge_input_sha256"], source_row["challenge_base_sha256"],
-                                 "none", source["id"]),
-                            )
-                            if mode in {"workspace", "session"}:
-                                db.execute(
-                                    """INSERT INTO solver_continuations
-                                       (challenge_id,workspace_id,owner_user_id,source_job_id,
-                                        input_sha256,archive_sha256,archive_size,session_id,created_at)
-                                       VALUES(?,?,?,?,?,?,?,?,1)""",
-                                    (challenge, self.workspace, self.owner, source["id"],
-                                     source_row["challenge_input_sha256"], "a" * 64, 1,
-                                     uuid.uuid4().hex if mode == "session" else ""),
-                                )
-                    kwargs: dict[str, object] = {"web_entry": requested}
-                    if mode == "followup":
-                        kwargs.update(followup_source_job_id=source["id"], followup_prompt="Explain the result")
-                    if mode == "ultra":
-                        kwargs.update(
-                            ultra_source_job_id=source["id"],
-                            configuration_override=ModelConfiguration("codex", "gpt-6-sol", "ultra"),
-                        )
-                    with closing(connect(self.settings)) as db:
-                        before = db.execute("SELECT COUNT(*) FROM solver_jobs").fetchone()[0]
-                    if requested == "full":
-                        with self.assertRaises(ExchangeError) as caught:
-                            self.enqueue(challenge, **kwargs)
-                        self.assertEqual(caught.exception.code, "web_entry_mismatch")
-                        with closing(connect(self.settings)) as db:
-                            self.assertEqual(db.execute("SELECT COUNT(*) FROM solver_jobs").fetchone()[0], before)
-                    else:
-                        resumed = self.enqueue(challenge, **kwargs)
-                        self.assertEqual(resumed["web_entry"], "quick")
-                        if mode in {"checkpoint", "workspace", "session"}:
-                            self.assertEqual(resumed["continuation_mode"], mode)
+        kwargs: dict[str, object] = {"web_entry": requested}
+        if mode == "followup":
+            kwargs.update(followup_source_job_id=source["id"], followup_prompt="Explain the result")
+        if mode == "ultra":
+            kwargs.update(
+                ultra_source_job_id=source["id"],
+                configuration_override=ModelConfiguration("codex", "gpt-6-sol", "ultra"),
+            )
+        with closing(connect(self.settings)) as db:
+            before = db.execute("SELECT COUNT(*) FROM solver_jobs").fetchone()[0]
+            status_before = db.execute(
+                "SELECT status FROM challenges WHERE id=?", (challenge,)
+            ).fetchone()[0]
+            checkpoint_before = db.execute(
+                "SELECT checkpoint_json,source_job_id FROM solver_retry_checkpoints WHERE challenge_id=?",
+                (challenge,),
+            ).fetchone()
+            continuation_before = db.execute(
+                "SELECT source_job_id,session_id FROM solver_continuations WHERE challenge_id=?",
+                (challenge,),
+            ).fetchone()
+        if requested == opposite:
+            with self.assertRaises(ExchangeError) as caught:
+                self.enqueue(challenge, **kwargs)
+            self.assertEqual(caught.exception.code, "web_entry_mismatch")
+            with closing(connect(self.settings)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM solver_jobs").fetchone()[0], before)
+                self.assertEqual(db.execute(
+                    "SELECT status FROM challenges WHERE id=?", (challenge,)
+                ).fetchone()[0], status_before)
+                checkpoint_after = db.execute(
+                    "SELECT checkpoint_json,source_job_id FROM solver_retry_checkpoints WHERE challenge_id=?",
+                    (challenge,),
+                ).fetchone()
+                continuation_after = db.execute(
+                    "SELECT source_job_id,session_id FROM solver_continuations WHERE challenge_id=?",
+                    (challenge,),
+                ).fetchone()
+                self.assertEqual(tuple(checkpoint_after) if checkpoint_after else None,
+                                 tuple(checkpoint_before) if checkpoint_before else None)
+                self.assertEqual(tuple(continuation_after) if continuation_after else None,
+                                 tuple(continuation_before) if continuation_before else None)
+        else:
+            resumed = self.enqueue(challenge, **kwargs)
+            self.assertEqual(resumed["web_entry"], source_variant)
+            if mode in {"checkpoint", "workspace", "session"}:
+                self.assertEqual(resumed["continuation_mode"], mode)
+            return resumed
+        return None
 
     def test_changed_input_starts_fresh_with_full_default(self) -> None:
         challenge = self.challenge()

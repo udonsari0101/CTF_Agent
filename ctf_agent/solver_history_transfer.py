@@ -308,6 +308,8 @@ def import_history(db: sqlite3.Connection, bundle: zipfile.ZipFile,
     columns = {row[1] for row in db.execute("PRAGMA table_info(solver_jobs)")}
     if "imported_historical" not in columns:
         raise HistoryError("Solver history support is not initialized on this installation.")
+    if "web_entry" not in columns and any(row["web_entry"] == "quick" for row in rows):
+        raise HistoryError("This installation must be updated before importing quick web solver history.")
     for original in rows:
         data = dict(original)
         old_id = data["id"]

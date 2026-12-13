@@ -108,12 +108,22 @@ class ToolPlaybookContract(unittest.TestCase):
             for text in (manual, short):
                 for target in re.findall(r"\.\./\.\./skills/([A-Za-z_]+\.md)", text):
                     self.assertTrue((quick.skills / target).is_file(), target)
-            headings = re.findall(r"`(## [^`]+)`", short)
-            self.assertGreaterEqual(len(headings), 7)
-            available = set((quick.skills / "web_full.md").read_text(encoding="utf-8").splitlines())
-            available.update((quick.skills / "web_reference.md").read_text(encoding="utf-8").splitlines())
-            for heading in headings:
-                self.assertIn(heading, available)
+            heading_count = 0
+            for row in short.splitlines():
+                if not row.startswith("|"):
+                    continue
+                named_file = None
+                for item in re.findall(
+                    r"`(\.\./\.\./skills/(?:web_full|web_reference)\.md|## [^`]+)`", row
+                ):
+                    if item.startswith("../../skills/"):
+                        named_file = item.removeprefix("../../skills/")
+                    else:
+                        self.assertIsNotNone(named_file, row)
+                        target_lines = (quick.skills / named_file).read_text(encoding="utf-8").splitlines()
+                        self.assertIn(item, target_lines, (named_file, item))
+                        heading_count += 1
+            self.assertGreaterEqual(heading_count, 7)
 
     def test_default_pwn_manual_keeps_parent_content(self) -> None:
         from ctf_agent.agent_workspace import prepare_agent_workspace

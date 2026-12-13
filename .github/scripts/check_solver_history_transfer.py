@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sqlite3
 import shutil
 import sys
 import tempfile
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from ctf_agent.db import Settings, connect, initialize
 from ctf_agent.solver_exchange import SCHEMA, SolverExchangeCoordinator
+from ctf_agent.solver_history_transfer import HistoryError, import_history
 from ctf_agent.storage_layout import StorageLayout
 from ctf_agent.workspace_transfer import (
     TransferError, export_challenge, export_workspace, import_challenge,
@@ -115,6 +117,18 @@ def main():
             assert {row["id"]: row.get("web_entry") for row in exported_jobs} == {
                 job: "quick", followup_job: None,
             }
+            old_destination = sqlite3.connect(":memory:")
+            try:
+                old_destination.execute("CREATE TABLE solver_jobs(imported_historical INTEGER)")
+                descriptor = json.loads(bundle.read("manifest.json"))["solver_history"]
+                try:
+                    import_history(old_destination, bundle, descriptor, owner, ws, {ch: uid()})
+                    raise AssertionError("quick history was silently relabeled on an old destination")
+                except HistoryError as exc:
+                    assert "must be updated" in str(exc)
+                assert old_destination.execute("SELECT COUNT(*) FROM solver_jobs").fetchone()[0] == 0
+            finally:
+                old_destination.close()
         upload_id = uid()
         imported = import_workspace(settings, layout, owner, whole, source_upload_id=upload_id)
         assert imported == import_workspace(settings, layout, owner, whole, source_upload_id=upload_id)

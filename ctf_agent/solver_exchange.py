@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from .remote_relay import RemoteAccessError, parse_connection_info
+from .agent_workspace import normalize_categories
 from .solver_continuation import ContinuationInvalid, stage_workspace_only
 from .solver import ModelConfiguration, SelectedAccount, normalize_provider_diagnostic, normalize_rate_limit_context
 from .solver_worker import (
@@ -1216,6 +1217,8 @@ class SolverExchangeCoordinator:
             raise ExchangeError("invalid_writeup_locale", "지원하지 않는 write-up 언어입니다.", category="output")
         if web_entry is not None and (type(web_entry) is not str or web_entry not in {"full", "quick"}):
             raise ExchangeError("invalid_web_entry", "Unsupported web entry variant.", category="input")
+        if web_entry == "quick" and job_mode != "solve":
+            raise ExchangeError("invalid_web_entry", "Quick web entry is only available for solve jobs.", category="input")
         if type(confirm_no_remote) is not bool or (confirm_no_remote and job_mode != "solve"):
             raise ExchangeError("invalid_remote_confirmation", "원격 정보 없음 확인 요청을 확인할 수 없습니다.", category="input")
         instruction = normalize_writeup_refinement_instruction(writeup_instruction)
@@ -1312,7 +1315,7 @@ class SolverExchangeCoordinator:
                         db.commit()
                         return self.get(existing_ultra["id"], owner_user_id)
                 challenge = db.execute(
-                    """SELECT c.status,c.remote_mode,c.description,c.flag,c.completion_source,w.owner_user_id
+                    """SELECT c.status,c.category,c.remote_mode,c.description,c.flag,c.completion_source,w.owner_user_id
                               FROM challenges c
                        JOIN workspaces w ON w.id=c.workspace_id
                        JOIN users u ON u.id=w.owner_user_id
@@ -1322,6 +1325,10 @@ class SolverExchangeCoordinator:
                 ).fetchone()
                 if not challenge:
                     raise ExchangeError("challenge_not_found", "문제를 찾을 수 없습니다.")
+                if web_entry == "quick":
+                    categories = normalize_categories(challenge["category"] or "")
+                    if categories != ("unknown",) and "web" not in categories:
+                        raise ExchangeError("invalid_web_entry", "Quick web entry requires a web challenge.", category="input")
                 if job_mode == "solve" and followup_source_job_id is None and challenge["status"] == "solved":
                     raise ExchangeError("challenge_completed", "완료를 취소한 뒤 다시 풀이를 시작해 주세요.")
                 followup_source = None
@@ -1886,9 +1893,16 @@ class SolverExchangeCoordinator:
                     followup_source_job_id or ultra_source_job_id
                     or continuation_mode != "fresh"
                 )
-                inherited_web_entry = (
-                    variant_source["web_entry"] if variant_source and stateful_variant else None
-                )
+                inherited_web_entry = variant_source["web_entry"] if variant_source and stateful_variant else None
+                if stateful_variant and inherited_web_entry is None:
+                    # A missing continuation source cannot establish the quick arm.
+                    if web_entry == "quick":
+                        raise ExchangeError(
+                            "web_entry_mismatch",
+                            "The source web entry variant is unavailable.",
+                            category="input",
+                        )
+                    inherited_web_entry = "full"
                 if (
                     inherited_web_entry is not None
                     and web_entry is not None
