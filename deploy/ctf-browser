@@ -273,6 +273,23 @@ def _lock_session(runtime: Path) -> int | None:
     return descriptor
 
 
+def _invalidate_session_storage(runtime: Path) -> None:
+    """A normal named-profile call cannot revive an old optional snapshot."""
+
+    path = runtime / "session-storage.json"
+    try:
+        existing = path.lstat()
+    except OSError:
+        return
+    if (not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1
+            or (os.name == "posix" and existing.st_uid != os.geteuid())):
+        return
+    try:
+        path.unlink()  # A swapped link itself is removed, not its target.
+    except OSError:
+        pass
+
+
 def run(arguments: list[str]) -> int:
     if arguments == ["--help"]:
         print("usage: ctf-browser [--session NAME] [CHROMIUM_OPTION ...] [URL]")
@@ -295,6 +312,7 @@ def run(arguments: list[str]) -> int:
         else:
             runtime = _persistent_runtime(workdir, session)
             session_lock = _lock_session(runtime)
+            _invalidate_session_storage(runtime)
         command = browser_command(chromium_arguments, runtime)
     except (OSError, ValueError) as error:
         if session_lock is not None:

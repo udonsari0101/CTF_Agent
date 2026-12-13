@@ -1,0 +1,240 @@
+"""Exercise opt-in sessionStorage snapshots with a real local browser."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+from functools import lru_cache
+import http.server
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from playwright.sync_api import Error as PlaywrightError, Page, sync_playwright
+
+
+SOURCE = Path(__file__).resolve().parents[2] / "deploy" / "ctf-browser-act"
+LOADER = SourceFileLoader("ctf_browser_session_storage_check", str(SOURCE))
+SPEC = spec_from_loader(LOADER.name, LOADER)
+assert SPEC is not None
+browser = module_from_spec(SPEC)
+LOADER.exec_module(browser)
+
+
+@lru_cache(maxsize=1)
+def _chrome() -> Path | None:
+    candidates = [
+        Path("/usr/bin/chromium"),
+        Path("/usr/bin/chromium-browser"),
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    ]
+    installed = next((path for path in candidates if path.is_file()), None)
+    if installed is not None:
+        return installed
+    with sync_playwright() as playwright:
+        downloaded = Path(playwright.chromium.executable_path)
+    return downloaded if downloaded.is_file() else None
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    seen: list[str] = []
+
+    def do_GET(self) -> None:
+        self.seen.append(self.path)
+        body = (b'<script>sessionStorage.setItem("tok","STORAGE_SECRET_1213");'
+                b'window.__mem=1;</script>set') if self.path == "/set" else b"show"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+@unittest.skipUnless(_chrome() is not None, "requires local Chrome/Chromium")
+class BrowserSessionStorageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="ctf-browser-storage-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.workdir = self.root / "ctf-job-storage" / "competition" / "challenge" / "codex-workdir"
+        self.workdir.mkdir(parents=True)
+        (self.workdir / "tmp").mkdir()
+        self.server_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        Handler.seen = []
+        self.threads = [
+            threading.Thread(target=server.serve_forever, daemon=True)
+            for server in (self.server_a, self.server_b)
+        ]
+        for thread in self.threads:
+            thread.start()
+        self.addCleanup(self._stop_servers)
+        self.a = f"http://127.0.0.1:{self.server_a.server_port}"
+        self.b = f"http://127.0.0.1:{self.server_b.server_port}"
+        self.guard = browser._load_browser_guard()
+        self.guard.CHROMIUM = str(_chrome())
+        self.guard.job_workdir = lambda _cwd: self.workdir
+        original_environment = self.guard.browser_environment
+        self.guard.browser_environment = lambda runtime: {
+            **os.environ, **original_environment(runtime),
+        }
+
+    def _stop_servers(self) -> None:
+        for server in (self.server_a, self.server_b):
+            server.shutdown()
+            server.server_close()
+        for thread in self.threads:
+            thread.join(timeout=5)
+
+    def run_browser(self, session: str, url: str, *, keep: bool,
+                    steps: list[dict] | None = None, expected_status: int = 0):
+        args = ["--session", session, "--timeout=10000", "--output=tmp/result.json"]
+        if keep:
+            args.append("--keep-session-storage")
+        if steps:
+            path = self.workdir / "steps.json"
+            path.write_text(json.dumps(steps), encoding="utf-8")
+            args.extend(["--steps", str(path)])
+        args.append(url)
+        stdout, stderr = StringIO(), StringIO()
+        prior = Path.cwd()
+        try:
+            os.chdir(self.workdir)
+            with patch.object(browser, "_load_browser_guard", return_value=self.guard), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                status = browser.main(args)
+        finally:
+            os.chdir(prior)
+        self.assertEqual(status, expected_status, stderr.getvalue())
+        output = stdout.getvalue()
+        self.assertNotIn("STORAGE_SECRET_1213", output)
+        self.assertNotIn("STORAGE_SECRET_1213", stderr.getvalue())
+        saved = (self.workdir / "tmp" / "result.json").read_text(encoding="utf-8")
+        self.assertNotIn("STORAGE_SECRET_1213", saved)
+        self.assertEqual(json.loads(saved), json.loads(output))
+        return json.loads(output)
+
+    def test_two_calls_are_opt_in_and_isolated_by_origin_and_name(self) -> None:
+        check = [{"action": "evaluate", "expression":
+                  "sessionStorage.getItem('tok') === 'STORAGE_SECRET_1213'"}]
+        self.run_browser("ordinary", self.a + "/set", keep=False)
+        ordinary = self.run_browser("ordinary", self.a + "/show", keep=False, steps=check)
+        self.assertIs(ordinary["actions"][-1]["result"], False)
+
+        first = self.run_browser("kept", self.a + "/set", keep=True)
+        self.assertIsNone(first["session_state"]["restored_origin"])
+        second = self.run_browser("kept", self.a + "/show", keep=True,
+                                  steps=check + [{"action": "evaluate", "expression":
+                                                  "typeof window.__mem"}])
+        self.assertIs(second["actions"][-2]["result"], True)
+        self.assertEqual(second["actions"][-1]["result"], "undefined")
+        self.assertEqual(second["session_state"]["restored_origin"], self.a)
+
+        other_origin = self.run_browser("kept", self.b + "/show", keep=True, steps=check)
+        self.assertIs(other_origin["actions"][-1]["result"], False)
+        other_session = self.run_browser("different", self.a + "/show", keep=True, steps=check)
+        self.assertIs(other_session["actions"][-1]["result"], False)
+        self.assertEqual(Handler.seen.count("/set"), 2)
+        self.assertEqual(Handler.seen.count("/show"), 4)
+
+        state = self.guard._persistent_runtime(self.workdir, "kept") / "session-storage.json"
+        self.assertTrue(state.is_file())
+        self.assertLessEqual(state.stat().st_size, browser.MAX_SESSION_STORAGE_FILE_BYTES)
+        if os.name == "posix":
+            self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+
+    def test_corrupt_state_never_restores(self) -> None:
+        self.run_browser("corrupt", self.a + "/set", keep=True)
+        state = self.guard._persistent_runtime(self.workdir, "corrupt") / "session-storage.json"
+        state.write_text("broken", encoding="utf-8")
+        check = [{"action": "evaluate", "expression":
+                  "sessionStorage.getItem('tok') === 'STORAGE_SECRET_1213'"}]
+        result = self.run_browser("corrupt", self.a + "/show", keep=True, steps=check)
+        self.assertIs(result["actions"][-1]["result"], False)
+        self.assertEqual(result["session_state"]["skipped"], "corrupt_state")
+
+    def test_linked_state_never_restores_or_gets_replaced(self) -> None:
+        state = self.guard._persistent_runtime(self.workdir, "linked") / "session-storage.json"
+        outside = self.root / "outside.json"
+        outside.write_text(json.dumps({"version": 1, "origins": {
+            self.a: {"tok": "STORAGE_SECRET_1213"},
+        }}), encoding="utf-8")
+        try:
+            state.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation is unavailable")
+        check = [{"action": "evaluate", "expression":
+                  "sessionStorage.getItem('tok') === 'STORAGE_SECRET_1213'"}]
+        result = self.run_browser("linked", self.a + "/show", keep=True, steps=check)
+        self.assertIs(result["actions"][-1]["result"], False)
+        self.assertEqual(result["session_state"]["skipped"], "unsafe_state")
+        self.assertTrue(state.is_symlink())
+
+    def test_state_schema_rejects_excess_data_and_non_http_origin(self) -> None:
+        good = {"version": 1, "origins": {self.a: {"k": "v"}}}
+        self.assertEqual(browser._valid_session_storage(good), good["origins"])
+        self.assertIsNone(browser._valid_session_storage({
+            "version": 1, "origins": {self.a: {"k": "x" * browser.MAX_SESSION_STORAGE_ORIGIN_BYTES}},
+        }))
+        self.assertIsNone(browser._valid_session_storage({
+            "version": 1, "origins": {"file:///tmp/example": {"k": "v"}},
+        }))
+
+    def test_failed_step_still_saves_without_exposing_values(self) -> None:
+        partial = self.run_browser(
+            "failed-step", self.a + "/set", keep=True,
+            steps=[{"action": "unsupported"}], expected_status=2,
+        )
+        self.assertEqual(partial["actions"][-1]["error"], "invalid_action")
+        check = [{"action": "evaluate", "expression":
+                  "sessionStorage.getItem('tok') === 'STORAGE_SECRET_1213'"}]
+        resumed = self.run_browser("failed-step", self.a + "/show", keep=True, steps=check)
+        self.assertIs(resumed["actions"][-1]["result"], True)
+
+    def test_non_keep_named_call_invalidates_stale_snapshot(self) -> None:
+        check = [{"action": "evaluate", "expression":
+                  "sessionStorage.getItem('tok') === 'STORAGE_SECRET_1213'"}]
+        self.run_browser("fresh-control", self.a + "/set", keep=True)
+        fresh = self.run_browser("fresh-control", self.a + "/show", keep=False, steps=check)
+        self.assertIs(fresh["actions"][-1]["result"], False)
+        later = self.run_browser("fresh-control", self.a + "/show", keep=True, steps=check)
+        self.assertIs(later["actions"][-1]["result"], False)
+        self.assertIsNone(later["session_state"]["restored_origin"])
+
+    def test_option_requires_named_session(self) -> None:
+        output, error = StringIO(), StringIO()
+        prior = Path.cwd()
+        try:
+            os.chdir(self.workdir)
+            with patch.object(browser, "_load_browser_guard", return_value=self.guard), \
+                    redirect_stdout(output), redirect_stderr(error):
+                status = browser.main(["--keep-session-storage", self.a + "/show"])
+        finally:
+            os.chdir(prior)
+        self.assertEqual(status, 2)
+        self.assertIn("requires --session", error.getvalue())
+        self.assertEqual(output.getvalue(), "")
+
+    def test_restore_error_does_not_print_browser_exception_or_value(self) -> None:
+        self.run_browser("restore-error", self.a + "/set", keep=True)
+        with patch.object(Page, "add_init_script", side_effect=PlaywrightError(
+            "script contains STORAGE_SECRET_1213"
+        )):
+            result = self.run_browser("restore-error", self.a + "/show", keep=True)
+        self.assertEqual(result["session_state"]["skipped"], "restore_failed")
+        self.assertIsNone(result["session_state"]["restored_origin"])
+
+
+if __name__ == "__main__":
+    unittest.main()
