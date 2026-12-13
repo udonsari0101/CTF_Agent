@@ -46,6 +46,17 @@ class PopupHandler(http.server.BaseHTTPRequestHandler):
 
 
 class BrowserPopupTests(unittest.TestCase):
+    def test_wait_requires_integer_milliseconds_not_boolean(self):
+        seen = []
+        page = SimpleNamespace(wait_for_timeout=seen.append)
+        for value in (False, True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "wait requires milliseconds"):
+                browser._execute(page, {"action": "wait", "milliseconds": value}, ROOT, 1000)
+        self.assertEqual(seen, [])
+        browser._execute(page, {"action": "wait", "milliseconds": 0}, ROOT, 1000)
+        browser._execute(page, {"action": "wait", "milliseconds": 10}, ROOT, 1000)
+        self.assertEqual(seen, [0, 10])
+
     def test_live_page_respects_explicit_selection_and_recent_popup(self):
         class Page:
             def __init__(self, closed=False):

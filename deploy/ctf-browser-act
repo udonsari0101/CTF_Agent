@@ -280,7 +280,8 @@ def _execute(page, step: dict, job_root: Path, timeout: int) -> object:
         page.locator(_required(step, "selector")).wait_for(timeout=timeout)
     elif action == "wait":
         milliseconds = step.get("milliseconds", step.get("ms"))
-        if not isinstance(milliseconds, int) or not 0 <= milliseconds <= MAX_WAIT_MS:
+        if (isinstance(milliseconds, bool) or not isinstance(milliseconds, int)
+                or not 0 <= milliseconds <= MAX_WAIT_MS):
             raise ValueError(f"wait requires milliseconds (or ms) from 0-{MAX_WAIT_MS}")
         page.wait_for_timeout(milliseconds)
     elif action == "evaluate":
