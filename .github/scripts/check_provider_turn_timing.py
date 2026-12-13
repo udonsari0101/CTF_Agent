@@ -56,6 +56,7 @@ class ProviderTimingTests(unittest.TestCase):
         self.assertEqual(snapshot["max_provider_gap_ms"], 7_000)
         self.assertEqual(snapshot["unattributed_ms"], 0)
         self.assertEqual(snapshot["event_count"], 3)
+        self.assertEqual(snapshot["provider_events_during_tool"], 0)
         self.assertEqual(snapshot["retry_count"], 1)
         self.assertTrue(snapshot["timing_complete"])
         self.assertNotIn(private_content, repr(snapshot))
@@ -91,6 +92,55 @@ class ProviderTimingTests(unittest.TestCase):
         self.assertEqual(result["unattributed_ms"], 8_000)
         self.assertEqual(result["unpaired_tool_count"], 1)
         self.assertFalse(result["timing_complete"])
+
+    def test_provider_events_during_tool_record_overlap_without_rebucketing(self) -> None:
+        clock = Clock()
+        ledger = ProviderTurnTiming(clock)
+        clock.at(1)
+        ledger.provider_event()
+        clock.at(2)
+        ledger.tool_started("listener")
+        clock.at(3)
+        ledger.provider_event()
+        clock.at(4)
+        ledger.tool_started("poll")
+        clock.at(5)
+        ledger.provider_event()
+        clock.at(6)
+        ledger.tool_completed("poll")
+        clock.at(7)
+        ledger.provider_event()
+        clock.at(8)
+        ledger.tool_completed("listener")
+        clock.at(9)
+        ledger.provider_event()
+        result = ledger.finish("completed")
+        self.assertEqual(result["provider_events_during_tool"], 3)
+        self.assertEqual(result["event_count"], 5)
+        self.assertEqual(result["tool_ms"], 6_000)
+        self.assertEqual(result["provider_gap_ms"], 2_000)
+        self.assertEqual(result["unattributed_ms"], 0)
+        self.assertTrue(result["timing_complete"])
+
+        # A still-active tool does not change the existing completion rule.
+        clock = Clock()
+        ledger = ProviderTurnTiming(clock)
+        ledger.tool_started("listener")
+        clock.at(1)
+        ledger.provider_event()
+        self.assertEqual(ledger.finish("cancelled")["provider_events_during_tool"], 1)
+
+    def test_provider_overlap_counter_is_capped(self) -> None:
+        clock = Clock()
+        ledger = ProviderTurnTiming(clock)
+        ledger.tool_started("listener")
+        ledger.event_count = 2**31 - 2
+        ledger.provider_events_during_tool = 2**31 - 2
+        ledger.provider_event()
+        ledger.provider_event()
+        result = ledger.finish("completed")
+        self.assertEqual(result["event_count"], 2**31 - 1)
+        self.assertEqual(result["provider_events_during_tool"], 2**31 - 1)
 
     def test_no_event_and_rollback_clock_are_bounded(self) -> None:
         clock = Clock()
@@ -156,10 +206,18 @@ class ProviderTimingTests(unittest.TestCase):
             "provider": "codex", "turn_index": 1, **details,
         }
         self.assertEqual(_validate_event(event, "j" * 32, 1), event)
+        legacy = {key: value for key, value in event.items()
+                  if key != "provider_events_during_tool"}
+        self.assertEqual(_validate_event(legacy, "j" * 32, 1), legacy)
         private_fields = ("prompt", "body", "token", "flag", "command", "output")
         bad_events = [{**event, field: "secret"} for field in private_fields]
         bad_events.append({**event, "total_ms": 3_000})
         bad_events.append({**event, "tool_identity_incomplete": True})
+        bad_events.append({**event, "provider_events_during_tool": True})
+        bad_events.append({**event, "provider_events_during_tool": 2})
+        bad_events.append({**legacy, "retry_count": None})
+        bad_events.append({key: value for key, value in legacy.items()
+                           if key != "retry_count"})
         for bad in bad_events:
             with self.assertRaises(ExchangeError):
                 _validate_event(bad, "j" * 32, 1)
@@ -242,6 +300,7 @@ class ProviderTimingTests(unittest.TestCase):
                 driver._provider_timing.provider_event()
                 driver._current_event_agent_id = "root"
                 await driver._report_activity("started", "shell", "tool", activity_id="a" * 32)
+                driver._provider_timing.provider_event()
                 await driver._report_activity("completed", "shell", "tool", activity_id="a" * 32)
                 return {"response": "ok"}
 
@@ -254,7 +313,8 @@ class ProviderTimingTests(unittest.TestCase):
 
         records = asyncio.run(scenario())
         self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["event_count"], 1)
+        self.assertEqual(records[0]["event_count"], 2)
+        self.assertEqual(records[0]["provider_events_during_tool"], 1)
         self.assertEqual(records[0]["tool_count"], 1)
         self.assertTrue(records[0]["timing_complete"])
 

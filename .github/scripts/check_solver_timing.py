@@ -122,11 +122,23 @@ class SolverTimingTests(unittest.TestCase):
         normal = ProviderTurnTiming(clock)
         now[0] = 1_000_000_000
         normal.provider_event()
+        now[0] = 1_250_000_000
+        normal.tool_started("listener")
+        now[0] = 1_500_000_000
+        normal.provider_event()
+        now[0] = 1_750_000_000
+        normal.tool_completed("listener")
         now[0] = 2_000_000_000
+        details = normal.finish("completed")
         writer.emit("provider_timing", provider="claude", turn_index=2,
-                    **normal.finish("completed"))
+                    **details)
+        # A pre-upgrade worker may leave a durable event file while the
+        # coordinator is replaced; ingest its exact older private schema.
+        writer.emit("provider_timing", provider="codex", turn_index=3,
+                    **{key: value for key, value in details.items()
+                       if key != "provider_events_during_tool"})
 
-        for sequence in (1, 2):
+        for sequence in (1, 2, 3):
             event = json.loads((active / "events" / f"{sequence:08d}.json").read_text(encoding="utf-8"))
             self.assertEqual(_validate_event(event, self.job_id, sequence), event)
         with self.coordinator._connect() as db:
@@ -137,12 +149,15 @@ class SolverTimingTests(unittest.TestCase):
                 "SELECT sequence,event_json FROM solver_job_events WHERE job_id=? ORDER BY sequence",
                 (self.job_id,),
             ).fetchall()
-        self.assertEqual(len(stored), 2)
+        self.assertEqual(len(stored), 3)
         self.assertIsNone(json.loads(stored[0]["event_json"])["first_event_ms"])
         self.assertEqual(json.loads(stored[1]["event_json"])["first_event_ms"], 1000)
+        self.assertEqual(json.loads(stored[1]["event_json"])["provider_events_during_tool"], 1)
+        self.assertEqual(json.loads(stored[1]["event_json"])["tool_ms"], 500)
+        self.assertNotIn("provider_events_during_tool", json.loads(stored[2]["event_json"]))
         public = self.coordinator.get(self.job_id, self.owner_id)
         self.assertEqual(public["events"], [])
-        self.assertEqual(public["event_cursor"], 2)
+        self.assertEqual(public["event_cursor"], 3)
 
     def test_additive_schema_migration(self) -> None:
         with self.coordinator._connect() as db:
