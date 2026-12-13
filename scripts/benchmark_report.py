@@ -452,7 +452,7 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
             "interpretation": "exploratory; no superiority claim",
         }
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "benchmark_id": benchmark_id,
         "comparison": "paired baseline versus harness",
         "arm_image_digests": {arm: arm_image_digests[arm] for arm in _ARMS},
@@ -468,6 +468,8 @@ def build_report(manifest: Any, trials: list[Any]) -> dict[str, Any]:
             "Missing token or cost measurements remain null; account quota is not a substitute.",
             "Trial wall time includes failed and timed-out attempts; accepted wall time is the "
             "full run duration for accepted attempts, not the timestamp of oracle acceptance.",
+            "Accepted wall medians use each arm's own accepted attempts; the task sets can differ, "
+            "so those medians are not a paired speed comparison.",
             "A three-repeat pilot does not establish an improvement.",
         ],
     }

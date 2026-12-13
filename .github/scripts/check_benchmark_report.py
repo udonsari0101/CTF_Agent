@@ -74,6 +74,9 @@ class ReportTests(unittest.TestCase):
 
     def test_verified_success_and_missing_measurements(self):
         report = build_report(self.manifest, self.rows)
+        self.assertEqual(report["schema_version"], 2)
+        self.assertTrue(any("not a paired speed comparison" in note
+                            for note in report["limitations"]))
         split = report["splits"]["development"]
         self.assertEqual(split["paired_task_success_difference"], 1.0)
         self.assertEqual(split["baseline"]["oracle_accepted"], 0)
@@ -122,8 +125,9 @@ class ReportTests(unittest.TestCase):
     def test_timeout_requires_elapsed_wall_budget(self):
         rows = copy.deepcopy(self.rows)
         rows[1]["run_status"] = "timeout"
-        rows[1]["solve_wall_seconds"] = 0.0
-        self.reject(rows)
+        rows[1]["solve_wall_seconds"] = 599.999
+        with self.assertRaisesRegex(BenchmarkError, "timeout before wall budget elapsed"):
+            build_report(self.manifest, rows)
         rows[1]["solve_wall_seconds"] = 600.0
         self.assertEqual(build_report(self.manifest, rows)["splits"]["development"]
                          ["harness"]["runtime_failures"], 1)
@@ -132,7 +136,8 @@ class ReportTests(unittest.TestCase):
         rows = self.audited(self.rows)
         rows[0]["run_status"] = "cancelled"
         rows[0]["solve_wall_seconds"] = 0.5
-        self.reject(rows)
+        with self.assertRaisesRegex(BenchmarkError, "cancelled trial cannot support"):
+            build_report(self.manifest, rows)
 
     def test_accepted_wall_time_excludes_fast_failed_attempt(self):
         manifest, rows = sample(2)
