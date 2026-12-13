@@ -2429,7 +2429,8 @@ class SolverExchangeCoordinator:
                 "observation": observation, "requested_delivery": requested_delivery,
                 "delivery_status": "queued"}
 
-    def reject_candidate(self, job_id: str, owner_user_id: str) -> dict[str, Any]:
+    def reject_candidate(self, job_id: str, owner_user_id: str, *,
+                         expected_flag_digest: str | None = None) -> dict[str, Any]:
         """Record one agent candidate as wrong for the next isolated job.
 
         An active result can be excluded immediately. Its worker is asked to
@@ -2464,6 +2465,18 @@ class SolverExchangeCoordinator:
                     "candidate_not_rejectable",
                     "write-up 보완 작업에서는 검증된 Flag를 오답으로 처리할 수 없습니다.",
                 )
+            # A CTFd verdict belongs to the submitted Flag, not to every
+            # later candidate produced by this solver job. Compare inside the
+            # same write transaction that rejects the candidate.
+            if expected_flag_digest is not None:
+                if (not isinstance(expected_flag_digest, str) or
+                        not re.fullmatch(r"[0-9a-f]{64}", expected_flag_digest)):
+                    raise ExchangeError("candidate_digest_invalid", "Invalid candidate digest.", category="safety")
+                if (not isinstance(row["flag"], str) or
+                        not secrets.compare_digest(
+                            _flag_hook_digest(row["flag"]), expected_flag_digest
+                        )):
+                    raise ExchangeError("candidate_changed", "The judged Flag is no longer current.")
             if row["flag_rejected_at"] is not None:
                 raise ExchangeError("candidate_already_rejected", "이미 오답으로 처리한 Flag입니다.")
             active_candidate = row["status"] in _OPEN_STATUSES and not row["released_ingested"]
@@ -4905,31 +4918,33 @@ class SolverExchangeCoordinator:
             elif kind == "flag":
                 if current["flag_rejected_at"] is not None:
                     # A late worker event must not re-publish a candidate that
-                    # the operator or CTFd has already ruled out.
-                    manual_override = True
-                    updates.update(cancel_requested=1, flag_hooked=1, writeup_hooked=1)
-                candidate_changed = current["flag"] != event["flag"]
-                already_delivered = False
-                if candidate_changed:
-                    already_delivered = db.execute(
-                        "SELECT 1 FROM solver_flag_hook_deliveries WHERE job_id=? AND flag_sha256=?",
-                        (job["id"], _flag_hook_digest(event["flag"])),
-                    ).fetchone() is not None
-                updates.update(
-                    status="flag_found",
-                    flag=event["flag"],
-                    flag_hooked=(int(already_delivered) if candidate_changed else current["flag_hooked"]),
-                )
-                if manual_override:
+                    # the operator or CTFd has already ruled out. Keep the
+                    # original canonical Flag so a pending CTFd cleanup stays
+                    # bound to the rejected candidate's digest.
                     updates.update(cancel_requested=1, flag_hooked=1, writeup_hooked=1)
                 else:
-                    if current["flag_at"] is None:
-                        updates["flag_at"] = timestamp
-                    db.execute(
-                        """UPDATE challenges SET flag=?,status='flag_found',completion_source=NULL,updated_at=?
-                           WHERE id=? AND workspace_id=?""",
-                        (event["flag"], _utc_stamp(timestamp), job["challenge_id"], job["workspace_id"]),
+                    candidate_changed = current["flag"] != event["flag"]
+                    already_delivered = False
+                    if candidate_changed:
+                        already_delivered = db.execute(
+                            "SELECT 1 FROM solver_flag_hook_deliveries WHERE job_id=? AND flag_sha256=?",
+                            (job["id"], _flag_hook_digest(event["flag"])),
+                        ).fetchone() is not None
+                    updates.update(
+                        status="flag_found",
+                        flag=event["flag"],
+                        flag_hooked=(int(already_delivered) if candidate_changed else current["flag_hooked"]),
                     )
+                    if manual_override:
+                        updates.update(cancel_requested=1, flag_hooked=1, writeup_hooked=1)
+                    else:
+                        if current["flag_at"] is None:
+                            updates["flag_at"] = timestamp
+                        db.execute(
+                            """UPDATE challenges SET flag=?,status='flag_found',completion_source=NULL,updated_at=?
+                               WHERE id=? AND workspace_id=?""",
+                            (event["flag"], _utc_stamp(timestamp), job["challenge_id"], job["workspace_id"]),
+                        )
             elif kind == "writeup":
                 if current["flag"] != event["flag"]:
                     raise ExchangeError("worker_result_mismatch", "write-up의 flag가 먼저 저장된 결과와 일치하지 않습니다.", category="safety")

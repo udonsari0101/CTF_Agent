@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -34,6 +35,10 @@ from .solver_exchange import ExchangeError
 MAX_ATTEMPTS = 3
 RETRY_DELAYS = (2, 10)
 CANCEL_WAIT_SECONDS = 10.0
+
+
+class _DuplicateRejectionPending(RuntimeError):
+    """Keep the durable flag hook pending until local rejection completes."""
 
 
 CONNECTION_SCHEMA = """
@@ -1004,17 +1009,19 @@ class CTFdSubmitService:
     def enqueue_flag(self, owner_user_id: str, workspace_id: str, challenge_id: str,
                      flag: str, completion_source: str = "agent",
                      source_solver_job_id: str | None = None) -> bool:
-        """Queue a committed flag; false means an intentional no-op.
+        """Queue a committed flag; false means a completed local no-op.
 
         SQLite failures propagate so the safe application hook can distinguish
-        transient storage failure from disabled/deduplicated submission and ask
-        the durable solver hook to retry.
+        transient storage failure from disabled/deduplicated submission. A
+        prior incorrect verdict also rejects a new solver's matching Flag at
+        hook delivery time; failed local rejection keeps that hook pending.
         """
 
         if (not isinstance(flag, str) or not flag or len(flag) > 4000 or
                 completion_source not in {"manual", "agent"}):
             return False
         digest, timestamp = _flag_digest(flag), _stamp()
+        incorrect_duplicate = None
         try:
             with self.db() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -1061,10 +1068,34 @@ class CTFdSubmitService:
                      row["generation"], row["ctfd_id"], digest, completion_source, source_solver_job_id,
                      initial_attempts, int(time.time()), timestamp, timestamp),
                 ).rowcount
+                if not inserted and completion_source == "agent" and source_solver_job_id:
+                    previous = db.execute(
+                        """SELECT id,workspace_id,challenge_id,owner_user_id,flag_digest
+                           FROM ctfd_submit_jobs
+                           WHERE workspace_id=? AND challenge_id=? AND flag_digest=?
+                             AND connection_generation=? AND ctfd_id=?
+                             AND status='incorrect'""",
+                        (workspace_id, challenge_id, digest, row["generation"], row["ctfd_id"]),
+                    ).fetchone()
+                    if previous:
+                        incorrect_duplicate = {
+                            **dict(previous),
+                            "completion_source": "agent",
+                            "source_solver_job_id": source_solver_job_id,
+                        }
         except CTFdError:
             return False
         if inserted:
             self.wakeup.set()
+        elif incorrect_duplicate:
+            # The original CTFd job is immutable and unique by Flag digest.
+            # Its verdict applies to this new solver job too. Run rejection
+            # only after closing the enqueue transaction: the coordinator
+            # takes its own SQLite write transaction to checkpoint the job.
+            if not self._reject_incorrect_solver_candidate(
+                incorrect_duplicate, record_submission_state=False,
+            ):
+                raise _DuplicateRejectionPending()
         return bool(inserted)
 
     def _claim(self):
@@ -1339,59 +1370,92 @@ class CTFdSubmitService:
                     (job["id"],),
                 )
 
+    def _finish_solver_rejection(self, submission: dict | sqlite3.Row, outcome: str) -> None:
+        with self.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET solver_rejection_state=?,updated_at=? "
+                "WHERE id=? AND status='incorrect' AND solver_rejection_state IS NULL",
+                (outcome, _stamp(), submission["id"]),
+            )
+
+    def _remove_rejected_solver_view(self, submission: dict | sqlite3.Row) -> bool:
+        """Remove the readable write-up after the canonical candidate is gone."""
+        layout = getattr(self.app.state, "storage_layout", None)
+        if layout is None:
+            return True
+        try:
+            layout.remove_writeup(
+                submission["workspace_id"], submission["challenge_id"],
+                rejected_candidate_cleanup=True,
+            )
+        except Exception:
+            # The DB rejection remains durable. Keep the submission pending so
+            # the background reconciler can retry file cleanup after release.
+            return False
+        return True
+
+    def _reject_incorrect_solver_candidate(self, submission: dict | sqlite3.Row, *,
+                                           record_submission_state: bool = True) -> bool:
+        """Reject an incorrect agent Flag now, including an active write-up."""
+        source_id = submission["source_solver_job_id"]
+        if not source_id or submission["completion_source"] != "agent":
+            return False
+        coordinator = getattr(self.app.state, "solver_jobs", None)
+        if coordinator is None:
+            return False
+        try:
+            coordinator.reject_candidate(
+                source_id, submission["owner_user_id"],
+                expected_flag_digest=submission["flag_digest"],
+            )
+        except ExchangeError as exc:
+            if exc.code != "candidate_already_rejected":
+                if exc.code in {"candidate_still_active", "candidate_retry_active"}:
+                    if exc.code == "candidate_still_active":
+                        try:
+                            coordinator.cancel(source_id, submission["owner_user_id"])
+                        except ExchangeError:
+                            pass
+                    return False
+                if exc.code in {
+                    "candidate_changed", "candidate_not_found", "candidate_superseded",
+                    "candidate_not_rejectable", "candidate_inputs_changed",
+                    "job_not_found", "manual_completion_preserved",
+                }:
+                    if exc.code in {"candidate_inputs_changed", "manual_completion_preserved"}:
+                        try:
+                            coordinator.cancel(source_id, submission["owner_user_id"])
+                        except ExchangeError:
+                            pass
+                    if record_submission_state:
+                        self._finish_solver_rejection(submission, "skipped")
+                    return True
+                # Unknown errors, including checkpoint storage failures, must
+                # stay pending so a later reconciliation can retry them.
+                return False
+        if not self._remove_rejected_solver_view(submission):
+            return False
+        if record_submission_state:
+            self._finish_solver_rejection(submission, "applied")
+        return True
+
     def _reconcile_incorrect_candidate_once(self) -> bool:
-        """Discard a wrong solver flag after the isolated worker has released.
-
-        A CTFd response can arrive while the worker is writing its draft. Stop
-        that job immediately and retry the durable rejection after release.
-        """
-
+        """Retry a wrong solver Flag or its readable-file cleanup after races."""
         with self.db() as db:
             if not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='solver_jobs'"
             ).fetchone():
                 return False
             row = db.execute(
-                """SELECT j.id,j.owner_user_id,j.source_solver_job_id,
-                          s.released_ingested,s.flag_rejected_at
+                """SELECT j.id,j.owner_user_id,j.workspace_id,j.challenge_id,
+                          j.completion_source,j.source_solver_job_id,j.flag_digest
                    FROM ctfd_submit_jobs j
-                   LEFT JOIN solver_jobs s ON s.id=j.source_solver_job_id
                    WHERE j.status='incorrect' AND j.completion_source='agent'
                      AND j.source_solver_job_id IS NOT NULL
                      AND j.solver_rejection_state IS NULL
                    ORDER BY j.completed_at,j.id LIMIT 1"""
             ).fetchone()
-        if row is None:
-            return False
-        coordinator = getattr(self.app.state, "solver_jobs", None)
-        if coordinator is None:
-            return False
-        if row["flag_rejected_at"] is not None:
-            outcome = "applied"
-        elif row["released_ingested"] is None:
-            outcome = "skipped"
-        elif not row["released_ingested"]:
-            try:
-                coordinator.cancel(row["source_solver_job_id"], row["owner_user_id"])
-            except ExchangeError:
-                pass
-            return False
-        else:
-            try:
-                coordinator.reject_candidate(row["source_solver_job_id"], row["owner_user_id"])
-            except ExchangeError as exc:
-                if exc.code == "candidate_still_active":
-                    return False
-                outcome = "skipped"
-            else:
-                outcome = "applied"
-        with self.db() as db:
-            db.execute(
-                "UPDATE ctfd_submit_jobs SET solver_rejection_state=?,updated_at=? "
-                "WHERE id=? AND status='incorrect' AND solver_rejection_state IS NULL",
-                (outcome, _stamp(), row["id"]),
-            )
-        return True
+        return self._reject_incorrect_solver_candidate(row) if row else False
 
     def _process_claimed(self, job: dict) -> bool:
         if self.stop_event.is_set():
@@ -1536,19 +1600,25 @@ class CTFdSubmitService:
         if code == "unsupported_response" and job.get("dispatch_started"):
             self._mark_outcome_unknown(job["id"])
             return
-        self._finish(job["id"], local_status, code, message,
-                     solve=local_status in {"correct", "already_solved"}, job=job)
-        if local_status == "incorrect" and job.get("source_solver_job_id"):
-            coordinator = getattr(self.app.state, "solver_jobs", None)
-            if coordinator is not None:
-                try:
-                    coordinator.cancel(job["source_solver_job_id"], job["owner_user_id"])
-                except ExchangeError:
-                    pass
-            self.wakeup.set()
+        finished = self._finish(
+            job["id"], local_status, code, message,
+            solve=local_status in {"correct", "already_solved"}, job=job,
+        )
+        if finished and local_status == "incorrect" and job.get("source_solver_job_id"):
+            try:
+                self._reject_incorrect_solver_candidate(job)
+            except Exception as exc:
+                # The remote verdict is already durable. Leave its rejection
+                # pending and let the reconciler retry after a local failure.
+                logging.getLogger(__name__).warning(
+                    "CTFd candidate rejection deferred after %s", type(exc).__name__
+                )
+            finally:
+                self.wakeup.set()
 
     def _finish(self, job_id: str, status: str, code: str, message: str, *,
-                solve: bool = False, job: dict | None = None) -> None:
+                solve: bool = False, job: dict | None = None) -> bool:
+        """Return whether the running submission actually became terminal."""
         timestamp = _stamp()
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1558,7 +1628,7 @@ class CTFdSubmitService:
                 (status, code, message, timestamp, timestamp, job_id),
             ).rowcount
             if not changed or not solve or not job:
-                return
+                return bool(changed)
             challenge = db.execute(
                 """SELECT c.flag,c.status,c.completion_source,w.owner_user_id
                    FROM challenges c JOIN workspaces w ON w.id=c.workspace_id
@@ -1568,7 +1638,7 @@ class CTFdSubmitService:
             if (not challenge or challenge["owner_user_id"] != job["owner_user_id"] or
                     not isinstance(challenge["flag"], str) or
                     _flag_digest(challenge["flag"]) != job["flag_digest"]):
-                return
+                return True
             previous = challenge["status"] if challenge["status"] != "solved" else None
             source = challenge["completion_source"] if challenge["status"] == "solved" and challenge["completion_source"] else job["completion_source"]
             db.execute(
@@ -1578,6 +1648,7 @@ class CTFdSubmitService:
                    WHERE id=? AND workspace_id=?""",
                 (previous, source, timestamp, job["challenge_id"], job["workspace_id"]),
             )
+        return True
 
     def jobs_for(self, workspace_id: str, user: dict) -> dict:
         self.app.state.require_workspace_owner(workspace_id, user)
