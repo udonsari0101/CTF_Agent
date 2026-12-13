@@ -487,6 +487,7 @@ class PostLoginCanaryTests(unittest.TestCase):
                 remote_mode="none", network_enabled=False,
                 auth_sha256="", auth_kind="oauth", credential_file="auth.json",
                 codex_version=REQUIRED_CODEX_VERSION, codex_runtime_sha256=None,
+                web_entry="full",
             )
             observed = []
             async def probe(_driver, _scratch, _source, *, profile):

@@ -1833,7 +1833,6 @@ class SolverExchangeCoordinator:
                             )
                             exact_configuration = (
                                 source["account_id"] == selected.account_id
-                                and (web_entry is None or source["web_entry"] == web_entry)
                                 and source["provider"] == configuration.provider
                                 and source["auth_kind"] == auth_kind
                                 and source["model"] == configuration.model
@@ -1883,9 +1882,25 @@ class SolverExchangeCoordinator:
                        AND workspace_id=? AND challenge_id=?""",
                     (variant_source_id, owner_user_id, workspace_id, challenge_id),
                 ).fetchone() if variant_source_id else None
+                stateful_variant = bool(
+                    followup_source_job_id or ultra_source_job_id
+                    or continuation_mode != "fresh"
+                )
+                inherited_web_entry = (
+                    variant_source["web_entry"] if variant_source and stateful_variant else None
+                )
+                if (
+                    inherited_web_entry is not None
+                    and web_entry is not None
+                    and web_entry != inherited_web_entry
+                ):
+                    raise ExchangeError(
+                        "web_entry_mismatch",
+                        "A continued solve must keep its source web entry variant.",
+                        category="input",
+                    )
                 effective_web_entry = (
-                    web_entry if web_entry is not None else
-                    variant_source["web_entry"] if variant_source else "full"
+                    inherited_web_entry or web_entry or "full"
                 )
                 db.execute(
                     """INSERT INTO solver_jobs
@@ -4180,7 +4195,7 @@ class SolverExchangeCoordinator:
                     "job_id": job["id"],
                     "job_mode": job["job_mode"],
                     "writeup_locale": job["writeup_locale"],
-                    "web_entry": job["web_entry"],
+                    **({"web_entry": job["web_entry"]} if job["web_entry"] != "full" else {}),
                     "challenge_name": record.get("canonical_name") or record["name"],
                     "challenge_text": record["description"],
                     "related_context": related_context,

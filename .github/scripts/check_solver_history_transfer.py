@@ -112,8 +112,8 @@ def main():
             assert {row["id"]: row["remote_absence_confirmed"] for row in exported_jobs} == {
                 job: 0, followup_job: 1,
             }
-            assert {row["id"]: row["web_entry"] for row in exported_jobs} == {
-                job: "quick", followup_job: "full",
+            assert {row["id"]: row.get("web_entry") for row in exported_jobs} == {
+                job: "quick", followup_job: None,
             }
         upload_id = uid()
         imported = import_workspace(settings, layout, owner, whole, source_upload_id=upload_id)
@@ -138,6 +138,7 @@ def main():
             assert continuation and continuation["continuation_source_job_id"] == historical["id"]
             assert continuation["id"] != followup_job and continuation["imported_historical"] == 1
             assert continuation["remote_absence_confirmed"] == 1
+            assert continuation["web_entry"] == "full"
         coordinator = SolverExchangeCoordinator(
             settings.database_path, settings.data_dir, settings.data_dir / "accounts",
             settings.data_dir / "solver-exchange", accept_new_jobs=False,
@@ -163,7 +164,7 @@ def main():
                 if entry["type"] == "job":
                     entry["data"].pop("subagents_enabled")
                     entry["data"].pop("remote_absence_confirmed")
-                    entry["data"].pop("web_entry")
+                    entry["data"].pop("web_entry", None)
                 entries.append(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
             payload = b"".join(entries)
             manifest["solver_history"]["size"] = len(payload)

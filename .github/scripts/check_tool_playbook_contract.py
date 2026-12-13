@@ -7,6 +7,7 @@ prompt regressions before a multi-GB image has to be built.
 from __future__ import annotations
 
 import re
+import hashlib
 import unittest
 import sys
 import tempfile
@@ -89,6 +90,10 @@ class ToolPlaybookContract(unittest.TestCase):
             short = asset("skill_web_quick.md").rstrip("\n") + "\n"
             self.assertEqual((default.skills / "web.md").read_text(encoding="utf-8"), baseline)
             self.assertFalse((default.skills / "web_full.md").exists())
+            self.assertEqual(
+                hashlib.sha256((default.workdir / "AGENTS.md").read_text(encoding="utf-8").encode()).hexdigest(),
+                "a6390ba1bbd8368f5bc6776ce8709aaafb7323e09d3d3feec8ece6a281a6923b",
+            )
             self.assertEqual((quick.skills / "web_full.md").read_text(encoding="utf-8"), baseline)
             for prepared in (default, quick):
                 self.assertEqual((prepared.skills / "web_reference.md").read_text(encoding="utf-8"), reference)
@@ -103,14 +108,30 @@ class ToolPlaybookContract(unittest.TestCase):
             for text in (manual, short):
                 for target in re.findall(r"\.\./\.\./skills/([A-Za-z_]+\.md)", text):
                     self.assertTrue((quick.skills / target).is_file(), target)
-            heading_references = re.findall(
-                r"`\.\./\.\./skills/(web_full|web_reference)\.md`[^`\n|]*?`(## [^`]+)`",
-                short,
+            headings = re.findall(r"`(## [^`]+)`", short)
+            self.assertGreaterEqual(len(headings), 7)
+            available = set((quick.skills / "web_full.md").read_text(encoding="utf-8").splitlines())
+            available.update((quick.skills / "web_reference.md").read_text(encoding="utf-8").splitlines())
+            for heading in headings:
+                self.assertIn(heading, available)
+
+    def test_default_pwn_manual_keeps_parent_content(self) -> None:
+        from ctf_agent.agent_workspace import prepare_agent_workspace
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input"
+            source.mkdir()
+            prepared = prepare_agent_workspace(
+                root / "job", source, challenge_name="Web fixture",
+                challenge_text="Normal control first.", category="pwn", remote_mode="none",
             )
-            self.assertGreaterEqual(len(heading_references), 5)
-            for name, heading in heading_references:
-                target_text = (quick.skills / (name + ".md")).read_text(encoding="utf-8")
-                self.assertIn(heading, target_text, (name, heading))
+            self.assertEqual(
+                hashlib.sha256((prepared.workdir / "AGENTS.md").read_text(encoding="utf-8").encode()).hexdigest(),
+                "67d5e1f93b188b149cc06358217e34cbc91a05ed012df31e28d8676e0ff2c1f6",
+            )
+            self.assertFalse((prepared.skills / "web_full.md").exists())
+            self.assertTrue((prepared.skills / "web_reference.md").exists())
 
     def test_pwn_reference_is_staged_selectively_without_losing_sections(self) -> None:
         from ctf_agent.agent_workspace import prepare_agent_workspace

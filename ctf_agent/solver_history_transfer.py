@@ -92,11 +92,13 @@ def _emit(db: sqlite3.Connection, owner: str, workspace_id: str,
             # Older databases may be exported while the solver schema upgrade
             # is still pending. Their jobs predate this option and mean false.
             exported = {field: job[field] for field in JOB_FIELDS
-                        if field != "remote_absence_confirmed"}
+                        if field not in {"remote_absence_confirmed", "web_entry"}}
             exported["remote_absence_confirmed"] = (
                 job["remote_absence_confirmed"]
                 if "remote_absence_confirmed" in job.keys() else 0
             )
+            if "web_entry" in job.keys() and job["web_entry"] == "quick":
+                exported["web_entry"] = "quick"
             write("job", exported)
             for event in db.execute(
                 "SELECT sequence,kind,event_json,created_at FROM solver_job_events "
