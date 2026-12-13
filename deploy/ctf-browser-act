@@ -46,7 +46,7 @@ MAX_API_JSON_BYTES = 4096
 MAX_API_PENDING_REQUESTS = 128
 MAX_SESSION_STORAGE_FILE_BYTES = 1024 * 1024
 MAX_SESSION_STORAGE_ORIGIN_BYTES = 256 * 1024
-MAX_SESSION_STORAGE_ORIGINS = 8
+MAX_SESSION_STORAGE_ORIGINS = 1
 MAX_SESSION_STORAGE_KEYS = 256
 MIN_FIREFOX_INSTALL_FREE = 768 * 1024 * 1024
 FIREFOX_INSTALL_HEADROOM = 400 * 1024 * 1024
@@ -470,7 +470,7 @@ def _load_session_storage(path: Path) -> tuple[dict[str, dict[str, str]], str | 
 
 
 def _restore_session_storage_script(origin: str, values: dict[str, str]) -> str:
-    # The values are only placed into a browser init script, never result JSON.
+    # Values stay inside an init script and never enter result JSON.
     encoded_origin = json.dumps(origin, ensure_ascii=True)
     encoded_values = json.dumps(json.dumps(values, ensure_ascii=True), ensure_ascii=True)
     return (
@@ -528,14 +528,12 @@ def _save_session_storage(path: Path, origins: dict[str, dict[str, str]], page) 
     if captured is None:
         return
     origin, values = captured
-    origins.pop(origin, None)
+    # A later visit to an older origin must not resurrect a value that the
+    # page cleared before navigating elsewhere. The snapshot describes only
+    # the final active page, never a history of prior origins.
+    origins.clear()
     origins[origin] = values
-    while len(origins) > MAX_SESSION_STORAGE_ORIGINS:
-        del origins[next(iter(origins))]
     encoded = json.dumps({"version": 1, "origins": origins}, ensure_ascii=True).encode("utf-8")
-    while len(encoded) > MAX_SESSION_STORAGE_FILE_BYTES and len(origins) > 1:
-        del origins[next(iter(origins))]
-        encoded = json.dumps({"version": 1, "origins": origins}, ensure_ascii=True).encode("utf-8")
     if len(encoded) > MAX_SESSION_STORAGE_FILE_BYTES:
         return
     # The existing session lock serializes normal calls. Replacing a destination
@@ -651,6 +649,11 @@ def _run_browser(arguments: argparse.Namespace) -> int:
         raise ValueError("timeout must be between 1000 and 120000 milliseconds")
     if arguments.keep_session_storage and not arguments.session:
         raise ValueError("--keep-session-storage requires --session NAME")
+    if arguments.keep_session_storage and arguments.engine != "chromium":
+        raise ValueError("--keep-session-storage currently requires Chromium")
+    if (arguments.keep_session_storage and not arguments.url
+            and (not steps or steps[0]["action"] != "goto")):
+        raise ValueError("--keep-session-storage requires a URL or a first goto step")
     output = _job_path(arguments.output, job_root) if arguments.output else None
     html = _job_path(arguments.html, job_root) if arguments.html else None
     screenshot = _job_path(arguments.screenshot, job_root) if arguments.screenshot else None
@@ -676,6 +679,10 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                 storage_path = runtime / "session-storage.json"
                 storage_origins, skipped = _load_session_storage(storage_path)
                 storage_unsafe = skipped == "unsafe_state"
+                if not storage_unsafe:
+                    # Consume before launching. An uncapturable final page or
+                    # abrupt exit must not leave a stale snapshot to replay.
+                    guard._invalidate_session_storage(runtime)
             else:
                 guard._invalidate_session_storage(runtime)
         guard._ensure_private_directory(runtime / "downloads")
@@ -742,18 +749,69 @@ def _run_browser(arguments: argparse.Namespace) -> int:
             context = browser_type.launch_persistent_context(**launch_options)
             try:
                 active = [context.pages[0] if context.pages else context.new_page()]
+                restore_cdp = None
+                restore_identifier = None
+                restore_failure = False
                 if (storage_path is not None and target_origin is not None
                         and storage_origins.get(target_origin)):
                     try:
-                        active[0].add_init_script(_restore_session_storage_script(
-                            target_origin, storage_origins[target_origin],
-                        ))
+                        restore_cdp = context.new_cdp_session(active[0])
+                        restore_cdp.send("Page.enable")
+                        response = restore_cdp.send(
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            {"source": _restore_session_storage_script(
+                                target_origin, storage_origins[target_origin],
+                            )},
+                        )
+                        restore_identifier = response.get("identifier")
+                        if not isinstance(restore_identifier, str) or not restore_identifier:
+                            raise ValueError("browser session restore setup failed")
+                    except (OSError, ValueError, PlaywrightError):
+                        # Protocol errors may echo the secret-bearing source.
+                        raise ValueError("browser session restore setup failed") from None
+
+                    def remove_on_first_commit(frame) -> None:
+                        nonlocal restore_identifier, restore_failure, storage_unsafe
+                        if frame != active[0].main_frame or restore_identifier is None:
+                            return
+                        try:
+                            restore_cdp.send(
+                                "Page.removeScriptToEvaluateOnNewDocument",
+                                {"identifier": restore_identifier},
+                            )
+                        except (OSError, PlaywrightError):
+                            restore_failure = True
+                            storage_unsafe = True
+                        else:
+                            restore_identifier = None
+
+                    active[0].on("framenavigated", remove_on_first_commit)
+                    observations["session_state"]["restored_origin"] = target_origin
+
+                def finish_initial_restore() -> None:
+                    nonlocal restore_identifier, storage_unsafe
+                    if restore_failure:
+                        raise ValueError("browser session restore cleanup failed")
+                    if restore_identifier is None:
+                        return
+                    # No commit callback has removed the source yet. Remove it
+                    # before any later page action, including same-document
+                    # navigations that do not fire a frame event.
+                    try:
+                        restore_cdp.send(
+                            "Page.removeScriptToEvaluateOnNewDocument",
+                            {"identifier": restore_identifier},
+                        )
                     except (OSError, PlaywrightError):
-                        # A Playwright exception can echo script source, which
-                        # contains state values. Never print that exception.
-                        observations["session_state"]["skipped"] = "restore_failed"
-                    else:
-                        observations["session_state"]["restored_origin"] = target_origin
+                        # A frame event may run while the synchronous send
+                        # yields to Playwright and remove the script first.
+                        if restore_identifier is None and not restore_failure:
+                            return
+                        storage_unsafe = True
+                        raise ValueError("browser session restore cleanup failed") from None
+                    restore_identifier = None
+                    observations["session_state"]["restored_origin"] = None
+                    observations["session_state"]["skipped"] = "commit_not_observed"
 
                 def attach(page) -> None:
                     page.on("console", lambda message: add("console", {
@@ -801,6 +859,8 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                         partial.update(_page_catalog(context, active[0]))
                         _emit_result(partial, output)
                         raise ValueError("initial navigation failed; partial observations emitted") from None
+                    finally:
+                        finish_initial_restore()
                     actions.append({
                         "index": 0, "action": "goto", "stage": "initial_navigation",
                         "result": navigation.status if navigation is not None else None,
@@ -811,7 +871,11 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                             active[0] = _select_page(context, step)
                             value = _page_catalog(context, active[0])
                         else:
-                            value = _execute(active[0], step, job_root, arguments.timeout)
+                            try:
+                                value = _execute(active[0], step, job_root, arguments.timeout)
+                            finally:
+                                if index == 1 and step["action"] == "goto":
+                                    finish_initial_restore()
                         # A browser evaluation may return a value that is not
                         # directly JSON serializable. Store the normalized
                         # value so a late result write cannot lose all steps.
