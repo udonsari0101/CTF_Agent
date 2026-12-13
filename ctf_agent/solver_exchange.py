@@ -6997,7 +6997,7 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
         },
         "provider_timing": common | {
             "provider", "outcome", "turn_index", "total_ms", "first_event_ms",
-            "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
+            "setup_ms", "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
             "tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms",
             "unattributed_ms", "max_provider_gap_ms", "event_count", "tool_count",
             "provider_events_during_tool",
@@ -7056,24 +7056,28 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
         elif present:
             raise ExchangeError("invalid_worker_event", "worker 진행 이벤트 형식을 확인할 수 없습니다.", category="safety")
     if kind == "provider_timing":
-        # Older workers omit these private diagnostics. Accept the new set only
-        # as a complete group so the bucket sum has one unambiguous meaning.
+        # Older workers omit these private diagnostics. `setup_ms` marks the
+        # split of pre-dispatch setup from the prior await-first-event bucket.
+        # Accept its absence only with the legacy bucket sum.
         new_duration_fields = {
             "tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms",
         }
         present_new_fields = new_duration_fields & set(value)
         has_new_buckets = present_new_fields == new_duration_fields
+        has_setup = "setup_ms" in value
         duration_fields = (
             "total_ms", "await_first_event_ms", "tool_ms", "retry_ms",
             "provider_gap_ms", "unattributed_ms", "max_provider_gap_ms",
-        ) + (tuple(sorted(new_duration_fields)) if has_new_buckets else ())
+        ) + (tuple(sorted(new_duration_fields)) if has_new_buckets else ()) + (
+            ("setup_ms",) if has_setup else ()
+        )
         count_fields = ("event_count", "tool_count", "retry_count", "unpaired_tool_count")
         first_event = value.get("first_event_ms")
         if (
             # A coordinator can ingest durable records from a worker that
             # started before this private diagnostic field was introduced.
-            set(value) - {"provider_events_during_tool"} - new_duration_fields
-            != allowed[kind] - {"provider_events_during_tool"} - new_duration_fields
+            set(value) - {"provider_events_during_tool", "setup_ms"} - new_duration_fields
+            != allowed[kind] - {"provider_events_during_tool", "setup_ms"} - new_duration_fields
             or present_new_fields not in (set(), new_duration_fields)
             or value.get("provider") not in {"codex", "claude"}
             or value.get("outcome") not in {"completed", "cancelled", "provider_failed", "worker_failed"}
@@ -7086,6 +7090,7 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             or (first_event is not None and (
                 type(first_event) is not int or not 0 <= first_event <= value["total_ms"]
             ))
+            or (has_setup and first_event is not None and value["setup_ms"] > first_event)
             or type(value.get("timing_complete")) is not bool
             or type(value.get("tool_overflow")) is not bool
             or type(value.get("tool_identity_incomplete")) is not bool
@@ -7107,7 +7112,9 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             or sum(value[key] for key in (
                 "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
                 "unattributed_ms",
-            ) + (tuple(sorted(new_duration_fields)) if has_new_buckets else ())) != value["total_ms"]
+            ) + (tuple(sorted(new_duration_fields)) if has_new_buckets else ()) + (
+                ("setup_ms",) if has_setup else ()
+            )) != value["total_ms"]
             or value["max_provider_gap_ms"] > value["provider_gap_ms"]
             or (first_event is None and value["event_count"] != 0)
             or (first_event is not None and value["event_count"] == 0)

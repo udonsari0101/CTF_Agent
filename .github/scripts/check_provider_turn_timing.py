@@ -29,6 +29,43 @@ class Clock:
 
 
 class ProviderTimingTests(unittest.TestCase):
+    def test_dispatch_boundary_splits_setup_and_first_event_wait(self) -> None:
+        clock = Clock()
+        ledger = ProviderTurnTiming(clock)
+        clock.at(3)
+        ledger.request_dispatched()
+        clock.at(10)
+        ledger.provider_event()
+        clock.at(12)
+        result = ledger.finish("completed")
+        self.assertEqual(result["setup_ms"], 3_000)
+        self.assertEqual(result["await_first_event_ms"], 7_000)
+        self.assertEqual(result["first_event_ms"], 10_000)
+        self.assertEqual(result["provider_gap_ms"], 2_000)
+        self.assertEqual(result["total_ms"], 12_000)
+
+    def test_cancellation_before_provider_event_is_partitioned(self) -> None:
+        for dispatch_at, expected_setup, expected_wait in (
+            (None, 8_000, 0),
+            (3, 3_000, 5_000),
+        ):
+            clock = Clock()
+            ledger = ProviderTurnTiming(clock)
+            if dispatch_at is not None:
+                clock.at(dispatch_at)
+                ledger.request_dispatched()
+            clock.at(8)
+            result = ledger.finish("cancelled")
+            self.assertIsNone(result["first_event_ms"])
+            self.assertEqual(result["setup_ms"], expected_setup)
+            self.assertEqual(result["await_first_event_ms"], expected_wait)
+            self.assertEqual(result["total_ms"], 8_000)
+            self.assertEqual(sum(result[key] for key in (
+                "setup_ms", "await_first_event_ms", "tool_ms", "tool_inflight_ms",
+                "retry_ms", "retry_inflight_ms", "provider_gap_ms",
+                "unknown_identity_ms", "unattributed_ms",
+            )), result["total_ms"])
+
     def test_cancelled_turn_clips_overlapping_tool_and_retry_time(self) -> None:
         clock = Clock()
         ledger = ProviderTurnTiming(clock)
@@ -53,7 +90,7 @@ class ProviderTimingTests(unittest.TestCase):
         self.assertEqual(result["unpaired_tool_count"], 1)
         self.assertFalse(result["timing_complete"])
         self.assertEqual(sum(result[key] for key in (
-            "await_first_event_ms", "tool_ms", "tool_inflight_ms",
+            "setup_ms", "await_first_event_ms", "tool_ms", "tool_inflight_ms",
             "retry_ms", "retry_inflight_ms", "provider_gap_ms",
             "unknown_identity_ms", "unattributed_ms",
         )), result["total_ms"])
@@ -94,7 +131,8 @@ class ProviderTimingTests(unittest.TestCase):
         snapshot = ledger.finish("completed")
         self.assertEqual(snapshot["total_ms"], 46_000)
         self.assertEqual(snapshot["first_event_ms"], 5_000)
-        self.assertEqual(snapshot["await_first_event_ms"], 5_000)
+        self.assertEqual(snapshot["setup_ms"], 5_000)
+        self.assertEqual(snapshot["await_first_event_ms"], 0)
         self.assertEqual(snapshot["tool_ms"], 8_000)
         self.assertEqual(snapshot["retry_ms"], 18_000)
         self.assertEqual(snapshot["provider_gap_ms"], 15_000)
@@ -194,7 +232,8 @@ class ProviderTimingTests(unittest.TestCase):
         clock.at(3)
         result = ledger.finish("cancelled")
         self.assertEqual(result["first_event_ms"], None)
-        self.assertEqual(result["await_first_event_ms"], 3_000)
+        self.assertEqual(result["setup_ms"], 3_000)
+        self.assertEqual(result["await_first_event_ms"], 0)
         self.assertEqual(result["event_count"], 0)
 
         clock = Clock()
@@ -255,6 +294,9 @@ class ProviderTimingTests(unittest.TestCase):
             "provider": "codex", "turn_index": 1, **details,
         }
         self.assertEqual(_validate_event(event, "j" * 32, 1), event)
+        legacy_setup = {key: value for key, value in event.items() if key != "setup_ms"}
+        legacy_setup["await_first_event_ms"] += event["setup_ms"]
+        self.assertEqual(_validate_event(legacy_setup, "j" * 32, 1), legacy_setup)
         legacy = {key: value for key, value in event.items()
                   if key != "provider_events_during_tool"}
         self.assertEqual(_validate_event(legacy, "j" * 32, 1), legacy)
@@ -273,6 +315,10 @@ class ProviderTimingTests(unittest.TestCase):
         bad_events.append({key: value for key, value in event.items()
                            if key != "tool_inflight_ms"})
         bad_events.append({**event, "unknown_identity_ms": 1})
+        bad_events.append({**event, "setup_ms": True})
+        bad_events.append({**event, "setup_ms": event["first_event_ms"] + 1,
+                           "provider_gap_ms": event["provider_gap_ms"] - 1})
+        bad_events.append({key: value for key, value in event.items() if key != "setup_ms"})
         bad_events.append({**legacy, "retry_count": None})
         bad_events.append({key: value for key, value in legacy.items()
                            if key != "retry_count"})
@@ -306,6 +352,92 @@ class ProviderTimingTests(unittest.TestCase):
         self.assertEqual(no_records, [])
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["outcome"], "completed")
+
+    def test_codex_dispatch_boundary_excludes_thread_setup(self) -> None:
+        async def scenario() -> dict:
+            clock = Clock()
+            ledger = ProviderTurnTiming(clock)
+            driver = CodexAppServer(Path("/tmp/codex-home"), Path("/tmp/challenge"))
+            driver._provider_timing = ledger
+
+            async def thread(_manifest):
+                clock.at(3)
+                return "thread"
+
+            async def request(method, _params):
+                self.assertEqual(method, "turn/start")
+                self.assertTrue(ledger.request_dispatched_flag)
+                clock.at(10)
+                ledger.provider_event()
+                raise AppServerFailure({"code": "test_stop"})
+
+            driver._thread = thread
+            driver.request = request
+            driver._provider_model = lambda value: value
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            driver._cyber_access_program = lambda _value: None
+            configuration = SimpleNamespace(
+                model="gpt-6-sol", reasoning_effort="high", service_tier=None,
+            )
+            manifest = SimpleNamespace(configuration=configuration, network_enabled=True)
+            with self.assertRaises(AppServerFailure):
+                await driver._turn_impl(manifest, "private prompt", None, asyncio.Event(), None)
+            return ledger.finish("provider_failed")
+
+        result = asyncio.run(scenario())
+        self.assertEqual(result["setup_ms"], 3_000)
+        self.assertEqual(result["await_first_event_ms"], 7_000)
+
+    def test_claude_dispatch_boundary_excludes_cli_spawn(self) -> None:
+        async def scenario() -> dict:
+            clock = Clock()
+            ledger = ProviderTurnTiming(clock)
+            configuration = SimpleNamespace(model="claude-sonnet-4-6", reasoning_effort="high")
+            driver = ClaudePrintDriver(
+                Path("/tmp/claude-home"), Path("/tmp/challenge"), configuration,
+                command_prefix=["claude"],
+            )
+            driver.auth_kind = "api_key"
+            driver.api_key = bytearray(b"not-a-real-key")
+            driver._provider_timing = ledger
+            driver.command_arguments = lambda *_args: []
+
+            class Stdin:
+                def write(self, data):
+                    self.data = data
+
+                async def drain(self):
+                    return None
+
+                def close(self):
+                    pass
+
+            class Process:
+                stdin = Stdin()
+                stderr = None
+                returncode = 0
+
+            async def spawn(_arguments):
+                clock.at(3)
+                return Process()
+
+            async def stream(_process, _manifest, _progress):
+                self.assertTrue(ledger.request_dispatched_flag)
+                clock.at(10)
+                ledger.provider_event()
+                return {"response": "ok"}
+
+            driver._spawn = spawn
+            driver._read_stream = stream
+            result = await driver._turn_once(
+                SimpleNamespace(), "private prompt", {}, asyncio.Event(), lambda _: None,
+            )
+            self.assertEqual(result, {"response": "ok"})
+            return ledger.finish("completed")
+
+        result = asyncio.run(scenario())
+        self.assertEqual(result["setup_ms"], 3_000)
+        self.assertEqual(result["await_first_event_ms"], 7_000)
 
     def test_failed_turn_is_reported_and_ledger_is_bounded(self) -> None:
         async def scenario() -> tuple[list[dict], str]:

@@ -4771,6 +4771,8 @@ print(json.dumps(result,separators=(",",":")))
             params["serviceTierForTurn"] = manifest.configuration.service_tier
         try:
             self.provider_failure_phase = "turn_start"
+            if self._provider_timing is not None:
+                self._provider_timing.request_dispatched()
             response = await self.request("turn/start", params)
         except AppServerFailure as exc:
             if self.guidance_mailbox is not None:
@@ -7020,6 +7022,8 @@ class ClaudePrintDriver(CodexAppServer):
         try:
             if process.stdin is None:
                 raise AppServerFailure({"code": "provider_unavailable"})
+            if self._provider_timing is not None:
+                self._provider_timing.request_dispatched()
             process.stdin.write(encoded)
             drain_task = asyncio.create_task(process.stdin.drain())
             done, _ = await asyncio.wait((drain_task, cancel_task), return_when=asyncio.FIRST_COMPLETED)

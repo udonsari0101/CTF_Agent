@@ -1,7 +1,10 @@
 """Content-free, monotonic timing for one provider turn.
 
 The worker owns this object.  It never receives a prompt, response, command,
-or provider-assigned identifier in its durable snapshot.  ``provider_gap`` is
+or provider-assigned identifier in its durable snapshot. ``setup_ms`` is the
+turn time before the provider request is dispatched; ``await_first_event_ms``
+starts at dispatch. Older records without ``setup_ms`` included setup in
+``await_first_event_ms``. ``provider_gap`` is
 time outside observed tools and explicit retries; it does not distinguish
 model inference from network or client overhead. ``tool_ms`` is wall-clock
 time with a completed root tool active, not time exclusively blocked on that
@@ -27,12 +30,14 @@ class ProviderTurnTiming:
         self.started_ns = clock_ns()
         self.last_ns = self.started_ns
         self.first_event_ns: int | None = None
+        self.request_dispatched_flag = False
         self.active_tools: set[str] = set()
         self.tool_overflow = False
         self.tool_identity_incomplete = False
         self.retry_active = False
         self.pending_tool_ns = 0
         self.pending_retry_ns = 0
+        self.setup_ns = 0
         self.await_ns = 0
         self.tool_ns = 0
         self.retry_ns = 0
@@ -57,10 +62,21 @@ class ProviderTurnTiming:
         elif self.active_tools:
             self.pending_tool_ns += delta
         elif self.first_event_ns is None:
-            self.await_ns += delta
+            if self.request_dispatched_flag:
+                self.await_ns += delta
+            else:
+                self.setup_ns += delta
         else:
             self.provider_gap_ns += delta
             self.current_gap_ns += delta
+
+    def request_dispatched(self) -> None:
+        """Mark the content-free boundary immediately before sending a turn."""
+        if self.finished:
+            return
+        self._advance()
+        if self.first_event_ns is None:
+            self.request_dispatched_flag = True
 
     def provider_event(self) -> None:
         if self.finished:
@@ -140,6 +156,7 @@ class ProviderTurnTiming:
         )
         total_ms = (self.last_ns - self.started_ns) // 1_000_000
         parts = {
+            "setup_ms": self.setup_ns // 1_000_000,
             "await_first_event_ms": self.await_ns // 1_000_000,
             "tool_ms": self.tool_ns // 1_000_000,
             "tool_inflight_ms": tool_inflight_ns // 1_000_000,
