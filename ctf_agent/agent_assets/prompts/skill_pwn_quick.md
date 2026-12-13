@@ -11,7 +11,7 @@ Use this short guide to choose the first experiment. The full, unchanged playboo
 
 The solver sandbox may not provide a working PTY or core dump. For local pwntools processes use pipes when an interactive terminal is unnecessary; for offsets use direct `gdb -q -nx -batch` with a matching input transcript. Do not repeat a failed PTY/corefile approach. Check `command -v` before relying on optional tools. The sandbox does not expose Docker to solve jobs.
 
-For a full-system QEMU target, measure one boot to an observable ready marker before choosing timeouts. If the guest supports repeated tests in one session, keep that guest and its serial/debug connection alive; do not reboot it for every payload. When a boot or test times out, inspect the saved serial output and process state before repeating it. A fixed `sleep` followed by `timeout` is not evidence that the guest failed. Use KVM only if the job actually exposes `/dev/kvm` and the host CPU matches the guest architecture; otherwise account for TCG boot time. Record the exact command and readiness observation in `notes/NEXT.md` so the next attempt does not pay for the same discovery.
+For a full-system QEMU or firmware target, use `ctf-guest` to keep a guest alive across shell calls, poll an observed serial marker instead of a fixed sleep, and stop it before a fresh boot. See `../../skills/pwn_kernel_arch.md`; a ready marker does not prove the exploit worked.
 
 ## Open a reference when the primitive requires it
 
@@ -20,7 +20,7 @@ For a full-system QEMU target, measure one boot to an observable ready marker be
 | Need sink inventory, crash localization, sanitizer/GDB experiments, a comparison oracle | `../../skills/pwn_debug.md` |
 | Heap allocation, freed chunks, tcache, libc leak or exact glibc offsets | `../../skills/pwn_heap.md` |
 | Saved return address, ROP, ret2libc, no-leak return, or seccomp | `../../skills/pwn_stack_rop.md`; for ret2libc identification and offsets also read `../../skills/pwn_heap.md` |
-| Kernel image/rootfs, non-native CPU, or QEMU system debugging | `../../skills/pwn_kernel_arch.md` |
+| Full-system QEMU/firmware, kernel image/rootfs, or non-native CPU | `../../skills/pwn_kernel_arch.md` |
 | Build a pwntools solver, handle PoW, remote state, ASLR, or Flag output | `../../skills/pwn_remote.md` |
 
 Read only the applicable reference; a cross-category target can need more than one. If the topic files leave a gap, consult `../../skills/pwn_full.md` rather than guessing. Continue to use `notes/{ANALYSIS,VULN,NEXT}.md` for findings and `submit-flag` only for a verified candidate.

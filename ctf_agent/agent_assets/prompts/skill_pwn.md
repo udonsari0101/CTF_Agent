@@ -179,9 +179,23 @@ gcc -shared -fPIC preload.c -o preload.so && LD_PRELOAD=./preload.so ./chall
 gdb -q ./chall -ex 'b *cmp_site' -ex run -ex 'x/s $rsi' -ex 'p/d (int)$rax' -ex 'p $rdi'
 ```
 
-## Kernel pwn primer (challenge ships `bzImage` + `rootfs.cpio` + `run.sh`)
+## Full-system emulation: observe and reuse the guest
 
-Full-system emulation can dominate the solve time. Inspect the supplied launch script for architecture, rootfs, serial channel, memory, and accelerators. First boot once and measure the time until a concrete login prompt, shell prompt, or challenge banner. Save serial output under `tmp/` and preserve an interactive guest or GDB session across distinct payload tests when its state permits. If an experiment requires a fresh boot, state why, record the ready marker, and bound that boot from the measured latency. After a timeout, inspect the guest process and serial log before relaunching. A blanket fixed sleep can hide a boot that never completed. KVM is an option only if `/dev/kvm` is available in this job and matches the guest architecture; never assume nested virtualization. TCG remains the fallback.
+Inspect the supplied launch script for the architecture, rootfs, serial channel, and expected readiness or test-completion markers. A guest running in the foreground can consume an entire shell-tool timeout. Use `ctf-guest` to detach it inside this job and poll its serial log with short bounded calls:
+
+```
+ctf-guest start vm -- qemu-system-ARCH -nographic ...
+ctf-guest wait vm --contains 'READY_MARKER_FROM_THIS_TARGET' --deadline 20
+ctf-guest status vm
+# Run a second input only if the guest exposes a separate socket or debug interface.
+ctf-guest stop vm
+```
+
+`start` records the process and log under `tmp/guests/vm/`. `wait` looks for a **literal** marker in that run's log: exit 0 means it appeared, 3 means the guest is alive without it, and 4 means the process died. Repeat a short wait if the boot exceeds one tool call; inspect the saved serial log after a missing marker. Prefer a target-specific completion or failure marker over `sleep` for batch runs so a fast result ends the wait early. Readiness is only an emulator observation, never proof of a working exploit or Flag.
+
+`ctf-guest` redirects guest stdout/stderr to a log and gives it no stdin. Reuse the same guest only when the test protocol exposes a separate socket or debug interface for another independent input and the prior test did not corrupt its state. If a changed initramfs or crashed guest needs a restart, stop the old process first. Before relying on a reused-guest result, confirm the exploit once from a fresh boot. Do cheap component tests outside the full VM where they preserve the relevant behavior, then reserve full boots for integration. A cross-architecture guest uses TCG. For a guest supported by the host CPU, consider KVM only when this job can open `/dev/kvm` read/write and the supplied launch configuration permits it; never assume device exposure or nested virtualization.
+
+## Kernel pwn primer (challenge ships `bzImage` + `rootfs.cpio` + `run.sh`)
 
 ```
 # Optional extractor only if available: extract-vmlinux ./bzImage > vmlinux

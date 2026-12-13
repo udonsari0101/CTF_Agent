@@ -1,0 +1,303 @@
+#!/usr/local/libexec/ctf-command/python
+"""Keep one job-local emulator process observable across solver tool calls.
+
+The worker's private PID namespace terminates every remaining process when the
+job ends. This helper only manages processes started in the current solve
+directory and never reads or writes provider credentials.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")
+LOG_NAME = re.compile(r"serial-[0-9]+\.log\Z")
+MAX_MARKER = 256
+MAX_WAIT = 30.0
+MAX_LOG_SCAN = 64 * 1024 * 1024
+
+
+def _directory(path: Path) -> None:
+    if path.exists() or path.is_symlink():
+        details = path.lstat()
+        if not stat.S_ISDIR(details.st_mode) or stat.S_ISLNK(details.st_mode):
+            raise ValueError(f"unsafe state directory: {path}")
+    else:
+        path.mkdir(mode=0o700)
+
+
+def _paths(name: str) -> tuple[Path, Path, Path]:
+    if not NAME.fullmatch(name):
+        raise ValueError("guest name must use 1-40 ASCII letters, digits, _ or -")
+    workdir = Path.cwd()
+    if not (workdir / "AGENTS.md").is_file() and not (workdir / "CLAUDE.md").is_file():
+        raise ValueError("run ctf-guest from the challenge workdir")
+    temporary = workdir / "tmp"
+    _directory(temporary)
+    guests = temporary / "guests"
+    _directory(guests)
+    directory = guests / name
+    _directory(directory)
+    return directory, directory / ".lock", directory / "state.json"
+
+
+def _lock(path: Path):
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    lock = os.fdopen(fd, "r+b", buffering=0)
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    return lock
+
+
+def _read_state(path: Path) -> dict[str, object] | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("unsafe guest state file")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(value, dict)
+        or type(value.get("pid")) is not int
+        or type(value.get("start_ticks")) is not int
+        or type(value.get("started_monotonic")) not in {int, float}
+        or not isinstance(value.get("log"), str)
+        or not LOG_NAME.fullmatch(value["log"])
+    ):
+        raise ValueError("invalid guest state file")
+    return value
+
+
+def _write_state(path: Path, value: dict[str, object]) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(value, output, separators=(",", ":"))
+
+
+def _process_info(pid: int) -> tuple[int, str] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        fields = raw[raw.rfind(") ") + 2 :].split()
+        return int(fields[19]), fields[0]  # Linux stat field 22; fields begin at 3.
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _process_start_ticks(pid: int) -> int | None:
+    info = _process_info(pid)
+    return info[0] if info is not None else None
+
+
+def _alive(state: dict[str, object]) -> bool:
+    expected = state["start_ticks"]
+    info = _process_info(state["pid"])
+    return expected is not None and info is not None and info[0] == expected and info[1] != "Z"
+
+
+def _group_exists(group_id: int) -> bool:
+    try:
+        os.killpg(group_id, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _same_guest_group(state: dict[str, object]) -> bool:
+    pid = state["pid"]
+    current = _process_info(pid)
+    if current is not None:
+        return current[0] == state["start_ticks"] and _group_exists(pid)
+    # Linux reserves a process-group ID while members remain, even after its
+    # leader exits. A reused PID has a different start tick and was rejected
+    # above; a remaining group still belongs to this detached guest.
+    return _group_exists(pid)
+
+
+def _log_path(directory: Path, state: dict[str, object]) -> Path:
+    path = directory / state["log"]
+    if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("unsafe guest serial log")
+    return path
+
+
+def _log_tail(directory: Path, state: dict[str, object], limit: int = 4096) -> bytes:
+    path = _log_path(directory, state)
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, stream.tell() - limit), os.SEEK_SET)
+        return stream.read(limit)
+
+
+def _log_contains(directory: Path, state: dict[str, object], marker: bytes) -> bool:
+    path = _log_path(directory, state)
+    if path.stat().st_size > MAX_LOG_SCAN:
+        raise ValueError("guest serial log exceeds 64 MiB search limit")
+    overlap = b""
+    with path.open("rb") as stream:
+        while chunk := stream.read(65536):
+            sample = overlap + chunk
+            if marker in sample:
+                return True
+            overlap = sample[-(len(marker) - 1):] if len(marker) > 1 else b""
+    return False
+
+
+def _report_tail(directory: Path, state: dict[str, object]) -> None:
+    tail = _log_tail(directory, state)
+    if tail:
+        print("--- serial log tail ---")
+        print(tail.decode("utf-8", errors="replace"))
+
+
+def _start(name: str, command: list[str]) -> int:
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        raise ValueError("start requires a command after --")
+    directory, lock_path, state_path = _paths(name)
+    with _lock(lock_path):
+        previous = _read_state(state_path)
+        if previous is not None and _same_guest_group(previous):
+            raise ValueError(f"guest {name} is already running; stop it before relaunch")
+        if previous is not None:
+            state_path.unlink()  # stale PID; never signal it
+        log_name = f"serial-{time.time_ns()}.log"
+        log_path = directory / log_name
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=fd,
+                stderr=subprocess.STDOUT, cwd=Path.cwd(),
+                start_new_session=True, close_fds=True,
+            )
+        finally:
+            os.close(fd)
+        start_ticks = _process_start_ticks(process.pid)
+        if start_ticks is None:
+            if _group_exists(process.pid):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise ValueError("guest process identity could not be recorded")
+        state = {
+            "pid": process.pid,
+            "start_ticks": start_ticks,
+            "started_monotonic": time.monotonic(),
+            "log": log_name,
+        }
+        try:
+            _write_state(state_path, state)
+        except BaseException:
+            if _group_exists(process.pid):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+    print(f"guest={name} pid={process.pid} log={log_path}")
+    return 0
+
+
+def _status(name: str) -> int:
+    directory, _, state_path = _paths(name)
+    state = _read_state(state_path)
+    if state is None:
+        print(f"guest={name} state=absent")
+        return 4
+    running = _same_guest_group(state)
+    print(f"guest={name} state={'running' if running else 'dead'} pid={state['pid']} log={directory / state['log']}")
+    return 0 if running else 4
+
+
+def _wait(name: str, marker: str, deadline: float) -> int:
+    if not marker or len(marker.encode("utf-8")) > MAX_MARKER:
+        raise ValueError("marker must be 1-256 UTF-8 bytes")
+    if not 0 <= deadline <= MAX_WAIT:
+        raise ValueError(f"deadline must be between 0 and {MAX_WAIT:g} seconds")
+    directory, _, state_path = _paths(name)
+    state = _read_state(state_path)
+    if state is None:
+        print(f"guest={name} state=absent")
+        return 4
+    marker_bytes = marker.encode("utf-8")
+    until = time.monotonic() + deadline
+    while True:
+        if _log_contains(directory, state, marker_bytes):
+            elapsed = max(0, time.monotonic() - state["started_monotonic"])
+            print(f"guest={name} marker=observed elapsed_s={elapsed:.2f}; verify target behavior separately")
+            return 0
+        if not _same_guest_group(state):
+            print(f"guest={name} state=dead before marker")
+            _report_tail(directory, state)
+            return 4
+        if time.monotonic() >= until:
+            print(f"guest={name} state=running marker=absent deadline_s={deadline:g}")
+            _report_tail(directory, state)
+            return 3
+        time.sleep(min(0.2, until - time.monotonic()))
+
+
+def _stop(name: str) -> int:
+    directory, lock_path, state_path = _paths(name)
+    with _lock(lock_path):
+        state = _read_state(state_path)
+        if state is None:
+            print(f"guest={name} state=absent")
+            return 0
+        if _same_guest_group(state):
+            pid = state["pid"]
+            try:
+                if _alive(state) and os.getpgid(pid) != pid:
+                    raise ValueError("guest process is not its own process-group leader")
+                os.killpg(pid, signal.SIGTERM)
+                until = time.monotonic() + 2
+                while _group_exists(pid) and time.monotonic() < until:
+                    time.sleep(0.05)
+                current_start = _process_start_ticks(pid)
+                if current_start is not None and current_start != state["start_ticks"]:
+                    raise ValueError("guest PID changed during shutdown")
+                if _group_exists(pid):
+                    os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        # A stale PID must never be signalled: it may belong to another process.
+        state_path.unlink()
+    print(f"guest={name} state=stopped log={directory / state['log']}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    start = commands.add_parser("start", help="launch a detached job-local command")
+    start.add_argument("name")
+    start.add_argument("command", nargs=argparse.REMAINDER)
+    status = commands.add_parser("status", help="check the recorded guest PID")
+    status.add_argument("name")
+    wait = commands.add_parser("wait", help="wait for a literal serial-log marker")
+    wait.add_argument("name")
+    wait.add_argument("--contains", required=True)
+    wait.add_argument("--deadline", type=float, default=15)
+    stop = commands.add_parser("stop", help="stop the recorded guest process group")
+    stop.add_argument("name")
+    arguments = parser.parse_args()
+    try:
+        if arguments.action == "start":
+            return _start(arguments.name, arguments.command)
+        if arguments.action == "status":
+            return _status(arguments.name)
+        if arguments.action == "wait":
+            return _wait(arguments.name, arguments.contains, arguments.deadline)
+        return _stop(arguments.name)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"ctf-guest: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

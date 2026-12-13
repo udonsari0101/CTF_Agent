@@ -46,6 +46,7 @@ _PWN_REFERENCE_SECTIONS = (
     ("ROP quick", "pwn_stack_rop.md"),
     ("seccomp:", "pwn_stack_rop.md"),
     ("Turn a compare", "pwn_debug.md"),
+    ("Full-system emulation", "pwn_kernel_arch.md"),
     ("Kernel pwn", "pwn_kernel_arch.md"),
     ("Apple-Silicon", "pwn_kernel_arch.md"),
     ("pwntools solver", "pwn_remote.md"),
