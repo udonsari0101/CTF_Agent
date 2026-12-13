@@ -1356,7 +1356,9 @@ class CTFdSubmitService:
     def _process_once_locked(self) -> bool:
         job = self._claim()
         if not job:
-            return self._reconcile_unknown_once() or self._reconcile_incorrect_candidate_once()
+            return (self._reconcile_held_writeup_once()
+                    or self._reconcile_unknown_once()
+                    or self._reconcile_incorrect_candidate_once())
         try:
             return self._process_claimed(job)
         finally:
@@ -1456,6 +1458,89 @@ class CTFdSubmitService:
                    ORDER BY j.completed_at,j.id LIMIT 1"""
             ).fetchone()
         return self._reject_incorrect_solver_candidate(row) if row else False
+
+    def _reconcile_held_writeup_once(self) -> bool:
+        """Resolve one durable duplicate write-up after its first verdict.
+
+        A held draft is private across solver and CTFd worker restarts. Only a
+        definitive wrong verdict rejects it; a removed connection releases a
+        successfully completed local write-up without inventing a verdict.
+        """
+
+        coordinator = getattr(self.app.state, "solver_jobs", None)
+        if coordinator is None:
+            return False
+        with self.db() as db:
+            row = db.execute(
+                """SELECT h.id,h.owner_user_id,h.workspace_id,h.challenge_id,
+                          h.writeup_ctfd_flag_digest AS flag_digest
+                   FROM solver_jobs h
+                   LEFT JOIN ctfd_submit_jobs s
+                     ON s.workspace_id=h.workspace_id AND s.challenge_id=h.challenge_id
+                    AND s.owner_user_id=h.owner_user_id
+                    AND s.flag_digest=h.writeup_ctfd_flag_digest
+                    AND s.source_solver_job_id IS NOT NULL
+                    AND s.source_solver_job_id<>h.id
+                   LEFT JOIN ctfd_submit_connections x
+                     ON x.workspace_id=s.workspace_id AND x.owner_user_id=s.owner_user_id
+                   LEFT JOIN challenges c
+                     ON c.id=h.challenge_id AND c.workspace_id=h.workspace_id
+                   WHERE h.writeup_ctfd_hold=1
+                     AND h.writeup_ctfd_flag_digest IS NOT NULL
+                     AND (
+                       s.status='incorrect' OR s.result_code='remote_submission_incorrect'
+                       OR (h.released_ingested=1
+                           AND h.status IN ('completed','cancelled','failed','refused','needs_input')
+                           AND (
+                             s.id IS NULL OR s.ctfd_id IS NOT c.ctfd_id
+                             OR x.generation IS NOT s.connection_generation
+                             OR x.auto_submit IS NOT 1
+                             OR (s.status NOT IN ('queued','running','retry')
+                                 AND NOT (s.status='network_error' AND
+                                          s.result_code IN ('outcome_unknown','outcome_unknown_checking')))
+                           ))
+                     )
+                   ORDER BY h.updated_at,h.id LIMIT 1"""
+            ).fetchone()
+        if row is None:
+            return False
+        try:
+            outcome = coordinator.finalize_ctfd_held_writeup(
+                row["id"], row["owner_user_id"], row["flag_digest"],
+            )
+        except ExchangeError:
+            return False
+        if outcome == "pending":
+            return False
+        if outcome == "incorrect":
+            duplicate = {
+                "id": row["id"], "owner_user_id": row["owner_user_id"],
+                "workspace_id": row["workspace_id"],
+                "challenge_id": row["challenge_id"],
+                "source_solver_job_id": row["id"],
+                "completion_source": "agent", "flag_digest": row["flag_digest"],
+            }
+            resolved = self._reject_incorrect_solver_candidate(
+                duplicate, record_submission_state=False,
+            )
+            if resolved:
+                # Superseded or manually completed candidates are deliberately
+                # skipped by rejection. Clear their private hold so a worker
+                # does not revisit the same settled verdict forever.
+                coordinator.discard_ctfd_held_writeup(
+                    row["id"], row["owner_user_id"], row["flag_digest"],
+                )
+            return resolved
+        if outcome == "published":
+            # Publication is durable even if a file hook fails. The ordinary
+            # solver hook scanner retries the sync after a restart.
+            try:
+                coordinator._deliver_pending_hooks(row["id"])
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Held write-up hook deferred after publication"
+                )
+        return True
 
     def _process_claimed(self, job: dict) -> bool:
         if self.stop_event.is_set():

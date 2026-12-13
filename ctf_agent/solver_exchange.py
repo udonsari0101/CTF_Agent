@@ -208,6 +208,8 @@ CREATE TABLE IF NOT EXISTS solver_jobs (
     remote_mode TEXT NOT NULL DEFAULT 'unknown',
     remote_absence_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(remote_absence_confirmed IN (0,1)),
     flag_rejected_at REAL,
+    writeup_ctfd_hold INTEGER NOT NULL DEFAULT 0 CHECK(writeup_ctfd_hold IN (0,1)),
+    writeup_ctfd_flag_digest TEXT,
     error_json TEXT,
     flag_hooked INTEGER NOT NULL DEFAULT 0 CHECK(flag_hooked IN (0,1)),
     writeup_hooked INTEGER NOT NULL DEFAULT 0 CHECK(writeup_hooked IN (0,1)),
@@ -966,6 +968,17 @@ class SolverExchangeCoordinator:
                 )
             if "flag_rejected_at" not in columns:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN flag_rejected_at REAL")
+            if "writeup_ctfd_hold" not in columns:
+                db.execute(
+                    "ALTER TABLE solver_jobs ADD COLUMN writeup_ctfd_hold "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK(writeup_ctfd_hold IN (0,1))"
+                )
+            if "writeup_ctfd_flag_digest" not in columns:
+                db.execute("ALTER TABLE solver_jobs ADD COLUMN writeup_ctfd_flag_digest TEXT")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_solver_ctfd_held_writeup "
+                "ON solver_jobs(updated_at,id) WHERE writeup_ctfd_hold=1"
+            )
             if "account_label" not in columns:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN account_label TEXT NOT NULL DEFAULT ''")
             if "job_mode" not in columns:
@@ -2609,7 +2622,8 @@ class SolverExchangeCoordinator:
                 ),
             )
             db.execute(
-                """UPDATE solver_jobs SET flag_rejected_at=?,flag_hooked=1,
+                """UPDATE solver_jobs SET flag_rejected_at=?,flag_hooked=1,writeup_ctfd_hold=0,
+                     writeup_ctfd_flag_digest=NULL,
                      writeup_hooked=1,cancel_requested=CASE WHEN ? THEN 1 ELSE cancel_requested END,
                      updated_at=? WHERE id=?""",
                 (timestamp, int(active_candidate), timestamp, job_id),
@@ -2637,6 +2651,141 @@ class SolverExchangeCoordinator:
                     "문제 상태가 변경되어 Flag를 오답으로 처리하지 않았습니다.",
                 )
         return self.get(job_id, owner_user_id)
+
+    def finalize_ctfd_held_writeup(
+        self, job_id: str, owner_user_id: str, expected_flag_digest: str,
+    ) -> str:
+        """Publish a held duplicate only after its first CTFd verdict settles.
+
+        Returns pending, incorrect, published, or dropped. The verdict and
+        ownership are checked in the same write transaction as publication.
+        """
+
+        if not _JOB_ID.fullmatch(job_id) or not re.fullmatch(r"[0-9a-f]{64}", expected_flag_digest):
+            raise ExchangeError("invalid_held_writeup", "Invalid held write-up identity.", category="safety")
+        timestamp = self.clock()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT j.*,c.flag AS challenge_flag,c.status AS challenge_status,
+                          c.completion_source AS challenge_completion_source,
+                          c.notes AS challenge_notes,c.ctfd_id AS challenge_ctfd_id,
+                          w.owner_user_id AS workspace_owner
+                   FROM solver_jobs j
+                   LEFT JOIN challenges c ON c.id=j.challenge_id AND c.workspace_id=j.workspace_id
+                   LEFT JOIN workspaces w ON w.id=j.workspace_id
+                   WHERE j.id=? AND j.owner_user_id=?""",
+                (job_id, owner_user_id),
+            ).fetchone()
+            if row is None or not row["writeup_ctfd_hold"]:
+                return "dropped"
+            submission = db.execute(
+                """SELECT s.status,s.result_code,s.ctfd_id,s.connection_generation,
+                          x.generation AS active_generation,x.auto_submit
+                   FROM ctfd_submit_jobs s
+                   LEFT JOIN ctfd_submit_connections x
+                     ON x.workspace_id=s.workspace_id AND x.owner_user_id=s.owner_user_id
+                   WHERE s.workspace_id=? AND s.challenge_id=? AND s.owner_user_id=?
+                     AND s.flag_digest=? AND s.source_solver_job_id IS NOT NULL
+                     AND s.source_solver_job_id<>?""",
+                (row["workspace_id"], row["challenge_id"], owner_user_id,
+                 expected_flag_digest, job_id),
+            ).fetchone()
+            if submission and submission["ctfd_id"] == row["challenge_ctfd_id"]:
+                active = bool(
+                    submission["active_generation"] == submission["connection_generation"]
+                    and submission["auto_submit"]
+                )
+                if (
+                    submission["status"] == "incorrect"
+                    or (submission["status"] == "network_error" and
+                        submission["result_code"] == "remote_submission_incorrect")
+                ) and (
+                    isinstance(row["flag"], str)
+                    and row["writeup_ctfd_flag_digest"] == expected_flag_digest
+                    and secrets.compare_digest(_flag_hook_digest(row["flag"]), expected_flag_digest)
+                    and row["challenge_flag"] == row["flag"]
+                ):
+                    return "incorrect"
+                if active and (
+                    submission["status"] in {"queued", "running", "retry"}
+                    or (submission["status"] == "network_error" and
+                        submission["result_code"] in {"outcome_unknown", "outcome_unknown_checking"})
+                ):
+                    return "pending"
+            if row["status"] in _OPEN_STATUSES or not row["released_ingested"]:
+                return "pending"
+            valid = bool(
+                row["workspace_owner"] == owner_user_id
+                and row["job_mode"] == "solve"
+                and row["status"] == "completed"
+                and row["flag_rejected_at"] is None
+                and isinstance(row["flag"], str)
+                and row["writeup_ctfd_flag_digest"] == expected_flag_digest
+                and secrets.compare_digest(_flag_hook_digest(row["flag"]), expected_flag_digest)
+                and row["challenge_flag"] == row["flag"]
+                and row["challenge_completion_source"] != "manual"
+                and row["writeup_markdown"]
+                and not contains_internal_operation(row["writeup_markdown"])
+            )
+            latest = db.execute(
+                """SELECT id FROM solver_jobs WHERE owner_user_id=? AND workspace_id=?
+                     AND challenge_id=? AND job_mode='solve' AND flag IS NOT NULL
+                     AND flag_rejected_at IS NULL ORDER BY created_at DESC,id DESC LIMIT 1""",
+                (owner_user_id, row["workspace_id"], row["challenge_id"]),
+            ).fetchone()
+            existing = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (row["challenge_id"],),
+            ).fetchone()
+            if not valid or not latest or latest["id"] != job_id or existing is not None:
+                # A newer result, manual edit, or failed job owns the view.
+                # Retain the private event log but never enqueue its file hook.
+                db.execute(
+                    """UPDATE solver_jobs SET writeup_ctfd_hold=0,writeup_ctfd_flag_digest=NULL,
+                           writeup_hooked=1,
+                           updated_at=? WHERE id=? AND writeup_ctfd_hold=1""",
+                    (timestamp, job_id),
+                )
+                return "dropped"
+            merged_notes = merge_generated_writeup(row["challenge_notes"], row["writeup_markdown"])
+            stamp = _utc_stamp(timestamp)
+            db.execute(
+                """INSERT INTO challenge_writeups(challenge_id,markdown,created_at,updated_at)
+                   VALUES(?,?,?,?)""",
+                (row["challenge_id"], row["writeup_markdown"], stamp, stamp),
+            )
+            changed = db.execute(
+                """UPDATE challenges SET status='solved',previous_status='flag_found',
+                     completion_source='agent',notes=?,updated_at=?
+                   WHERE id=? AND workspace_id=? AND flag=?
+                     AND (completion_source IS NULL OR completion_source!='manual')""",
+                (merged_notes, stamp, row["challenge_id"], row["workspace_id"], row["flag"]),
+            ).rowcount
+            if changed != 1:
+                raise ExchangeError("held_writeup_superseded", "Held write-up source changed.")
+            db.execute(
+                """UPDATE solver_jobs SET writeup_ctfd_hold=0,writeup_ctfd_flag_digest=NULL,
+                     writeup_hooked=0,
+                     updated_at=? WHERE id=? AND writeup_ctfd_hold=1""",
+                (timestamp, job_id),
+            )
+        return "published"
+
+    def discard_ctfd_held_writeup(
+        self, job_id: str, owner_user_id: str, expected_flag_digest: str,
+    ) -> None:
+        """Acknowledge a skipped wrong candidate without touching newer data."""
+
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """UPDATE solver_jobs SET writeup_ctfd_hold=0,
+                     writeup_ctfd_flag_digest=NULL,writeup_hooked=1,updated_at=?
+                   WHERE id=? AND owner_user_id=? AND writeup_ctfd_hold=1
+                     AND writeup_ctfd_flag_digest=?""",
+                (self.clock(), job_id, owner_user_id, expected_flag_digest),
+            )
 
     def has_open_challenge(
         self,
@@ -4960,8 +5109,26 @@ class SolverExchangeCoordinator:
                     updates.update(status="writing", writeup_markdown=event["writeup_markdown"])
                 elif manual_override:
                     updates.update(status="writing", cancel_requested=1, flag_hooked=1, writeup_hooked=1)
+                elif (
+                    (current["writeup_ctfd_hold"] and
+                     current["writeup_ctfd_flag_digest"] == _flag_hook_digest(event["flag"]))
+                    or _pending_other_ctfd_verdict(db, current, event["flag"])
+                ):
+                    # The first solver's identical submission can still fail.
+                    # Keep this draft private until that verdict is durable;
+                    # the CTFd reconciler publishes or rejects it after release.
+                    updates.update(
+                        status="writing", writeup_markdown=event["writeup_markdown"],
+                        writeup_ctfd_hold=1,
+                        writeup_ctfd_flag_digest=_flag_hook_digest(event["flag"]),
+                    )
+                    if current["writeup_at"] is None:
+                        updates["writeup_at"] = timestamp
                 else:
-                    updates.update(status="writing", writeup_markdown=event["writeup_markdown"])
+                    updates.update(
+                        status="writing", writeup_markdown=event["writeup_markdown"],
+                        writeup_ctfd_hold=0, writeup_ctfd_flag_digest=None,
+                    )
                     if current["writeup_at"] is None:
                         updates["writeup_at"] = timestamp
                     writeup_timestamp = _utc_stamp(timestamp)
@@ -5272,6 +5439,7 @@ class SolverExchangeCoordinator:
                 """SELECT id FROM solver_jobs
                    WHERE (flag IS NOT NULL AND flag_hooked=0)
                       OR (writeup_markdown IS NOT NULL AND writeup_hooked=0
+                          AND writeup_ctfd_hold=0
                           AND (job_mode<>'writeup_refine'
                                OR (status='completed' AND released_ingested=1)))
                    ORDER BY updated_at,id LIMIT ?""",
@@ -5334,6 +5502,7 @@ class SolverExchangeCoordinator:
             and row["writeup_markdown"]
             and row["flag_hooked"]
             and not row["writeup_hooked"]
+            and not row["writeup_ctfd_hold"]
             and (row["job_mode"] != "writeup_refine" or refinement_released)
         ):
             if contains_internal_operation(row["writeup_markdown"]):
@@ -6638,6 +6807,36 @@ def _flag_hook_digest(flag: str) -> str:
     """Identify one candidate without adding another plaintext flag copy."""
 
     return hashlib.sha256(flag.encode("utf-8")).hexdigest()
+
+
+def _pending_other_ctfd_verdict(db: sqlite3.Connection, job: Mapping[str, Any], flag: str) -> bool:
+    """Hold a duplicate's write-up while the first same-Flag verdict is unknown.
+
+    This is deliberately limited to an existing, active CTFd connection and a
+    different solver job. It does not alter standalone or manual solves.
+    """
+
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ctfd_submit_jobs'"
+    ).fetchone():
+        return False
+    return db.execute(
+        """SELECT 1 FROM ctfd_submit_jobs s
+           JOIN ctfd_submit_connections x
+             ON x.workspace_id=s.workspace_id AND x.owner_user_id=s.owner_user_id
+            AND x.generation=s.connection_generation AND x.auto_submit=1
+           JOIN challenges c ON c.id=s.challenge_id AND c.workspace_id=s.workspace_id
+           WHERE s.workspace_id=? AND s.challenge_id=? AND s.owner_user_id=?
+             AND s.flag_digest=? AND s.ctfd_id=c.ctfd_id
+             AND s.completion_source='agent' AND s.source_solver_job_id IS NOT NULL
+             AND s.source_solver_job_id<>?
+             AND (s.status IN ('queued','running','retry','incorrect')
+                  OR (s.status='network_error' AND s.result_code IN
+                      ('outcome_unknown','outcome_unknown_checking',
+                       'remote_submission_incorrect'))) LIMIT 1""",
+        (job["workspace_id"], job["challenge_id"], job["owner_user_id"],
+         _flag_hook_digest(flag), job["id"]),
+    ).fetchone() is not None
 
 
 def _public_guidance(row: Mapping[str, Any]) -> dict[str, Any]:
