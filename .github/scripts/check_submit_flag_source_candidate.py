@@ -35,7 +35,8 @@ class SourceCandidateFeedbackTests(unittest.TestCase):
                 stderr = io.StringIO()
                 with redirect_stderr(stderr):
                     self.assertEqual(main([source_flag]), 65)
-                self.assertIn("independent verification", stderr.getvalue())
+                self.assertIn("automatic handoff cannot independently verify", stderr.getvalue())
+                self.assertIn("operator review", stderr.getvalue())
                 self.assertNotIn(source_flag, stderr.getvalue())
                 self.assertFalse((workdir / ".flag-candidate").exists())
 
