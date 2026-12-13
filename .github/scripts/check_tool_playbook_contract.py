@@ -162,7 +162,8 @@ class ToolPlaybookContract(unittest.TestCase):
             self.assertIn("For local pwntools processes use pipes", early)
             self.assertIn("gdb -q -nx -batch", early)
             self.assertIn("Do not repeat a failed PTY/corefile approach", early)
-            self.assertIn("use `ctf-guest` to keep a guest alive", early)
+            self.assertIn("use `ctf-guest` for a noninteractive batch run", early)
+            self.assertIn("job-local `tmux` PTY", early)
             self.assertEqual(quick, asset("skill_pwn_quick.md").rstrip("\n") + "\n")
             self.assertEqual(full, asset("skill_pwn.md").rstrip("\n") + "\n")
             self.assertLess(len(quick), len(full) // 4)
@@ -238,6 +239,7 @@ class ToolPlaybookContract(unittest.TestCase):
         self.assertIn("qemu-x86_64 -g 1234", pwn)
         self.assertIn("## Full-system emulation: observe and reuse the guest", pwn)
         self.assertIn("ctf-guest wait vm --contains", pwn)
+        self.assertIn("tmux -S \"$PWD/tmp/guest.sock\" send-keys", pwn)
         self.assertIn("confirm the exploit once from a fresh boot", pwn)
 
         forensics = asset("skill_forensics.md")

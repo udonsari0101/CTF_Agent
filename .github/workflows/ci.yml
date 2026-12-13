@@ -365,6 +365,8 @@ jobs:
         run: python .github/scripts/check_tool_playbook_contract.py
       - name: Check detached guest lifecycle
         run: python .github/scripts/check_ctf_guest.py
+      - name: Check interactive pwn guest session
+        run: python .github/scripts/check_pwn_tmux_session.py
       - name: Check opt-in web entry variant
         run: python .github/scripts/check_web_entry_variant.py
       - name: Check job-local Chromium profile isolation

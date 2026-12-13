@@ -181,7 +181,7 @@ gdb -q ./chall -ex 'b *cmp_site' -ex run -ex 'x/s $rsi' -ex 'p/d (int)$rax' -ex 
 
 ## Full-system emulation: observe and reuse the guest
 
-Inspect the supplied launch script for the architecture, rootfs, serial channel, and expected readiness or test-completion markers. A guest running in the foreground can consume an entire shell-tool timeout. Use `ctf-guest` to detach it inside this job and poll its serial log with short bounded calls:
+Inspect the supplied launch script for the architecture, rootfs, serial channel, and expected readiness or test-completion markers. A guest running in the foreground can consume an entire shell-tool timeout. For a **noninteractive batch run**, use `ctf-guest` to detach it inside this job and poll its serial log with short bounded calls:
 
 ```
 ctf-guest start vm -- qemu-system-ARCH -nographic ...
@@ -193,7 +193,20 @@ ctf-guest stop vm
 
 `start` records the process and log under `tmp/guests/vm/`. Launch QEMU directly or through a wrapper that `exec`s it; a wrapper that daemonizes into another process group cannot be managed by this helper. `wait` looks for a **literal** marker in that run's log: exit 0 means it appeared, 3 means the guest is alive without it, and 4 means the process died. Repeat a short wait if the boot exceeds one tool call; inspect the saved serial log after a missing marker. Prefer a target-specific completion or failure marker over `sleep` for batch runs so a fast result ends the wait early. Readiness is only an emulator observation, never proof of a working exploit or Flag.
 
-`ctf-guest` redirects guest stdout/stderr to a log and gives it no stdin. Reuse the same guest only when the test protocol exposes a separate socket or debug interface for another independent input and the prior test did not corrupt its state. If a changed initramfs or crashed guest needs a restart, stop the old process first. Before relying on a reused-guest result, confirm the exploit once from a fresh boot. Do cheap component tests outside the full VM where they preserve the relevant behavior, then reserve full boots for integration. A cross-architecture guest uses TCG. For a guest supported by the host CPU, consider KVM only when this job can open `/dev/kvm` read/write and the supplied launch configuration permits it; never assume device exposure or nested virtualization.
+`ctf-guest` redirects guest stdout/stderr to a log and gives it no stdin. A QEMU `-nographic` guest whose login shell reads standard input therefore needs a PTY. The image already has `tmux`; keep its socket in this job's `tmp/` directory and attach a serial log immediately:
+
+```
+mkdir -p tmp
+tmux -S "$PWD/tmp/guest.sock" new-session -d -s vm -c "<directory containing run.sh>" './run.sh'
+tmux -S "$PWD/tmp/guest.sock" pipe-pane -t vm -o "cat >> '$PWD/tmp/guest-serial.log'"
+tmux -S "$PWD/tmp/guest.sock" display-message -p -t vm '#{pane_pid}'
+tmux -S "$PWD/tmp/guest.sock" capture-pane -p -t vm -S -2000   # look for a real boot marker
+tmux -S "$PWD/tmp/guest.sock" send-keys -t vm 'one test input' Enter
+tmux -S "$PWD/tmp/guest.sock" capture-pane -p -t vm -S -2000   # inspect the response
+tmux -S "$PWD/tmp/guest.sock" kill-server                      # before a required fresh boot
+```
+
+Replace the run directory and input with the actual target. Run each command from the same challenge workdir so `$PWD/tmp/guest.sock` stays the same; each shell call is a new process, but the tmux server retains the PTY. `pipe-pane` writes the complete observed serial stream, while `capture-pane` shows recent screen history. If an initial marker appears before `pipe-pane` attaches, inspect `capture-pane`. Reuse the same guest only when its state still permits another independent input. If a changed initramfs or crashed guest needs a restart, stop the old process first. Before relying on a reused-guest result, confirm the exploit once from a fresh boot. Do cheap component tests outside the full VM where they preserve the relevant behavior, then reserve full boots for integration. A cross-architecture guest uses TCG. For a guest supported by the host CPU, consider KVM only when this job can open `/dev/kvm` read/write and the supplied launch configuration permits it; never assume device exposure or nested virtualization.
 
 ## Kernel pwn primer (challenge ships `bzImage` + `rootfs.cpio` + `run.sh`)
 

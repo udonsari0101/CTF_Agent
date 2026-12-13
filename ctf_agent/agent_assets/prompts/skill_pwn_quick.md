@@ -11,7 +11,7 @@ Use this short guide to choose the first experiment. The full, unchanged playboo
 
 The solver sandbox may not provide a working PTY or core dump. For local pwntools processes use pipes when an interactive terminal is unnecessary; for offsets use direct `gdb -q -nx -batch` with a matching input transcript. Do not repeat a failed PTY/corefile approach. Check `command -v` before relying on optional tools. The sandbox does not expose Docker to solve jobs.
 
-For a full-system QEMU or firmware target, use `ctf-guest` to keep a guest alive across shell calls, poll an observed serial marker instead of a fixed sleep, and stop it before a fresh boot. See `../../skills/pwn_kernel_arch.md`; a ready marker does not prove the exploit worked.
+For full-system QEMU or firmware, use `ctf-guest` for a noninteractive batch run or a job-local `tmux` PTY when the guest needs terminal input. Poll observed output instead of a fixed sleep, and stop the old guest before a fresh boot. See `../../skills/pwn_kernel_arch.md`; a ready marker does not prove the exploit worked.
 
 ## Open a reference when the primitive requires it
 
