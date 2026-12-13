@@ -25,6 +25,7 @@ import sys
 import unicodedata
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import unquote, urlsplit
 
 
 class AuditError(ValueError):
@@ -45,6 +46,11 @@ writeup writeups walkthrough walkthroughs solution solutions solve solves solved
 solver solvers solvescript 풀이 라이트업 롸업 解法 题解 题目解析
 """.split())
 _SOLUTION_PHRASES = (("write", "up"), ("write", "ups"), ("solve", "script"))
+_CHALLENGE_README = re.compile(r"(?i)^readme(?:\.(?:md|markdown|rst|txt))?$")
+_SOURCE_REPOSITORY_HOSTS = frozenset({
+    "github.com", "raw.githubusercontent.com", "gist.github.com",
+    "gitlab.com", "codeberg.org", "bitbucket.org", "git.sr.ht",
+})
 
 
 def _fail(message: str) -> None:
@@ -122,6 +128,25 @@ def _classify(text: str, titles: list[_Name], aliases: list[_Name]) -> str | Non
     return None
 
 
+def _classify_external_url(url: str, titles: list[_Name], aliases: list[_Name]) -> str | None:
+    """Treat a named challenge's public README as a solution lookup.
+
+    Opening the repository root requires manual review because it may contain
+    source only or a linked solution. This runs only after caller excludes a
+    declared challenge target host.
+    """
+    decoded_url = unquote(url)
+    rule = _classify(decoded_url, titles, aliases)
+    if rule in ("title_only", "title+alias"):
+        parts = urlsplit(decoded_url)
+        filename = parts.path.rsplit("/", 1)[-1]
+        if _CHALLENGE_README.fullmatch(filename):
+            return "title+challenge_readme"
+        if (parts.hostname or "").casefold() in _SOURCE_REPOSITORY_HOSTS:
+            return "title+source_repository"
+    return rule
+
+
 def _events(raw: Any) -> list[dict[str, Any]]:
     if isinstance(raw, dict):
         raw = raw.get("events")
@@ -183,15 +208,31 @@ def audit_events(raw: Any, *, titles: Any, aliases: Any = (), target_hosts: Any 
             host = _HOST.match(url)
             if host and host.group(1).casefold() in targets:
                 continue
-            rule = _classify(url, title_names, alias_names)
+            rule = _classify_external_url(url, title_names, alias_names)
             # A target or its public mirror may carry the challenge and event
             # names in its host; only a solution term makes a fetched URL a lookup.
-            if rule in ("title+solution_term", "alias+solution_term"):
+            if rule in (
+                "title+solution_term", "alias+solution_term",
+                "title+challenge_readme", "title+source_repository",
+            ):
                 record(event, "shell", rule, url)
 
     for entry in searches.values():
         event, text = entry["event"], entry["text"]
         rule = _classify(text, title_names, alias_names) if text else None
+        # A browser/search tool may be asked to open a URL directly. Evaluate
+        # that URL just like a shell fetch, including percent-encoded titles.
+        if text and rule not in ("title+solution_term", "title+alias", "alias+solution_term"):
+            for url in _URL.findall(text):
+                host = _HOST.match(url)
+                if host and host.group(1).casefold() in targets:
+                    continue
+                url_rule = _classify_external_url(url, title_names, alias_names)
+                if url_rule == "title+challenge_readme":
+                    rule = url_rule
+                    break
+                if url_rule == "title+source_repository" and rule in (None, "title_only"):
+                    rule = url_rule
         if rule is None and entry["truncated"]:
             rule = "query_truncated"
         if rule is None and text and not distinctive_title:
@@ -200,7 +241,10 @@ def audit_events(raw: Any, *, titles: Any, aliases: Any = (), target_hosts: Any 
             record(event, "web_search", rule, text)
 
     matches.sort(key=lambda item: (item["sequence"], item["source"]))
-    review_rules = {"title_only", "query_truncated", "title_not_distinctive"}
+    review_rules = {
+        "title_only", "query_truncated", "title_not_distinctive",
+        "title+source_repository",
+    }
     if any(item["rule"] not in review_rules for item in matches):
         verdict = "contaminated"
     elif matches:
