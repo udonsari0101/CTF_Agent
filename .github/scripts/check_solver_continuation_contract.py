@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import uuid
 from contextlib import closing
@@ -24,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from ctf_agent.solver_continuation import (  # noqa: E402
+    SNAPSHOT_FREE_RESERVE,
     WORKDIR_REL,
     capture_snapshot,
     read_input,
@@ -31,6 +33,7 @@ from ctf_agent.solver_continuation import (  # noqa: E402
     stage_workspace_only,
     workspace_baseline,
 )
+import ctf_agent.solver_continuation as continuation_module  # noqa: E402
 from ctf_agent.solver import ModelConfiguration  # noqa: E402
 from ctf_agent.db import Settings, connect, initialize  # noqa: E402
 from ctf_agent.solver_retry import RetryCheckpoint, decode_checkpoint, encode_checkpoint  # noqa: E402
@@ -57,6 +60,80 @@ SESSION_ID = "12345678-1234-1234-1234-123456789abc"
 
 
 class ContinuationContractTests(unittest.TestCase):
+    def test_small_snapshot_uses_actual_size_for_space_guard(self) -> None:
+        available = SNAPSHOT_FREE_RESERVE + 64 * 1024 * 1024
+        with patch(
+            "ctf_agent.solver_continuation.shutil.disk_usage",
+            return_value=SimpleNamespace(free=available),
+        ):
+            metadata = self._capture("codex")
+        self.assertLess(metadata["archive_size"], 1024 * 1024)
+
+    def test_snapshot_does_not_consume_free_space_reserve(self) -> None:
+        with patch(
+            "ctf_agent.solver_continuation.shutil.disk_usage",
+            return_value=SimpleNamespace(free=SNAPSHOT_FREE_RESERVE - 1),
+        ):
+            self.assertFalse(capture_snapshot(
+                self.active, self.old, "codex", SESSION_ID, INPUT_SHA256,
+                self.baseline,
+            ))
+        self.assertFalse((self.active / "continuation").exists())
+
+    def test_large_snapshot_still_needs_proportional_space(self) -> None:
+        with (self.workdir / "large.bin").open("wb") as stream:
+            stream.truncate(32 * 1024 * 1024)
+        with patch(
+            "ctf_agent.solver_continuation.shutil.disk_usage",
+            return_value=SimpleNamespace(free=SNAPSHOT_FREE_RESERVE + 2 * 1024 * 1024),
+        ):
+            self.assertFalse(capture_snapshot(
+                self.active, self.old, "codex", SESSION_ID, INPUT_SHA256,
+                self.baseline,
+            ))
+        self.assertFalse((self.active / "continuation").exists())
+
+    def test_snapshot_rechecks_space_after_archive_creation(self) -> None:
+        with patch(
+            "ctf_agent.solver_continuation.shutil.disk_usage",
+            side_effect=[
+                SimpleNamespace(free=SNAPSHOT_FREE_RESERVE + 64 * 1024 * 1024),
+                SimpleNamespace(free=SNAPSHOT_FREE_RESERVE - 1),
+            ],
+        ):
+            self.assertFalse(capture_snapshot(
+                self.active, self.old, "codex", SESSION_ID, INPUT_SHA256,
+                self.baseline,
+            ))
+        self.assertFalse((self.active / "continuation").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ctime is needed for this check")
+    def test_snapshot_rejects_same_size_mtime_restored_change(self) -> None:
+        target = self.workdir / "notes" / "ANALYSIS.md"
+        original_source_files = continuation_module._source_files
+
+        def change_after_inventory(*args):
+            yield from original_source_files(*args)
+            before = target.stat()
+            time.sleep(0.01)
+            original = target.read_bytes()
+            target.write_bytes(b"X" + original[1:])
+            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = target.stat()
+            self.assertEqual(after.st_size, before.st_size)
+            self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+            self.assertNotEqual(after.st_ctime_ns, before.st_ctime_ns)
+
+        with patch(
+            "ctf_agent.solver_continuation._source_files",
+            side_effect=change_after_inventory,
+        ):
+            self.assertFalse(capture_snapshot(
+                self.active, self.old, "codex", SESSION_ID, INPUT_SHA256,
+                self.baseline,
+            ))
+        self.assertFalse((self.active / "continuation").exists())
+
     def test_added_companion_service_port_preserves_remote_session(self) -> None:
         original = "Find a way through DreamFlow and read the flag."
         added = (
