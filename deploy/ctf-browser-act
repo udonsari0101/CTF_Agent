@@ -655,6 +655,19 @@ def _attach_api_capture(context, observations: dict) -> dict[object, str]:
     return initiators
 
 
+def _redirect_root(request):
+    """Identify the first request in a redirect chain without following polls."""
+    for _ in range(32):
+        try:
+            previous = getattr(request, "redirected_from", None)
+        except PlaywrightError:
+            break
+        if previous is None or previous is request:
+            break
+        request = previous
+    return request
+
+
 def _drain_pending_api_requests(page, pending: dict[object, str],
                                 observations: dict, limit_ms: int) -> None:
     """Give already-started same-origin API calls a bounded chance to finish.
@@ -664,24 +677,31 @@ def _drain_pending_api_requests(page, pending: dict[object, str],
     applications may keep an API request open indefinitely.
     """
 
-    watched = set(pending)
+    initial = set(pending)
+    watched = {_redirect_root(request) for request in initial}
+
+    def watched_remaining() -> int:
+        return sum(_redirect_root(request) in watched for request in pending)
+
     started = time.monotonic()
     interrupted = False
-    while watched.intersection(pending) and (
-            remaining := limit_ms - (time.monotonic() - started) * 1000) > 0:
+    while watched_remaining():
+        remaining = limit_ms - (time.monotonic() - started) * 1000
+        if remaining <= 0:
+            break
         try:
             page.wait_for_timeout(min(50, max(1, int(remaining))))
         except PlaywrightError:
             interrupted = True
             break
     elapsed_ms = max(0, (time.monotonic() - started) * 1000)
-    watched_remaining = len(watched.intersection(pending))
+    unfinished = watched_remaining()
     observations["api_capture_wait"] = {
         "waited_ms": int(elapsed_ms),
-        "initial_pending_requests": len(watched),
-        "watched_requests_remaining": watched_remaining,
+        "initial_pending_requests": len(initial),
+        "watched_requests_remaining": unfinished,
         "pending_requests": len(pending),
-        "deadline_reached": bool(watched_remaining) and not interrupted and elapsed_ms >= limit_ms,
+        "deadline_reached": bool(unfinished) and not interrupted and elapsed_ms >= limit_ms,
         "interrupted": interrupted,
     }
 

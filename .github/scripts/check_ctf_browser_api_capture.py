@@ -456,14 +456,20 @@ class ApiCaptureTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=5)
 
-    def test_real_cli_drains_inflight_click_json_before_reporting(self) -> None:
+    def _real_cli_click_json(self, *, redirect: bool) -> dict:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                if self.path.startswith("/api?"):
+                if redirect and self.path.startswith("/api-start?"):
+                    self.send_response(307)
+                    self.send_header("Location", "/api-final")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/api-start?") or self.path == "/api-final":
                     time.sleep(0.8)
                     body, mime = b'{"answer":"observed"}', "application/json"
                 else:
-                    body = b'<button id="go" onclick="fetch(\'/api?token=private\')">go</button>'
+                    body = b'<button id="go" onclick="fetch(\'/api-start?token=private\')">go</button>'
                     mime = "text/html"
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
@@ -509,22 +515,33 @@ class ApiCaptureTests(unittest.TestCase):
                     with patch.object(browser, "_load_browser_guard", return_value=guard), \
                          redirect_stdout(stdout), redirect_stderr(stderr):
                         status = browser.main([
-                            "--capture-api-json", "--steps=steps.json",
+                            "--capture-api-json", "--api-drain-ms=5000", "--steps=steps.json",
                             f"http://127.0.0.1:{server.server_port}/",
                         ])
                 finally:
                     os.chdir(previous)
                 self.assertEqual(status, 0, stderr.getvalue())
                 result = json.loads(stdout.getvalue())
-                self.assertEqual(result["api_json"][0]["body"], {"answer": "observed"})
-                self.assertGreaterEqual(result["api_capture_wait"]["initial_pending_requests"], 1)
-                self.assertEqual(result["api_capture_wait"]["watched_requests_remaining"], 0)
-                self.assertFalse(result["api_capture_wait"]["deadline_reached"])
                 self.assertNotIn("token=private", stdout.getvalue())
+                return result
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+    def test_real_cli_drains_inflight_click_json_before_reporting(self) -> None:
+        result = self._real_cli_click_json(redirect=False)
+        self.assertEqual(result["api_json"][0]["body"], {"answer": "observed"})
+        self.assertGreaterEqual(result["api_capture_wait"]["initial_pending_requests"], 1)
+        self.assertEqual(result["api_capture_wait"]["watched_requests_remaining"], 0)
+        self.assertFalse(result["api_capture_wait"]["deadline_reached"])
+
+    def test_real_cli_drains_redirected_click_json(self) -> None:
+        result = self._real_cli_click_json(redirect=True)
+        self.assertEqual(result["api_json"][0]["body"], {"answer": "observed"})
+        self.assertGreaterEqual(result["api_capture_wait"]["initial_pending_requests"], 1)
+        self.assertEqual(result["api_capture_wait"]["watched_requests_remaining"], 0)
+        self.assertFalse(result["api_capture_wait"]["deadline_reached"])
 
     def test_api_drain_has_no_browser_wait_without_pending_request(self) -> None:
         class Page:
@@ -567,6 +584,33 @@ class ApiCaptureTests(unittest.TestCase):
         self.assertEqual(observations["api_capture_wait"]["initial_pending_requests"], 1)
         self.assertEqual(observations["api_capture_wait"]["watched_requests_remaining"], 0)
         self.assertEqual(observations["api_capture_wait"]["pending_requests"], 1)
+        self.assertFalse(observations["api_capture_wait"]["deadline_reached"])
+
+    def test_redirect_hop_remains_in_initial_drain(self) -> None:
+        class RedirectRequest:
+            def __init__(self, previous=None) -> None:
+                self.redirected_from = previous
+
+        first = RedirectRequest()
+        second = RedirectRequest(first)
+        pending = {first: "initial"}
+
+        class Page:
+            calls = 0
+
+            def wait_for_timeout(self, _milliseconds: int) -> None:
+                self.calls += 1
+                if self.calls == 1:
+                    pending.pop(first)
+                    pending[second] = "redirect"
+                else:
+                    pending.pop(second)
+
+        page = Page()
+        observations: dict = {}
+        browser._drain_pending_api_requests(page, pending, observations, 1000)
+        self.assertEqual(page.calls, 2)
+        self.assertEqual(observations["api_capture_wait"]["watched_requests_remaining"], 0)
         self.assertFalse(observations["api_capture_wait"]["deadline_reached"])
 
     def test_finished_request_stays_pending_until_body_is_recorded(self) -> None:
@@ -620,11 +664,11 @@ class ApiCaptureTests(unittest.TestCase):
                 callbacks[name] = callback
 
         pending = browser._attach_api_capture(Context(), self.observations)
-        request = SimpleNamespace(
-            resource_type="fetch", method="GET",
-            frame=SimpleNamespace(url="https://target.test/page"),
-            url="https://other.test/long-poll",
-        )
+        request = type("Request", (), {
+            "resource_type": "fetch", "method": "GET",
+            "frame": SimpleNamespace(url="https://target.test/page"),
+            "url": "https://other.test/long-poll",
+        })()
         callbacks["request"](request)
         self.assertEqual(pending, {})
 
