@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+from contextlib import redirect_stdout
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from io import StringIO
 import os
 from pathlib import Path
 import re
@@ -12,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 HELPER = Path(__file__).resolve().parents[2] / "deploy" / "ctf-guest"
@@ -240,6 +245,119 @@ class GuestFifo(unittest.TestCase):
         while self._run("status", "dying").returncode == 0 and time.monotonic() < until:
             time.sleep(0.05)
         self.assertEqual(self._run("send", "dying", "--text", "again").returncode, 4)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux FIFO and procfs required")
+class GuestFifoEdgeCases(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="ctf-guest-fifo-edge-")
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.log = self.directory / "serial-1.log"
+        self.log.write_bytes(b"")
+        self.state = {"pid": 1, "start_ticks": 1, "started_monotonic": 0,
+                      "log": self.log.name}
+        loader = SourceFileLoader("ctf_guest_fifo_subject", str(HELPER))
+        spec = spec_from_loader(loader.name, loader)
+        self.subject = module_from_spec(spec)
+        loader.exec_module(self.subject)
+
+    def _patch_state(self):
+        return mock.patch.multiple(
+            self.subject,
+            _paths=mock.DEFAULT,
+            _read_state=mock.DEFAULT,
+        )
+
+    def test_wait_scans_marker_written_at_death(self) -> None:
+        output = StringIO()
+
+        def exit_with_marker(_state):
+            self.log.write_bytes(b"TARGET")
+            return False
+
+        with self._patch_state() as patched:
+            patched["_paths"].return_value = (self.directory, self.directory / ".lock",
+                                               self.directory / "state.json")
+            patched["_read_state"].return_value = self.state
+            with mock.patch.object(self.subject, "_same_guest_group", side_effect=exit_with_marker):
+                with redirect_stdout(output):
+                    result = self.subject._wait("edge", "TARGET", 0)
+        self.assertEqual(result, 0, output.getvalue())
+        self.assertIn("marker=observed", output.getvalue())
+
+    def test_wait_deadline_crossed_before_sleep_returns_cursor(self) -> None:
+        output = StringIO()
+
+        def checked_sleep(duration):
+            if duration < 0:
+                raise ValueError("negative sleep")
+
+        with self._patch_state() as patched:
+            patched["_paths"].return_value = (self.directory, self.directory / ".lock",
+                                               self.directory / "state.json")
+            patched["_read_state"].return_value = self.state
+            with mock.patch.object(self.subject, "_same_guest_group", return_value=True), \
+                 mock.patch.object(self.subject.time, "monotonic",
+                                   side_effect=[0.0, 0.5, 1.1, 1.2]), \
+                 mock.patch.object(self.subject.time, "sleep", side_effect=checked_sleep):
+                with redirect_stdout(output):
+                    result = self.subject._wait("edge", "TARGET", 1, "serial-1:0")
+        self.assertEqual(result, 3, output.getvalue())
+        self.assertIn("cursor=serial-1:0", output.getvalue())
+
+    def test_send_broken_pipe_does_not_label_live_guest_dead(self) -> None:
+        fifo = self.directory / "stdin.fifo"
+        os.mkfifo(fifo, 0o600)
+        info = fifo.lstat()
+        self.state.update(stdin="fifo", stdin_id=[info.st_dev, info.st_ino])
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        output = StringIO()
+        with self._patch_state() as patched:
+            patched["_paths"].return_value = (self.directory, self.directory / ".lock",
+                                               self.directory / "state.json")
+            patched["_read_state"].return_value = self.state
+            with mock.patch.object(self.subject, "_same_guest_group", return_value=True), \
+                 mock.patch.object(self.subject.os, "write", side_effect=BrokenPipeError()):
+                with redirect_stdout(output):
+                    result = self.subject._send("edge", "hello", None, False)
+        self.assertEqual(result, 5, output.getvalue())
+        self.assertIn("state=running input=closed", output.getvalue())
+
+    def test_retry_cursor_works_when_next_marker_is_longer(self) -> None:
+        self.log.write_bytes(b"log")
+        with self._patch_state() as patched:
+            patched["_paths"].return_value = (self.directory, self.directory / ".lock",
+                                               self.directory / "state.json")
+            patched["_read_state"].return_value = self.state
+            with mock.patch.object(self.subject, "_same_guest_group", return_value=True):
+                first = StringIO()
+                with redirect_stdout(first):
+                    self.assertEqual(self.subject._wait("edge", "X", 0, "serial-1:0"), 3)
+                cursor = CURSOR.search(first.getvalue()).group(1)
+                with self.log.open("ab") as stream:
+                    stream.write(b"in: ")
+                second = StringIO()
+                with redirect_stdout(second):
+                    result = self.subject._wait("edge", "login: ", 0, cursor)
+        self.assertEqual(result, 0, second.getvalue())
+
+    def test_failed_mkfifo_preserves_colliding_file(self) -> None:
+        fifo = self.directory / "stdin.fifo"
+
+        def collide(path, _mode):
+            Path(path).write_text("belongs to another process", encoding="utf-8")
+            raise FileExistsError("colliding path")
+
+        with self._patch_state() as patched:
+            patched["_paths"].return_value = (self.directory, self.directory / ".lock",
+                                               self.directory / "state.json")
+            patched["_read_state"].return_value = None
+            with mock.patch.object(self.subject.os, "mkfifo", side_effect=collide):
+                with self.assertRaises(FileExistsError):
+                    self.subject._start("edge", [sys.executable, "-c", "pass"], "fifo")
+        self.assertEqual(fifo.read_text(encoding="utf-8"), "belongs to another process")
 
 
 if __name__ == "__main__":
