@@ -363,6 +363,10 @@ jobs:
         run: python .github/scripts/check_cli_version_monitor.py
       - name: Check tool playbook contract
         run: python .github/scripts/check_tool_playbook_contract.py
+      - name: Check detached guest lifecycle
+        run: python .github/scripts/check_ctf_guest.py
+      - name: Check interactive pwn guest session
+        run: python .github/scripts/check_pwn_tmux_session.py
       - name: Check opt-in web entry variant
         run: python .github/scripts/check_web_entry_variant.py
       - name: Check job-local Chromium profile isolation
@@ -372,7 +376,7 @@ jobs:
       - name: Check scripts and local stack
         run: |
           python -m compileall -q ctf_agent deploy/local-compose.py deploy/local_runtime.py scripts/package_local_release.py
-          python -m py_compile deploy/ctf-browser-act deploy/image-smoke.py
+          python -m py_compile deploy/ctf-browser-act deploy/ctf-guest deploy/image-smoke.py
           python -m py_compile installer/installer/uninstall.py installer/installer/storage_control.py
           for script in ctf_agent/web/*.js ctf_agent/web/i18n/*.js; do node --check "$script"; done
           bash -n installer/installer/install.sh

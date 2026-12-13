@@ -162,6 +162,8 @@ class ToolPlaybookContract(unittest.TestCase):
             self.assertIn("For local pwntools processes use pipes", early)
             self.assertIn("gdb -q -nx -batch", early)
             self.assertIn("Do not repeat a failed PTY/corefile approach", early)
+            self.assertIn("use `ctf-guest` for a noninteractive batch run", early)
+            self.assertIn("job-local `tmux` PTY", early)
             self.assertEqual(quick, asset("skill_pwn_quick.md").rstrip("\n") + "\n")
             self.assertEqual(full, asset("skill_pwn.md").rstrip("\n") + "\n")
             self.assertLess(len(quick), len(full) // 4)
@@ -199,6 +201,8 @@ class ToolPlaybookContract(unittest.TestCase):
         for executable in ("ffuf", "gp", "qemu-x86_64", "ghidra_headless", "jadx", "stegseek"):
             self.assertIn(executable, dockerfile + smoke)
             self.assertIn(executable, smoke, f"{executable} needs image smoke coverage")
+        self.assertIn("qemu-system-arm", dockerfile)
+        self.assertIn('("qemu-system-aarch64", ("--version",))', smoke)
         for package in ("fpylll", "owiener", "pwntools", "sympy", "z3-solver", "pillow"):
             self.assertIn(package, dependencies.lower())
         self.assertIn("The image includes", asset("skill_forensics.md"))
@@ -235,6 +239,10 @@ class ToolPlaybookContract(unittest.TestCase):
         self.assertIn("seccomp-tools disasm filter.bpf", pwn)
         self.assertIn("may be denied by the container's host seccomp policy", pwn)
         self.assertIn("qemu-x86_64 -g 1234", pwn)
+        self.assertIn("## Full-system emulation: observe and reuse the guest", pwn)
+        self.assertIn("ctf-guest wait vm --contains", pwn)
+        self.assertIn("tmux -S \"$PWD/tmp/guest.sock\" send-keys", pwn)
+        self.assertIn("confirm the exploit once from a fresh boot", pwn)
 
         forensics = asset("skill_forensics.md")
         self.assertIn("command -v zsteg", forensics)

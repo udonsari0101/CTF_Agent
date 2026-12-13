@@ -220,6 +220,7 @@ with tempfile.TemporaryDirectory(prefix="ctf-image-check-") as temporary:
         Path("/usr/local/libexec/ctf-command/ctf-connect"),
         Path("/usr/local/libexec/ctf-command/ctf-browser"),
         Path("/usr/local/libexec/ctf-command/ctf-browser-act"),
+        Path("/usr/local/libexec/ctf-command/ctf-guest"),
     )
     launcher_inodes = set()
     for launcher in launchers:
@@ -276,6 +277,9 @@ with tempfile.TemporaryDirectory(prefix="ctf-image-check-") as temporary:
     ctf_browser_act = Path("/usr/local/bin/ctf-browser-act")
     assert ctf_browser_act.is_symlink()
     assert ctf_browser_act.resolve(strict=True) == Path("/usr/local/libexec/ctf-command/ctf-browser-act")
+    ctf_guest = Path("/usr/local/bin/ctf-guest")
+    assert ctf_guest.is_symlink()
+    assert ctf_guest.resolve(strict=True) == Path("/usr/local/libexec/ctf-command/ctf-guest")
     subprocess.run(
         [str(ctf_connect), "--help"],
         check=True,
@@ -309,10 +313,10 @@ with tempfile.TemporaryDirectory(prefix="ctf-image-check-") as temporary:
         "file", "objdump", "readelf", "gdb", "jq", "7z", "unzip", "xz",
         "nc", "openssl", "rg", "gcc", "binwalk", "foremost", "exiftool",
         "fls", "icat", "mmls", "steghide", "john", "ffmpeg", "ffprobe",
-        "tesseract", "tshark", "qemu-x86_64", "qemu-system-x86_64", "tmux",
+        "tesseract", "tshark", "qemu-x86_64", "qemu-system-aarch64", "qemu-system-x86_64", "tmux",
         "r2", "ffuf", "yara", "gdb-multiarch", "git", "strace", "ltrace",
         "patchelf", "cpio", "pngcheck", "pdfinfo", "pdftotext", "mediainfo",
-        "sox", "chromium", "ctf-browser", "ctf-browser-act", "dig", "socat", "wasm2wat", "whois",
+        "sox", "chromium", "ctf-browser", "ctf-browser-act", "ctf-guest", "dig", "socat", "wasm2wat", "whois",
         "zbarimg", "apktool", "gdbserver", "nmap", "sqlmap", "testdisk", "photorec",
         "java", "javac", "ghidra_headless", "jadx", "gp", "stegseek", "multimon-ng",
         "pwndbg", "websocat", "xxd", "GoReSym", "seccomp-tools",
@@ -329,6 +333,7 @@ with tempfile.TemporaryDirectory(prefix="ctf-image-check-") as temporary:
         ("exiftool", ("-ver",)),
         ("ffmpeg", ("-version",)),
         ("fls", ("-V",)),
+        ("qemu-system-aarch64", ("--version",)),
         ("qemu-system-x86_64", ("--version",)),
         ("qemu-x86_64", ("--version",)),
         ("steghide", ("--version",)),
@@ -349,6 +354,7 @@ with tempfile.TemporaryDirectory(prefix="ctf-image-check-") as temporary:
         ("chromium", ("--version",)),
         ("ctf-browser", ("--version",)),
         ("ctf-browser-act", ("--help",)),
+        ("ctf-guest", ("--help",)),
         ("seccomp-tools", ("--version",)),
         ("dig", ("-v",)),
         ("socat", ("-V",)),

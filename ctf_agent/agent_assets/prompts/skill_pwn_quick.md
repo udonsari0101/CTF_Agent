@@ -11,6 +11,8 @@ Use this short guide to choose the first experiment. The full, unchanged playboo
 
 The solver sandbox may not provide a working PTY or core dump. For local pwntools processes use pipes when an interactive terminal is unnecessary; for offsets use direct `gdb -q -nx -batch` with a matching input transcript. Do not repeat a failed PTY/corefile approach. Check `command -v` before relying on optional tools. The sandbox does not expose Docker to solve jobs.
 
+For full-system QEMU or firmware, use `ctf-guest` for a noninteractive batch run or a job-local `tmux` PTY when the guest needs terminal input. Poll observed output instead of a fixed sleep, and stop the old guest before a fresh boot. See `../../skills/pwn_kernel_arch.md`; a ready marker does not prove the exploit worked.
+
 ## Open a reference when the primitive requires it
 
 | Evidence or next step | Read |
@@ -18,7 +20,7 @@ The solver sandbox may not provide a working PTY or core dump. For local pwntool
 | Need sink inventory, crash localization, sanitizer/GDB experiments, a comparison oracle | `../../skills/pwn_debug.md` |
 | Heap allocation, freed chunks, tcache, libc leak or exact glibc offsets | `../../skills/pwn_heap.md` |
 | Saved return address, ROP, ret2libc, no-leak return, or seccomp | `../../skills/pwn_stack_rop.md`; for ret2libc identification and offsets also read `../../skills/pwn_heap.md` |
-| Kernel image/rootfs, non-native CPU, or QEMU system debugging | `../../skills/pwn_kernel_arch.md` |
+| Full-system QEMU/firmware, kernel image/rootfs, or non-native CPU | `../../skills/pwn_kernel_arch.md` |
 | Build a pwntools solver, handle PoW, remote state, ASLR, or Flag output | `../../skills/pwn_remote.md` |
 
 Read only the applicable reference; a cross-category target can need more than one. If the topic files leave a gap, consult `../../skills/pwn_full.md` rather than guessing. Continue to use `notes/{ANALYSIS,VULN,NEXT}.md` for findings and `submit-flag` only for a verified candidate.
