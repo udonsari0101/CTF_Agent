@@ -193,7 +193,18 @@ ctf-guest stop vm
 
 `start` records the process and log under `tmp/guests/vm/`. Launch QEMU directly or through a wrapper that `exec`s it; a wrapper that daemonizes into another process group cannot be managed by this helper. `wait` looks for a **literal** marker in that run's log: exit 0 means it appeared, 3 means the guest is alive without it, and 4 means the process died. Repeat a short wait if the boot exceeds one tool call; inspect the saved serial log after a missing marker. Prefer a target-specific completion or failure marker over `sleep` for batch runs so a fast result ends the wait early. Readiness is only an emulator observation, never proof of a working exploit or Flag.
 
-`ctf-guest` redirects guest stdout/stderr to a log and gives it no stdin. A QEMU `-nographic` guest whose login shell reads standard input therefore needs a PTY. The image already has `tmux`; keep its socket in this job's `tmp/` directory and attach a serial log immediately:
+For a QEMU serial console that accepts piped input, opt into a job-local FIFO. The default `start` still gives the guest no stdin. Use a unique response marker absent from the echoed input, and use the cursor printed by `send` so an old prompt or result cannot satisfy the next wait:
+
+```
+ctf-guest start --stdin fifo vm -- qemu-system-ARCH -nographic ...
+ctf-guest wait vm --contains 'SHELL_PROMPT_FROM_THIS_TARGET' --deadline 20
+ctf-guest send vm --text 'one harmless test input'  # note the printed cursor
+ctf-guest wait vm --after 'serial-BOOT_ID:OFFSET' --contains 'NEW_RESPONSE_MARKER' --deadline 10
+ctf-guest capture vm --after 'serial-BOOT_ID:OFFSET' --max-bytes 4096
+ctf-guest stop vm
+```
+
+Each `send` writes at most 4096 bytes and appends a newline unless `--no-newline` is set. Use `--hex` for raw bytes. `wait --after` scans only new serial output and its cursor is boot-specific; a stale cursor is rejected. The FIFO does not provide terminal control, so a guest that requires a host PTY still needs job-local `tmux`. Keep its socket in this job's `tmp/` directory and attach a serial log immediately:
 
 ```
 mkdir -p tmp

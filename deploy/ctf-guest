@@ -9,6 +9,7 @@ directory and never reads or writes provider credentials.
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import json
 import os
@@ -23,9 +24,12 @@ import time
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")
 LOG_NAME = re.compile(r"serial-[0-9]+\.log\Z")
+CURSOR = re.compile(r"(serial-[0-9]+):([0-9]+)\Z")
 MAX_MARKER = 256
 MAX_WAIT = 30.0
 MAX_LOG_SCAN = 64 * 1024 * 1024
+MAX_SEND = 4096
+MAX_CAPTURE = 65536
 DEAD_PROCESS_STATES = {"Z", "X", "x"}
 
 
@@ -76,6 +80,13 @@ def _read_state(path: Path) -> dict[str, object] | None:
         or not LOG_NAME.fullmatch(value["log"])
     ):
         raise ValueError("invalid guest state file")
+    if value.get("stdin") == "fifo":
+        identity = value.get("stdin_id")
+        if (not isinstance(identity, list) or len(identity) != 2
+                or any(type(item) is not int or item < 0 for item in identity)):
+            raise ValueError("invalid guest FIFO identity")
+    elif "stdin" in value:
+        raise ValueError("invalid guest input mode")
     return value
 
 
@@ -137,11 +148,60 @@ def _log_path(directory: Path, state: dict[str, object]) -> Path:
     return path
 
 
-def _log_tail(directory: Path, state: dict[str, object], limit: int = 4096) -> bytes:
+def _cursor(state: dict[str, object], offset: int) -> str:
+    return f"{str(state['log'])[:-4]}:{offset}"
+
+
+def _cursor_offset(directory: Path, state: dict[str, object], cursor: str) -> int:
+    match = CURSOR.fullmatch(cursor)
+    if match is None or match.group(1) + ".log" != state["log"]:
+        raise ValueError("guest cursor is invalid or belongs to another boot")
+    offset = int(match.group(2))
+    size = _log_path(directory, state).stat().st_size
+    if size > MAX_LOG_SCAN or offset > size:
+        raise ValueError("guest cursor exceeds the current serial log")
+    return offset
+
+
+def _fifo_path(directory: Path) -> Path:
+    return directory / "stdin.fifo"
+
+
+def _fifo_info(path: Path) -> os.stat_result:
+    details = path.lstat()
+    if (not stat.S_ISFIFO(details.st_mode) or details.st_uid != os.geteuid()
+            or stat.S_IMODE(details.st_mode) & 0o077):
+        raise ValueError("unsafe guest input FIFO")
+    return details
+
+
+def _check_fifo_fd(path: Path, fd: int) -> None:
+    path_info = _fifo_info(path)
+    fd_info = os.fstat(fd)
+    if (not stat.S_ISFIFO(fd_info.st_mode) or fd_info.st_uid != os.geteuid()
+            or (fd_info.st_dev, fd_info.st_ino) != (path_info.st_dev, path_info.st_ino)):
+        raise ValueError("guest input FIFO changed during access")
+
+
+def _remove_fifo(directory: Path) -> None:
+    path = _fifo_path(directory)
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(details.st_mode):
+        raise ValueError("guest input path is a directory")
+    path.unlink()
+
+
+def _log_tail(
+    directory: Path, state: dict[str, object], limit: int = 4096,
+    after: int = 0,
+) -> bytes:
     path = _log_path(directory, state)
     with path.open("rb") as stream:
         stream.seek(0, os.SEEK_END)
-        stream.seek(max(0, stream.tell() - limit), os.SEEK_SET)
+        stream.seek(max(after, stream.tell() - limit), os.SEEK_SET)
         return stream.read(limit)
 
 
@@ -158,10 +218,13 @@ def _scan_log(
     with path.open("rb") as stream:
         stream.seek(offset)
         while chunk := stream.read(65536):
+            chunk_start = offset
             offset += len(chunk)
             sample = overlap + chunk
-            if marker in sample:
-                return True, offset, overlap
+            position = sample.find(marker)
+            if position >= 0:
+                match_end = chunk_start - len(overlap) + position + len(marker)
+                return True, match_end, b""
             overlap = sample[-(len(marker) - 1):] if len(marker) > 1 else b""
     return False, offset, overlap
 
@@ -180,14 +243,14 @@ def _group_has_live_members(group_id: int) -> bool:
     return False
 
 
-def _report_tail(directory: Path, state: dict[str, object]) -> None:
-    tail = _log_tail(directory, state)
+def _report_tail(directory: Path, state: dict[str, object], after: int = 0) -> None:
+    tail = _log_tail(directory, state, after=after)
     if tail:
         print("--- serial log tail ---")
         print(tail.decode("utf-8", errors="replace"))
 
 
-def _start(name: str, command: list[str]) -> int:
+def _start(name: str, command: list[str], stdin_mode: str = "null") -> int:
     if command and command[0] == "--":
         command = command[1:]
     if not command:
@@ -199,21 +262,45 @@ def _start(name: str, command: list[str]) -> int:
             raise ValueError(f"guest {name} is already running; stop it before relaunch")
         if previous is not None:
             state_path.unlink()  # stale PID; never signal it
+        if stdin_mode == "fifo" or (previous is not None and previous.get("stdin") == "fifo"):
+            _remove_fifo(directory)
         log_name = f"serial-{time.time_ns()}.log"
         log_path = directory / log_name
         fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        stdin_fd = None
+        stdin_identity = None
         try:
+            if stdin_mode == "fifo":
+                fifo = _fifo_path(directory)
+                os.mkfifo(fifo, 0o600)
+                stdin_fd = os.open(fifo, os.O_RDWR | os.O_NOFOLLOW)
+                os.fchmod(stdin_fd, 0o600)
+                _check_fifo_fd(fifo, stdin_fd)
+                fifo_info = os.fstat(stdin_fd)
+                stdin_identity = [fifo_info.st_dev, fifo_info.st_ino]
             process = subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=fd,
+                command, stdin=stdin_fd if stdin_fd is not None else subprocess.DEVNULL,
+                stdout=fd,
                 stderr=subprocess.STDOUT, cwd=Path.cwd(),
                 start_new_session=True, close_fds=True,
             )
+        except BaseException:
+            try:
+                if stdin_mode == "fifo":
+                    _remove_fifo(directory)
+            finally:
+                log_path.unlink()
+            raise
         finally:
             os.close(fd)
+            if stdin_fd is not None:
+                os.close(stdin_fd)
         start_ticks = _process_start_ticks(process.pid)
         if start_ticks is None:
             if _group_exists(process.pid):
                 os.killpg(process.pid, signal.SIGKILL)
+            if stdin_mode == "fifo":
+                _remove_fifo(directory)
             raise ValueError("guest process identity could not be recorded")
         state = {
             "pid": process.pid,
@@ -221,13 +308,19 @@ def _start(name: str, command: list[str]) -> int:
             "started_monotonic": time.monotonic(),
             "log": log_name,
         }
+        if stdin_mode == "fifo":
+            state["stdin"] = "fifo"
+            state["stdin_id"] = stdin_identity
         try:
             _write_state(state_path, state)
         except BaseException:
             if _group_exists(process.pid):
                 os.killpg(process.pid, signal.SIGKILL)
+            if stdin_mode == "fifo":
+                _remove_fifo(directory)
             raise
-    print(f"guest={name} pid={process.pid} log={log_path}")
+    suffix = " stdin=fifo" if stdin_mode == "fifo" else ""
+    print(f"guest={name} pid={process.pid} log={log_path}{suffix}")
     return 0
 
 
@@ -242,7 +335,7 @@ def _status(name: str) -> int:
     return 0 if running else 4
 
 
-def _wait(name: str, marker: str, deadline: float) -> int:
+def _wait(name: str, marker: str, deadline: float, after: str | None = None) -> int:
     if not marker or len(marker.encode("utf-8")) > MAX_MARKER:
         raise ValueError("marker must be 1-256 UTF-8 bytes")
     if not 0 <= deadline <= MAX_WAIT:
@@ -254,23 +347,116 @@ def _wait(name: str, marker: str, deadline: float) -> int:
         return 4
     marker_bytes = marker.encode("utf-8")
     until = time.monotonic() + deadline
-    offset = 0
+    initial_offset = _cursor_offset(directory, state, after) if after is not None else 0
+    offset = initial_offset
     overlap = b""
     while True:
         found, offset, overlap = _scan_log(directory, state, marker_bytes, offset, overlap)
         if found:
             elapsed = max(0, time.monotonic() - state["started_monotonic"])
-            print(f"guest={name} marker=observed elapsed_s={elapsed:.2f}; verify target behavior separately")
+            suffix = f" match_end={offset} cursor={_cursor(state, offset)}" if after is not None else ""
+            print(f"guest={name} marker=observed elapsed_s={elapsed:.2f}{suffix}; verify target behavior separately")
             return 0
         if not _same_guest_group(state):
-            print(f"guest={name} state=dead before marker")
-            _report_tail(directory, state)
+            retry_offset = max(initial_offset, offset - len(overlap))
+            suffix = f" cursor={_cursor(state, retry_offset)}" if after is not None else ""
+            print(f"guest={name} state=dead before marker{suffix}")
+            _report_tail(directory, state, after=initial_offset)
             return 4
         if time.monotonic() >= until:
-            print(f"guest={name} state=running marker=absent deadline_s={deadline:g}")
-            _report_tail(directory, state)
+            retry_offset = max(initial_offset, offset - len(overlap))
+            suffix = f" cursor={_cursor(state, retry_offset)}" if after is not None else ""
+            print(f"guest={name} state=running marker=absent deadline_s={deadline:g}{suffix}")
+            _report_tail(directory, state, after=initial_offset)
             return 3
         time.sleep(min(0.2, until - time.monotonic()))
+
+
+def _send(name: str, text: str | None, encoded: str | None, no_newline: bool) -> int:
+    if text is not None:
+        if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in text):
+            raise ValueError("text input contains a control character; use --hex for raw bytes")
+        payload = text.encode("utf-8") + (b"" if no_newline else b"\n")
+    else:
+        if no_newline:
+            raise ValueError("--no-newline applies only to --text")
+        if not encoded or len(encoded) % 2 or not re.fullmatch(r"[0-9a-fA-F]+", encoded):
+            raise ValueError("--hex requires nonempty even-length hexadecimal bytes")
+        payload = bytes.fromhex(encoded)
+    if not payload or len(payload) > MAX_SEND:
+        raise ValueError(f"input must contain 1-{MAX_SEND} bytes")
+
+    directory, lock_path, state_path = _paths(name)
+    with _lock(lock_path):
+        state = _read_state(state_path)
+        if state is None:
+            print(f"guest={name} state=absent")
+            return 4
+        if state.get("stdin") != "fifo":
+            raise ValueError("guest was not started with --stdin fifo")
+        if not _same_guest_group(state):
+            print(f"guest={name} state=dead input=unavailable")
+            return 4
+        fifo = _fifo_path(directory)
+        expected_identity = tuple(state["stdin_id"])
+        fifo_info = _fifo_info(fifo)
+        if (fifo_info.st_dev, fifo_info.st_ino) != expected_identity:
+            raise ValueError("guest input FIFO was replaced")
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        except OSError as error:
+            if error.errno in {errno.ENXIO, errno.EPIPE}:
+                if _same_guest_group(state):
+                    print(f"guest={name} state=running input=closed")
+                    return 5
+                print(f"guest={name} state=dead input=unavailable")
+                return 4
+            raise
+        try:
+            _check_fifo_fd(fifo, fd)
+            fifo_info = os.fstat(fd)
+            if (fifo_info.st_dev, fifo_info.st_ino) != expected_identity:
+                raise ValueError("guest input FIFO was replaced")
+            if len(payload) > os.fpathconf(fd, "PC_PIPE_BUF"):
+                raise ValueError("input exceeds this FIFO's atomic write limit")
+            log = _log_path(directory, state)
+            offset = log.stat().st_size
+            if offset > MAX_LOG_SCAN:
+                raise ValueError("guest serial log exceeds 64 MiB search limit")
+            cursor = _cursor(state, offset)
+            try:
+                sent = os.write(fd, payload)
+            except BlockingIOError:
+                print(f"guest={name} sent=0 cursor={cursor} input=backpressure")
+                return 5
+            except BrokenPipeError:
+                print(f"guest={name} state=dead input=unavailable")
+                return 4
+            print(f"guest={name} sent={sent} cursor={cursor}")
+            return 0 if sent == len(payload) else 5
+        finally:
+            os.close(fd)
+
+
+def _capture(name: str, after: str, max_bytes: int) -> int:
+    if not 1 <= max_bytes <= MAX_CAPTURE:
+        raise ValueError(f"max-bytes must be between 1 and {MAX_CAPTURE}")
+    directory, _, state_path = _paths(name)
+    state = _read_state(state_path)
+    if state is None:
+        print(f"guest={name} state=absent")
+        return 4
+    offset = _cursor_offset(directory, state, after)
+    log = _log_path(directory, state)
+    with log.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        size = stream.tell()
+        stream.seek(offset)
+        data = stream.read(min(max_bytes, size - offset))
+    end = offset + len(data)
+    print(f"start={after} end={_cursor(state, end)} more={int(end < size)}")
+    sys.stdout.write(data.decode("utf-8", errors="replace"))
+    return 0
 
 
 def _stop(name: str) -> int:
@@ -302,7 +488,11 @@ def _stop(name: str) -> int:
             except ProcessLookupError:
                 pass
         # A stale PID must never be signalled: it may belong to another process.
-        state_path.unlink()
+        try:
+            if state.get("stdin") == "fifo":
+                _remove_fifo(directory)
+        finally:
+            state_path.unlink()
     print(f"guest={name} state=stopped log={directory / state['log']}")
     return 0
 
@@ -311,6 +501,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     start = commands.add_parser("start", help="launch a detached job-local command")
+    start.add_argument("--stdin", choices=("null", "fifo"), default="null",
+                       help="opt-in FIFO input for an interactive serial guest")
     start.add_argument("name")
     start.add_argument("command", nargs=argparse.REMAINDER)
     status = commands.add_parser("status", help="check the recorded guest PID")
@@ -319,16 +511,31 @@ def main() -> int:
     wait.add_argument("name")
     wait.add_argument("--contains", required=True)
     wait.add_argument("--deadline", type=float, default=15)
+    wait.add_argument("--after", help="scan only after this boot-specific serial cursor")
+    send = commands.add_parser("send", help="write bounded input to a FIFO guest")
+    send.add_argument("name")
+    input_type = send.add_mutually_exclusive_group(required=True)
+    input_type.add_argument("--text", help="UTF-8 text; a newline is appended by default")
+    input_type.add_argument("--hex", help="raw bytes as an even-length hex string")
+    send.add_argument("--no-newline", action="store_true")
+    capture = commands.add_parser("capture", help="read a bounded serial-log slice")
+    capture.add_argument("name")
+    capture.add_argument("--after", required=True)
+    capture.add_argument("--max-bytes", type=int, default=4096)
     stop = commands.add_parser("stop", help="stop the recorded guest process group")
     stop.add_argument("name")
     arguments = parser.parse_args()
     try:
         if arguments.action == "start":
-            return _start(arguments.name, arguments.command)
+            return _start(arguments.name, arguments.command, arguments.stdin)
         if arguments.action == "status":
             return _status(arguments.name)
         if arguments.action == "wait":
-            return _wait(arguments.name, arguments.contains, arguments.deadline)
+            return _wait(arguments.name, arguments.contains, arguments.deadline, arguments.after)
+        if arguments.action == "send":
+            return _send(arguments.name, arguments.text, arguments.hex, arguments.no_newline)
+        if arguments.action == "capture":
+            return _capture(arguments.name, arguments.after, arguments.max_bytes)
         return _stop(arguments.name)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"ctf-guest: {error}", file=sys.stderr)
