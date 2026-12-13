@@ -68,6 +68,50 @@ class ToolPlaybookContract(unittest.TestCase):
             self.assertIn("route-family hypothesis", core)
             self.assertIn("-moz-element(#id)", reference)
 
+    def test_web_quick_entry_keeps_full_asset_and_resolves_references(self) -> None:
+        from ctf_agent.agent_workspace import prepare_agent_workspace
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input"
+            source.mkdir()
+            default = prepare_agent_workspace(
+                root / "default", source, challenge_name="Web fixture",
+                challenge_text="Normal control first.", category="web", remote_mode="none",
+            )
+            quick = prepare_agent_workspace(
+                root / "quick", source, challenge_name="Web fixture",
+                challenge_text="Normal control first.", category="web", remote_mode="none",
+                web_entry="quick",
+            )
+            baseline = asset("skill_web.md").rstrip("\n") + "\n"
+            reference = asset("skill_web_reference.md").rstrip("\n") + "\n"
+            short = asset("skill_web_quick.md").rstrip("\n") + "\n"
+            self.assertEqual((default.skills / "web.md").read_text(encoding="utf-8"), baseline)
+            self.assertFalse((default.skills / "web_full.md").exists())
+            self.assertEqual((quick.skills / "web_full.md").read_text(encoding="utf-8"), baseline)
+            for prepared in (default, quick):
+                self.assertEqual((prepared.skills / "web_reference.md").read_text(encoding="utf-8"), reference)
+            self.assertEqual((quick.skills / "web.md").read_text(encoding="utf-8"), short)
+            self.assertLess(len(short), len(baseline))
+            self.assertIn("## First observation", short)
+            self.assertIn("ctf-browser-act --steps tmp/browser-steps.json", short)
+            manual = (quick.workdir / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("see `../../skills/web_reference.md` for a working step example", manual)
+            self.assertIn("```bash", reference)
+            self.assertIn("ctf-browser-act --session login --steps", reference)
+            for text in (manual, short):
+                for target in re.findall(r"\.\./\.\./skills/([A-Za-z_]+\.md)", text):
+                    self.assertTrue((quick.skills / target).is_file(), target)
+            heading_references = re.findall(
+                r"`\.\./\.\./skills/(web_full|web_reference)\.md`[^`\n|]*?`(## [^`]+)`",
+                short,
+            )
+            self.assertGreaterEqual(len(heading_references), 5)
+            for name, heading in heading_references:
+                target_text = (quick.skills / (name + ".md")).read_text(encoding="utf-8")
+                self.assertIn(heading, target_text, (name, heading))
+
     def test_pwn_reference_is_staged_selectively_without_losing_sections(self) -> None:
         from ctf_agent.agent_workspace import prepare_agent_workspace
 

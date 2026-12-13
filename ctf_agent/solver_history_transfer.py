@@ -36,7 +36,7 @@ JOB_FIELDS = (
     "status", "previous_challenge_status", "last_event_sequence", "agents_json",
     "context_usage_json", "flag", "writeup_markdown", "private_notes",
     "continuation_mode", "continuation_source_job_id", "continuation_confirmed",
-    "writeup_instruction", "writeup_locale", "source_writeup_sha256",
+    "writeup_instruction", "writeup_locale", "web_entry", "source_writeup_sha256",
     "source_solver_job_id", "challenge_input_sha256", "challenge_base_sha256",
     "challenge_description", "remote_mode", "remote_absence_confirmed",
     "flag_rejected_at", "error_json",
@@ -220,6 +220,8 @@ def inspect_history(bundle: zipfile.ZipFile, descriptor: dict[str, Any],
             if "remote_absence_confirmed" not in data:
                 # Existing v4 archives did not record this per-job choice.
                 data["remote_absence_confirmed"] = 0
+            if "web_entry" not in data:
+                data["web_entry"] = "full"
             if (set(data) != set(JOB_FIELDS) or not _identifier(data.get("id"))
                     or data["id"] in jobs or data.get("challenge_id") not in challenge_ids
                     or data.get("provider") not in {"codex", "claude"}
@@ -229,6 +231,7 @@ def inspect_history(bundle: zipfile.ZipFile, descriptor: dict[str, Any],
                     or data.get("continuation_mode") not in {"fresh", "checkpoint", "workspace", "session"}
                     or data.get("ultra_escalation_mode") not in {"off", "ask", "auto"}
                     or data.get("writeup_locale") not in {"ko", "en"}
+                    or data.get("web_entry") not in {"full", "quick"}
                     or not all(isinstance(data.get(field), str) for field in (
                         "account_label", "model", "reasoning_effort", "codex_version",
                         "writeup_instruction", "remote_mode"
@@ -329,6 +332,8 @@ def import_history(db: sqlite3.Connection, bundle: zipfile.ZipFile,
             # A pre-upgrade destination has no column to retain this display
             # field. Its schema upgrade will default historical jobs to false.
             data.pop("remote_absence_confirmed")
+        if "web_entry" not in columns:
+            data.pop("web_entry")
         names = list(data)
         db.execute(
             f"INSERT INTO solver_jobs({','.join(names)}) VALUES({','.join('?' for _ in names)})",

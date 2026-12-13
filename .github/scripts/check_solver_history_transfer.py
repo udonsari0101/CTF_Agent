@@ -57,8 +57,8 @@ def main():
             )
             now = time.time()
             db.execute(
-                "INSERT INTO solver_jobs(id,owner_user_id,workspace_id,challenge_id,account_id,account_label,provider,model,reasoning_effort,status,created_at,updated_at,last_event_sequence,agents_json,context_usage_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (job, owner, ws, ch, source_account, "account label", "codex", "gpt-6-sol", "ultra", "running", now - 80, now,
+                "INSERT INTO solver_jobs(id,owner_user_id,workspace_id,challenge_id,account_id,account_label,provider,model,reasoning_effort,web_entry,status,created_at,updated_at,last_event_sequence,agents_json,context_usage_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (job, owner, ws, ch, source_account, "account label", "codex", "gpt-6-sol", "ultra", "quick", "running", now - 80, now,
                  1,
                  json.dumps([{"id":"child","parent_id":"root","label":"Child","status":"running"}]),
                  json.dumps({"root":{"used_tokens":100,"window_tokens":1000}})),
@@ -112,6 +112,9 @@ def main():
             assert {row["id"]: row["remote_absence_confirmed"] for row in exported_jobs} == {
                 job: 0, followup_job: 1,
             }
+            assert {row["id"]: row["web_entry"] for row in exported_jobs} == {
+                job: "quick", followup_job: "full",
+            }
         upload_id = uid()
         imported = import_workspace(settings, layout, owner, whole, source_upload_id=upload_id)
         assert imported == import_workspace(settings, layout, owner, whole, source_upload_id=upload_id)
@@ -123,6 +126,7 @@ def main():
             assert historical["released_ingested"] == 1 and historical["account_id"].startswith("history_")
             assert historical["retry_checkpoint_json"] is None and historical["solver_artifact_json"] is None
             assert historical["owner_user_id"] == owner and historical["workspace_id"] == imported["workspace_id"]
+            assert historical["web_entry"] == "quick"
             assert json.loads(historical["agents_json"])[0]["id"] == "child"
             assert json.loads(historical["context_usage_json"])["root"]["used_tokens"] == 100
             copied = db.execute("SELECT * FROM solver_job_events WHERE job_id=?", (historical["id"],)).fetchone()
@@ -159,6 +163,7 @@ def main():
                 if entry["type"] == "job":
                     entry["data"].pop("subagents_enabled")
                     entry["data"].pop("remote_absence_confirmed")
+                    entry["data"].pop("web_entry")
                 entries.append(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
             payload = b"".join(entries)
             manifest["solver_history"]["size"] = len(payload)
@@ -175,10 +180,10 @@ def main():
         )
         with closing(connect(settings)) as db:
             imported_flags = db.execute(
-                "SELECT subagents_enabled,remote_absence_confirmed FROM solver_jobs WHERE challenge_id=? ORDER BY created_at",
+                "SELECT subagents_enabled,remote_absence_confirmed,web_entry FROM solver_jobs WHERE challenge_id=? ORDER BY created_at",
                 (old_v4_import["challenge_id"],),
             ).fetchall()
-            assert imported_flags and all(row[0] == 1 and row[1] == 0 for row in imported_flags)
+            assert imported_flags and all(row[0] == 1 and row[1] == 0 and row[2] == "full" for row in imported_flags)
         # A v1 bundle remains readable. Removing the versioned history section makes
         # the old manifest shape and preserves all challenge/file data.
         legacy = root / "legacy.zip"
