@@ -131,6 +131,37 @@ class GuestUpload(unittest.TestCase):
         bad_dest = self._upload("data.bin", Path("/tmp/bad;name"))
         self.assertEqual(bad_dest.returncode, 2, bad_dest.stderr + bad_dest.stdout)
 
+    def test_parent_swap_after_open_cannot_redirect_upload_source(self) -> None:
+        inside = self.root / "inside"
+        inside.mkdir()
+        (inside / "file.bin").write_bytes(b"inside")
+        other = self.root / "other"
+        other.mkdir()
+        (other / "file.bin").write_bytes(b"redirected")
+        loader = SourceFileLoader("ctf_guest_upload_parent_swap_subject", str(HELPER))
+        spec = spec_from_loader(loader.name, loader)
+        subject = module_from_spec(spec)
+        loader.exec_module(subject)
+        ordinary_open = os.open
+        swapped = False
+
+        def swap_parent(path, flags, *args, **kwargs):
+            nonlocal swapped
+            if str(path).endswith("file.bin") and not swapped:
+                inside.rename(self.root / "inside-held")
+                inside.symlink_to(other, target_is_directory=True)
+                swapped = True
+            return ordinary_open(path, flags, *args, **kwargs)
+
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with mock.patch.object(subject.os, "open", side_effect=swap_parent):
+                self.assertEqual(subject._upload_source("inside/file.bin"), b"inside")
+        finally:
+            os.chdir(old_cwd)
+        self.assertTrue(swapped)
+
     def test_checksum_command_failure_never_reports_verified(self) -> None:
         fake = self.root / "fakebin"
         fake.mkdir()
@@ -181,6 +212,25 @@ class GuestUpload(unittest.TestCase):
         self.assertFalse((directory / "state.json").exists())
         self.started = False
         self._start()
+
+    def test_stop_clears_corrupt_regular_upload_state(self) -> None:
+        self._start()
+        directory = self.root / "tmp" / "guests" / "vm"
+        upload = directory / "upload.json"
+        upload.write_text("{invalid json", encoding="utf-8")
+        stopped = self._run("stop", "vm")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr + stopped.stdout)
+        self.assertFalse(upload.exists())
+        self.assertFalse((directory / "state.json").exists())
+
+    def test_stop_removes_guest_state_when_upload_path_is_directory(self) -> None:
+        self._start()
+        directory = self.root / "tmp" / "guests" / "vm"
+        (directory / "upload.json").mkdir()
+        stopped = self._run("stop", "vm")
+        self.assertEqual(stopped.returncode, 2, stopped.stderr + stopped.stdout)
+        self.assertIn("upload state path is a directory", stopped.stderr)
+        self.assertFalse((directory / "state.json").exists())
 
     def test_pending_upload_does_not_hide_dead_guest_from_plain_send(self) -> None:
         self._start("0.3")
