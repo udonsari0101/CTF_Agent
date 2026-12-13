@@ -45,7 +45,13 @@ _SOLUTION_WORDS = frozenset("""
 writeup writeups walkthrough walkthroughs solution solutions solve solves solved
 solver solvers solvescript 풀이 라이트업 롸업 解法 题解 题目解析
 """.split())
-_SOLUTION_PHRASES = (("write", "up"), ("write", "ups"), ("solve", "script"))
+_SOLUTION_WORDS = _SOLUTION_WORDS | frozenset({
+    "exploit", "exploits", "poc", "payload", "payloads",
+})
+_SOLUTION_PHRASES = (
+    ("write", "up"), ("write", "ups"), ("solve", "script"),
+    ("proof", "of", "concept"),
+)
 _CHALLENGE_README = re.compile(r"(?i)^readme(?:\.(?:md|markdown|rst|txt))?$")
 _SOURCE_REPOSITORY_HOSTS = frozenset({
     "github.com", "raw.githubusercontent.com", "gist.github.com",
@@ -107,8 +113,11 @@ def _names(values: Any, where: str, *, required: bool) -> list[_Name]:
 def _has_solution_term(words: list[str], present: frozenset[str]) -> bool:
     if present & _SOLUTION_WORDS:
         return True
-    pairs = set(zip(words, words[1:]))
-    return any(phrase in pairs for phrase in _SOLUTION_PHRASES)
+    return any(
+        tuple(words[index:index + len(phrase)]) == phrase
+        for phrase in _SOLUTION_PHRASES
+        for index in range(len(words) - len(phrase) + 1)
+    )
 
 
 def _classify(text: str, titles: list[_Name], aliases: list[_Name]) -> str | None:
