@@ -196,6 +196,8 @@ class ToolPlaybookContract(unittest.TestCase):
 
     def test_installed_fallbacks_match_build_and_smoke(self) -> None:
         dockerfile = (ROOT / "Dockerfile.toolchain").read_text(encoding="utf-8")
+        app_dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
         dependencies = (ROOT / "requirements-ctf.txt").read_text(encoding="utf-8")
         smoke = (ROOT / "deploy" / "image-smoke.py").read_text(encoding="utf-8")
         for executable in ("ffuf", "gp", "qemu-x86_64", "ghidra_headless", "jadx", "stegseek"):
@@ -203,6 +205,8 @@ class ToolPlaybookContract(unittest.TestCase):
             self.assertIn(executable, smoke, f"{executable} needs image smoke coverage")
         self.assertIn("qemu-system-arm", dockerfile)
         self.assertIn('("qemu-system-aarch64", ("--version",))', smoke)
+        self.assertIn("COPY --chown=0:0 --chmod=0555 deploy/ctf-guest ", app_dockerfile)
+        self.assertIn("!deploy/ctf-guest\n", dockerignore)
         for package in ("fpylll", "owiener", "pwntools", "sympy", "z3-solver", "pillow"):
             self.assertIn(package, dependencies.lower())
         self.assertIn("The image includes", asset("skill_forensics.md"))
