@@ -6991,6 +6991,8 @@ class ClaudePrintDriver(CodexAppServer):
             return await self._turn_once(manifest, prompt, schema, cancelled, progress)
 
     async def _turn_once(self, manifest: JobManifest, prompt: str, schema: dict[str, Any], cancelled: asyncio.Event, progress) -> dict[str, Any]:
+        if self._provider_timing is not None:
+            self._provider_timing.request_preparing()
         if not (
             self.api_key is not None if self.auth_kind == "api_key"
             else self.credential_path is not None and self.credential_path.is_file()

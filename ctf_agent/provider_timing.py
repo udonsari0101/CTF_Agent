@@ -2,9 +2,10 @@
 
 The worker owns this object.  It never receives a prompt, response, command,
 or provider-assigned identifier in its durable snapshot. ``setup_ms`` is the
-turn time before the provider request is dispatched; ``await_first_event_ms``
-starts at dispatch. Older records without ``setup_ms`` included setup in
-``await_first_event_ms``. ``provider_gap`` is
+turn time before a provider request is dispatched, including preparation of
+another attempt before the first event; ``await_first_event_ms`` counts time
+after dispatch while waiting for that event. Older records without
+``setup_ms`` included setup in ``await_first_event_ms``. ``provider_gap`` is
 time outside observed tools and explicit retries; it does not distinguish
 model inference from network or client overhead. ``tool_ms`` is wall-clock
 time with a completed root tool active, not time exclusively blocked on that
@@ -77,6 +78,14 @@ class ProviderTurnTiming:
         self._advance()
         if self.first_event_ns is None:
             self.request_dispatched_flag = True
+
+    def request_preparing(self) -> None:
+        """Mark preparation of another attempt before any provider event."""
+        if self.finished:
+            return
+        self._advance()
+        if self.first_event_ns is None:
+            self.request_dispatched_flag = False
 
     def provider_event(self) -> None:
         if self.finished:

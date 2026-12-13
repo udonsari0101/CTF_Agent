@@ -66,6 +66,40 @@ class ProviderTimingTests(unittest.TestCase):
                 "unknown_identity_ms", "unattributed_ms",
             )), result["total_ms"])
 
+    def test_second_attempt_setup_before_first_event_is_not_model_wait(self) -> None:
+        clock = Clock()
+        ledger = ProviderTurnTiming(clock)
+        clock.at(3)
+        ledger.request_dispatched()
+        clock.at(5)
+        ledger.request_preparing()
+        clock.at(9)
+        ledger.request_dispatched()
+        clock.at(10)
+        ledger.provider_event()
+        result = ledger.finish("completed")
+        self.assertEqual(result["setup_ms"], 7_000)
+        self.assertEqual(result["await_first_event_ms"], 3_000)
+        self.assertEqual(result["first_event_ms"], 10_000)
+
+        cancelled_clock = Clock()
+        cancelled = ProviderTurnTiming(cancelled_clock)
+        cancelled_clock.at(3)
+        cancelled.request_dispatched()
+        cancelled_clock.at(5)
+        cancelled.request_preparing()
+        cancelled_clock.at(8)
+        interrupted = cancelled.finish("cancelled")
+        self.assertIsNone(interrupted["first_event_ms"])
+        self.assertEqual(interrupted["setup_ms"], 6_000)
+        self.assertEqual(interrupted["await_first_event_ms"], 2_000)
+        self.assertEqual(interrupted["total_ms"], 8_000)
+        self.assertEqual(sum(interrupted[key] for key in (
+            "setup_ms", "await_first_event_ms", "tool_ms", "tool_inflight_ms",
+            "retry_ms", "retry_inflight_ms", "provider_gap_ms",
+            "unknown_identity_ms", "unattributed_ms",
+        )), interrupted["total_ms"])
+
     def test_cancelled_turn_clips_overlapping_tool_and_retry_time(self) -> None:
         clock = Clock()
         ledger = ProviderTurnTiming(clock)
@@ -297,11 +331,21 @@ class ProviderTimingTests(unittest.TestCase):
         legacy_setup = {key: value for key, value in event.items() if key != "setup_ms"}
         legacy_setup["await_first_event_ms"] += event["setup_ms"]
         self.assertEqual(_validate_event(legacy_setup, "j" * 32, 1), legacy_setup)
+        true_legacy = {key: value for key, value in legacy_setup.items()
+                       if key not in {"tool_inflight_ms", "retry_inflight_ms",
+                                      "unknown_identity_ms", "provider_events_during_tool"}}
+        true_legacy["unattributed_ms"] += sum(event[key] for key in (
+            "tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms",
+        ))
+        self.assertEqual(_validate_event(true_legacy, "j" * 32, 1), true_legacy)
         legacy = {key: value for key, value in event.items()
                   if key != "provider_events_during_tool"}
         self.assertEqual(_validate_event(legacy, "j" * 32, 1), legacy)
-        old_buckets = {key: value for key, value in event.items()
+        old_buckets = {key: value for key, value in legacy_setup.items()
                        if key not in {"tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms"}}
+        old_buckets["unattributed_ms"] += sum(event[key] for key in (
+            "tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms",
+        ))
         self.assertEqual(_validate_event(old_buckets, "j" * 32, 1), old_buckets)
         oldest = {key: value for key, value in old_buckets.items()
                   if key != "provider_events_during_tool"}
@@ -316,6 +360,14 @@ class ProviderTimingTests(unittest.TestCase):
                            if key != "tool_inflight_ms"})
         bad_events.append({**event, "unknown_identity_ms": 1})
         bad_events.append({**event, "setup_ms": True})
+        bad_events.append({**event, "setup_ms": "1"})
+        bad_events.append({**event, "setup_ms": None})
+        bad_events.append({key: value for key, value in event.items()
+                           if key not in {"tool_inflight_ms", "retry_inflight_ms",
+                                          "unknown_identity_ms"}})
+        bad_events.append({**event, "await_first_event_ms": 1,
+                           "provider_gap_ms": event["provider_gap_ms"] - 1,
+                           "max_provider_gap_ms": event["max_provider_gap_ms"] - 1})
         bad_events.append({**event, "setup_ms": event["first_event_ms"] + 1,
                            "provider_gap_ms": event["provider_gap_ms"] - 1})
         bad_events.append({key: value for key, value in event.items() if key != "setup_ms"})
@@ -438,6 +490,67 @@ class ProviderTimingTests(unittest.TestCase):
         result = asyncio.run(scenario())
         self.assertEqual(result["setup_ms"], 3_000)
         self.assertEqual(result["await_first_event_ms"], 7_000)
+
+    def test_claude_resume_fallback_setup_is_not_provider_wait(self) -> None:
+        async def scenario() -> dict:
+            clock = Clock()
+            ledger = ProviderTurnTiming(clock)
+            configuration = SimpleNamespace(model="claude-sonnet-4-6", reasoning_effort="high")
+            driver = ClaudePrintDriver(
+                Path("/tmp/claude-home"), Path("/tmp/challenge"), configuration,
+                command_prefix=["claude"],
+            )
+            driver.auth_kind = "api_key"
+            driver.api_key = bytearray(b"not-a-real-key")
+            driver._provider_timing = ledger
+            driver.resume_session_id = "old-session"
+            driver.command_arguments = lambda *_args: []
+
+            class Stdin:
+                def write(self, _data):
+                    pass
+
+                async def drain(self):
+                    return None
+
+                def close(self):
+                    pass
+
+            class Process:
+                stdin = Stdin()
+                stderr = None
+                returncode = 0
+
+            attempts = 0
+
+            async def spawn(_arguments):
+                nonlocal attempts
+                attempts += 1
+                clock.at(3 if attempts == 1 else 9)
+                return Process()
+
+            async def stream(_process, _manifest, _progress):
+                if attempts == 1:
+                    clock.at(5)
+                    raise AppServerFailure({"code": "provider_session_not_found"})
+                clock.at(10)
+                ledger.provider_event()
+                return {"response": "ok"}
+
+            driver._spawn = spawn
+            driver._read_stream = stream
+            result = await driver._turn_impl_claude(
+                SimpleNamespace(), "private prompt", {}, asyncio.Event(), lambda _: None,
+            )
+            self.assertEqual(result, {"response": "ok"})
+            self.assertEqual(attempts, 2)
+            return ledger.finish("completed")
+
+        result = asyncio.run(scenario())
+        self.assertEqual(result["setup_ms"], 7_000)
+        self.assertEqual(result["await_first_event_ms"], 3_000)
+        self.assertEqual(result["first_event_ms"], 10_000)
+        self.assertEqual(result["total_ms"], 10_000)
 
     def test_failed_turn_is_reported_and_ledger_is_bounded(self) -> None:
         async def scenario() -> tuple[list[dict], str]:

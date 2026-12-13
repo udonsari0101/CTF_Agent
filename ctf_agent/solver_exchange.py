@@ -7079,6 +7079,7 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             set(value) - {"provider_events_during_tool", "setup_ms"} - new_duration_fields
             != allowed[kind] - {"provider_events_during_tool", "setup_ms"} - new_duration_fields
             or present_new_fields not in (set(), new_duration_fields)
+            or (has_setup and not has_new_buckets)
             or value.get("provider") not in {"codex", "claude"}
             or value.get("outcome") not in {"completed", "cancelled", "provider_failed", "worker_failed"}
             or type(value.get("turn_index")) is not int
@@ -7090,7 +7091,9 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             or (first_event is not None and (
                 type(first_event) is not int or not 0 <= first_event <= value["total_ms"]
             ))
-            or (has_setup and first_event is not None and value["setup_ms"] > first_event)
+            or (has_setup and first_event is not None and (
+                value["setup_ms"] + value["await_first_event_ms"] > first_event
+            ))
             or type(value.get("timing_complete")) is not bool
             or type(value.get("tool_overflow")) is not bool
             or type(value.get("tool_identity_incomplete")) is not bool
