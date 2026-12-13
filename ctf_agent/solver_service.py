@@ -43,6 +43,8 @@ class SolveInput(BaseModel):
     subagents_enabled: bool | None = None
     ultra_escalation_mode: Literal["ask", "auto", "off"] = "ask"
     writeup_locale: Literal["ko", "en"] = "ko"
+    # Omitted on resume so the previous solve keeps its experiment arm.
+    web_entry: Literal["full", "quick"] | None = None
     # Explicit one-shot answer to a request from an already offline challenge.
     confirm_no_remote: bool = False
 
@@ -845,6 +847,7 @@ class SolverService:
             subagents_enabled=bool(source["subagents_enabled"]),
             ultra_escalation_mode="off",
             writeup_locale=source["writeup_locale"],
+            web_entry=source["web_entry"],
         )
         async with self.accounts.lifecycle_lock:
             if self.accounts.runtime.busy:
@@ -867,6 +870,7 @@ class SolverService:
                 ultra_escalation_mode="off",
                 ultra_source_job_id=job_id,
                 writeup_locale=source["writeup_locale"],
+                web_entry=source["web_entry"],
             )
         self.notify()
         return result
@@ -1029,6 +1033,7 @@ def register_solver(app, require_auth, require_admin, settings, database):
                         subagents_enabled=payload.subagents_enabled,
                         confirm_no_remote=payload.confirm_no_remote,
                         writeup_locale=payload.writeup_locale,
+                        web_entry=payload.web_entry,
                     )
                     service.runtime_ready, service.runtime_error = True, None
                 else:
@@ -1048,6 +1053,7 @@ def register_solver(app, require_auth, require_admin, settings, database):
                         max_reasoning_available=max_reasoning_available,
                         confirm_no_remote=payload.confirm_no_remote,
                         writeup_locale=payload.writeup_locale,
+                        web_entry=payload.web_entry,
                     )
             service.notify()
             capacity = await asyncio.to_thread(service.capacity_snapshot)
