@@ -482,6 +482,53 @@ class AtMostOnceTests(unittest.TestCase):
         self.assertFalse(view.exists())
         self.assertEqual(self.remote.submit_calls, 1)
 
+    def test_rejected_job_late_flag_does_not_block_file_cleanup(self):
+        source_id = uuid.uuid4().hex
+        layout = self.app.state.storage_layout
+        coordinator = self.app.state.solver_jobs
+        with self.service.db() as db:
+            db.execute(
+                """INSERT INTO solver_jobs
+                   (id,owner_user_id,workspace_id,challenge_id,account_id,
+                    provider,model,reasoning_effort,status,flag,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'codex','test-model','medium','writing',?,?,?)""",
+                (source_id, self.owner_id, self.workspace_id, self.challenge_id,
+                 uuid.uuid4().hex, FLAG, 1.0, 1.0),
+            )
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET source_solver_job_id=? WHERE challenge_id=?",
+                (source_id, self.challenge_id),
+            )
+        layout.write_writeup(self.workspace_id, self.challenge_id, "# stale rejected draft")
+        with self.service.db() as db:
+            view = layout.challenge_path(
+                self.workspace_id, self.challenge_id, db=db
+            ) / "writeup.md"
+        self.remote.submit_mode = "incorrect"
+        with patch.object(layout, "remove_writeup", side_effect=OSError("temporary IO error")):
+            self.assertTrue(self.service.process_once())
+        self.assertTrue(view.is_file())
+        coordinator._commit_event(
+            {"id": source_id, "workspace_id": self.workspace_id,
+             "challenge_id": self.challenge_id},
+            {"protocol": 1, "job_id": source_id, "sequence": 1,
+             "kind": "flag", "created_at": 2.0, "flag": FLAG2},
+        )
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            source = db.execute(
+                "SELECT flag,flag_rejected_at FROM solver_jobs WHERE id=?", (source_id,),
+            ).fetchone()
+            submission = db.execute(
+                "SELECT solver_rejection_state FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(source["flag"], FLAG)
+        self.assertIsNotNone(source["flag_rejected_at"])
+        self.assertEqual(submission["solver_rejection_state"], "applied")
+        self.assertFalse(view.exists())
+        self.assertEqual(self.remote.submit_calls, 1)
+
     def test_rejected_view_cleanup_preserves_concurrent_new_writeup(self):
         source_id = uuid.uuid4().hex
         next_id = uuid.uuid4().hex
