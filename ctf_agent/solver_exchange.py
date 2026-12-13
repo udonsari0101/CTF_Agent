@@ -2068,7 +2068,7 @@ class SolverExchangeCoordinator:
             # limit on hidden rows or make the UI poll through empty pages.
             event_rows = db.execute(
                 """SELECT sequence,event_json FROM solver_job_events
-                   WHERE job_id=? AND sequence>? AND kind!='activity_evidence'
+                   WHERE job_id=? AND sequence>? AND kind NOT IN ('activity_evidence','provider_timing')
                    ORDER BY sequence LIMIT ?""",
                 (job_id, after, limit),
             ).fetchall()
@@ -6980,6 +6980,13 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             "output_bytes", "command_truncated", "output_truncated",
             "exit_code", "duration_ms",
         },
+        "provider_timing": common | {
+            "provider", "outcome", "turn_index", "total_ms", "first_event_ms",
+            "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
+            "unattributed_ms", "max_provider_gap_ms", "event_count", "tool_count",
+            "retry_count", "unpaired_tool_count", "tool_overflow",
+            "tool_identity_incomplete", "timing_complete",
+        },
         "agent": common | {"agent_id", "parent_id", "label", "status", "provider", "model"},
         "context_usage": common | {
             "agent_id", "state", "source", "used_tokens", "window_tokens", "observed_at",
@@ -7031,6 +7038,43 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
                 raise ExchangeError("invalid_worker_event", "자동 추론 승격 이벤트를 확인할 수 없습니다.", category="safety")
         elif present:
             raise ExchangeError("invalid_worker_event", "worker 진행 이벤트 형식을 확인할 수 없습니다.", category="safety")
+    if kind == "provider_timing":
+        duration_fields = (
+            "total_ms", "await_first_event_ms", "tool_ms", "retry_ms",
+            "provider_gap_ms", "unattributed_ms", "max_provider_gap_ms",
+        )
+        count_fields = ("event_count", "tool_count", "retry_count", "unpaired_tool_count")
+        first_event = value.get("first_event_ms")
+        if (
+            set(value) != allowed[kind]
+            or value.get("provider") not in {"codex", "claude"}
+            or value.get("outcome") not in {"completed", "cancelled", "provider_failed", "worker_failed"}
+            or type(value.get("turn_index")) is not int
+            or not 1 <= value["turn_index"] <= 128
+            or any(type(value.get(key)) is not int or not 0 <= value[key] <= 2**63 - 1
+                   for key in duration_fields)
+            or any(type(value.get(key)) is not int or not 0 <= value[key] <= 2**31 - 1
+                   for key in count_fields)
+            or (first_event is not None and (
+                type(first_event) is not int or not 0 <= first_event <= value["total_ms"]
+            ))
+            or type(value.get("timing_complete")) is not bool
+            or type(value.get("tool_overflow")) is not bool
+            or type(value.get("tool_identity_incomplete")) is not bool
+            or value["unpaired_tool_count"] > 64
+            or (value["timing_complete"] and (
+                value["tool_overflow"] or value["tool_identity_incomplete"]
+                or value["unpaired_tool_count"] > 0
+            ))
+            or sum(value[key] for key in (
+                "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
+                "unattributed_ms",
+            )) != value["total_ms"]
+            or value["max_provider_gap_ms"] > value["provider_gap_ms"]
+            or (first_event is None and value["event_count"] != 0)
+            or (first_event is not None and value["event_count"] == 0)
+        ):
+            raise ExchangeError("invalid_worker_event", "Invalid provider timing.", category="safety")
     if kind == "activity":
         if "source" in value and not _is_worker_attachment_activity(value):
             raise ExchangeError("invalid_worker_event", "Invalid worker activity source.", category="safety")
