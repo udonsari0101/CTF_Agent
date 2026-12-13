@@ -161,7 +161,11 @@ def _steps(path: Path | None, *, stdin: bool = False) -> list[dict]:
     elif path is None:
         return []
     else:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("rb") as stream:
+            data = stream.read(MAX_STEPS_INPUT_BYTES + 1)
+        if len(data) > MAX_STEPS_INPUT_BYTES:
+            raise ValueError("browser steps file exceeds 128 KiB")
+        document = json.loads(data.decode("utf-8"))
     if not isinstance(document, list) or len(document) > MAX_STEPS:
         raise ValueError(f"steps must be a JSON list of at most {MAX_STEPS} actions")
     for index, step in enumerate(document):
@@ -172,6 +176,27 @@ def _steps(path: Path | None, *, stdin: bool = False) -> list[dict]:
 
 def _text(value: object, length: int = MAX_EVENT_TEXT) -> str:
     return str(value)[:length]
+
+
+def _action_error_code(error: Exception) -> str:
+    """Report a stable failure class without echoing a URL or step value."""
+
+    if isinstance(error, PlaywrightTimeoutError):
+        return "action_timeout"
+    if isinstance(error, PlaywrightError):
+        return "action_failed"
+    if isinstance(error, OSError):
+        return "action_io_error"
+    return "invalid_action"
+
+
+def _emit_result(result: dict, output: Path | None) -> None:
+    """Keep observations on stdout even if the optional output file fails."""
+
+    encoded = json.dumps(result, ensure_ascii=False)
+    print(encoded)
+    if output is not None:
+        output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _url(value: str) -> str:
@@ -570,11 +595,7 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                         })
                         partial = _summary(active[0], observations, actions)
                         partial.update(_page_catalog(context, active[0]))
-                        if output is not None:
-                            output.write_text(
-                                json.dumps(partial, ensure_ascii=False, indent=2), encoding="utf-8"
-                            )
-                        print(json.dumps(partial, ensure_ascii=False))
+                        _emit_result(partial, output)
                         raise ValueError("initial navigation failed; partial observations emitted") from None
                     actions.append({
                         "index": 0, "action": "goto", "stage": "initial_navigation",
@@ -587,32 +608,42 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                             value = _page_catalog(context, active[0])
                         else:
                             value = _execute(active[0], step, job_root, arguments.timeout)
-                    except (OSError, ValueError, PlaywrightError) as error:
+                        # A browser evaluation may return a value that is not
+                        # directly JSON serializable. Store the normalized
+                        # value so a late result write cannot lose all steps.
+                        encoded = json.dumps(value, ensure_ascii=False, default=str)
+                        stored = json.loads(encoded) if len(encoded) <= MAX_ACTION_RESULT else {
+                            "truncated": True, "text": encoded[:MAX_ACTION_RESULT]
+                        }
+                    except (OSError, TypeError, ValueError, PlaywrightError) as error:
                         actions.append({"index": index, "action": step["action"],
-                                        "error": _text(error, MAX_ACTION_RESULT)})
+                                        "error": _action_error_code(error)})
                         partial = _summary(active[0], observations, actions)
                         partial.update(_page_catalog(context, active[0]))
-                        if output is not None:
-                            output.write_text(json.dumps(partial, ensure_ascii=False, indent=2), encoding="utf-8")
-                        print(json.dumps(partial, ensure_ascii=False))
-                        raise
-                    encoded = json.dumps(value, ensure_ascii=False, default=str)
+                        _emit_result(partial, output)
+                        raise ValueError("browser step failed; partial observations emitted") from None
                     actions.append({"index": index, "action": step["action"],
-                                    "result": value if len(encoded) <= MAX_ACTION_RESULT else {
-                                        "truncated": True, "text": encoded[:MAX_ACTION_RESULT]
-                                    }})
+                                    "result": stored})
                 page = active[0]
-                if not page.is_closed():
-                    page.wait_for_load_state("domcontentloaded", timeout=arguments.timeout)
-                if html is not None:
-                    html.write_text(page.content(), encoding="utf-8")
-                if screenshot is not None:
-                    page.screenshot(path=str(screenshot), full_page=True, timeout=arguments.timeout)
+                try:
+                    if not page.is_closed():
+                        page.wait_for_load_state("domcontentloaded", timeout=arguments.timeout)
+                    if html is not None:
+                        html.write_text(page.content(), encoding="utf-8")
+                    if screenshot is not None:
+                        page.screenshot(path=str(screenshot), full_page=True, timeout=arguments.timeout)
+                except (OSError, ValueError, PlaywrightError) as error:
+                    actions.append({
+                        "index": len(steps) + 1, "action": "final_observation",
+                        "error": _action_error_code(error),
+                    })
+                    partial = _summary(page, observations, actions)
+                    partial.update(_page_catalog(context, page))
+                    _emit_result(partial, output)
+                    raise ValueError("final browser observation failed; partial observations emitted") from None
                 result = _summary(page, observations, actions)
                 result.update(_page_catalog(context, page))
-                if output is not None:
-                    output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-                print(json.dumps(result, ensure_ascii=False))
+                _emit_result(result, output)
             finally:
                 context.close()
     finally:
