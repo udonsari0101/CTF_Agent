@@ -150,6 +150,283 @@ class AtMostOnceTests(unittest.TestCase):
                 "FROM ctfd_submit_jobs WHERE challenge_id=?", (self.challenge_id,),
             ).fetchone())
 
+    def _start_solver(self, *, status="running", flag=None, created_at=3.0):
+        source_id = uuid.uuid4().hex
+        with self.service.db() as db:
+            db.execute(
+                """INSERT INTO solver_jobs
+                   (id,owner_user_id,workspace_id,challenge_id,account_id,
+                    provider,model,reasoning_effort,status,flag,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'codex','test-model','medium',?,?,?,?)""",
+                (source_id, self.owner_id, self.workspace_id, self.challenge_id,
+                 uuid.uuid4().hex, status, flag, created_at, created_at),
+            )
+        return source_id
+
+    def _previous_incorrect_solver(self):
+        first_id = self._start_solver(status="writing", flag=FLAG, created_at=1.0)
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET completion_source='agent',"
+                "source_solver_job_id=? WHERE challenge_id=?",
+                (first_id, self.challenge_id),
+            )
+        self.remote.submit_mode = "incorrect"
+        self.assertTrue(self.service.process_once())
+        coordinator = self.app.state.solver_jobs
+        coordinator._commit_event(
+            {"id": first_id, "workspace_id": self.workspace_id,
+             "challenge_id": self.challenge_id},
+            {"protocol": 1, "job_id": first_id, "sequence": 1,
+             "kind": "released", "created_at": 2.0, "status": "cancelled", "flag": FLAG},
+        )
+        with self.service.db() as db:
+            old = db.execute(
+                "SELECT status,solver_rejection_state FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual((old["status"], old["solver_rejection_state"]),
+                         ("incorrect", "applied"))
+        return first_id
+
+    def _emit_solver_result(self, source_id, *, flag=FLAG, writeup=False):
+        coordinator = self.app.state.solver_jobs
+        ref = {"id": source_id, "workspace_id": self.workspace_id,
+               "challenge_id": self.challenge_id}
+        coordinator._commit_event(ref, {
+            "protocol": 1, "job_id": source_id, "sequence": 1,
+            "kind": "flag", "created_at": 3.0, "flag": flag,
+        })
+        if writeup:
+            coordinator._commit_event(ref, {
+                "protocol": 1, "job_id": source_id, "sequence": 2,
+                "kind": "writeup", "created_at": 4.0,
+                "flag": flag, "writeup_markdown": "# second candidate",
+            })
+
+    def test_new_solver_reusing_confirmed_incorrect_flag_is_rejected_by_hook(self):
+        self._previous_incorrect_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id, writeup=True)
+        layout = self.app.state.storage_layout
+        layout.write_writeup(self.workspace_id, self.challenge_id, "# second candidate")
+        with self.service.db() as db:
+            view = layout.challenge_path(
+                self.workspace_id, self.challenge_id, db=db,
+            ) / "writeup.md"
+        self.assertTrue(view.is_file())
+        self.assertTrue(self.app.state.solver_jobs._deliver_pending_hooks(second_id))
+        with self.service.db() as db:
+            second = db.execute(
+                "SELECT flag_rejected_at,cancel_requested,flag_hooked FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()
+            challenge = db.execute(
+                "SELECT flag,status FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+            writeup = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            count = db.execute(
+                "SELECT count(*) FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()[0]
+        self.assertIsNotNone(second["flag_rejected_at"])
+        self.assertEqual(second["cancel_requested"], 1)
+        self.assertIsNone(challenge["flag"])
+        self.assertEqual(challenge["status"], "pending")
+        self.assertIsNone(writeup)
+        self.assertFalse(view.exists())
+        self.assertEqual(count, 1)
+        self.assertEqual(self.remote.submit_calls, 1)
+        self.app.state.solver_jobs._commit_event(
+            {"id": second_id, "workspace_id": self.workspace_id,
+             "challenge_id": self.challenge_id},
+            {"protocol": 1, "job_id": second_id, "sequence": 3,
+             "kind": "released", "created_at": 5.0,
+             "status": "completed", "flag": FLAG,
+             "writeup_markdown": "# second candidate"},
+        )
+        with self.service.db() as db:
+            late_writeup = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertIsNone(late_writeup)
+        self.assertFalse(view.exists())
+
+    def test_second_rejection_does_not_complete_pending_first_job_reconciliation(self):
+        first_id = self._start_solver(status="writing", flag=FLAG, created_at=1.0)
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET completion_source='agent',"
+                "source_solver_job_id=? WHERE challenge_id=?",
+                (first_id, self.challenge_id),
+            )
+        self.remote.submit_mode = "incorrect"
+        coordinator = self.app.state.solver_jobs
+        with patch.object(coordinator, "reject_candidate", side_effect=OSError("transient")):
+            self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            first_submission = db.execute(
+                "SELECT solver_rejection_state FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertIsNone(first_submission["solver_rejection_state"])
+        coordinator._commit_event(
+            {"id": first_id, "workspace_id": self.workspace_id,
+             "challenge_id": self.challenge_id},
+            {"protocol": 1, "job_id": first_id, "sequence": 1,
+             "kind": "released", "created_at": 2.0, "status": "cancelled", "flag": FLAG},
+        )
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id)
+        self.assertTrue(coordinator._deliver_pending_hooks(second_id))
+        with self.service.db() as db:
+            first_submission = db.execute(
+                "SELECT solver_rejection_state FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            second = db.execute(
+                "SELECT flag_rejected_at FROM solver_jobs WHERE id=?", (second_id,),
+            ).fetchone()
+        self.assertIsNone(first_submission["solver_rejection_state"])
+        self.assertIsNotNone(second["flag_rejected_at"])
+
+    def test_duplicate_rejection_failure_keeps_hook_pending_until_retry(self):
+        self._previous_incorrect_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id)
+        coordinator = self.app.state.solver_jobs
+        with patch.object(coordinator, "reject_candidate", side_effect=OSError("temporary")):
+            self.assertFalse(coordinator._deliver_pending_hooks(second_id))
+        with self.service.db() as db:
+            pending = db.execute(
+                "SELECT flag_hooked,flag_rejected_at FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()
+        self.assertEqual(pending["flag_hooked"], 0)
+        self.assertIsNone(pending["flag_rejected_at"])
+        self.assertTrue(coordinator._deliver_pending_hooks(second_id))
+        with self.service.db() as db:
+            rejected = db.execute(
+                "SELECT flag_rejected_at FROM solver_jobs WHERE id=?", (second_id,),
+            ).fetchone()
+        self.assertIsNotNone(rejected["flag_rejected_at"])
+        self.assertEqual(self.remote.submit_calls, 1)
+
+    def test_duplicate_rejection_uses_normalized_challenge_site(self):
+        self._previous_incorrect_solver()
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE challenges SET ctfd_url=? WHERE id=?",
+                (SITE + "/", self.challenge_id),
+            )
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id)
+        self.assertTrue(self.app.state.solver_jobs._deliver_pending_hooks(second_id))
+        with self.service.db() as db:
+            second = db.execute(
+                "SELECT flag_rejected_at FROM solver_jobs WHERE id=?", (second_id,),
+            ).fetchone()
+        self.assertIsNotNone(second["flag_rejected_at"])
+
+    def test_queued_duplicate_is_not_treated_as_confirmed_incorrect(self):
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id)
+        self.assertTrue(self.app.state.solver_jobs._deliver_pending_hooks(second_id))
+        with self.service.db() as db:
+            second = db.execute(
+                "SELECT flag_rejected_at,flag_hooked FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()
+        self.assertIsNone(second["flag_rejected_at"])
+        self.assertEqual(second["flag_hooked"], 1)
+
+    def test_network_error_duplicate_is_not_treated_as_confirmed_incorrect(self):
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET status='network_error' WHERE challenge_id=?",
+                (self.challenge_id,),
+            )
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id)
+        self.assertTrue(self.app.state.solver_jobs._deliver_pending_hooks(second_id))
+        with self.service.db() as db:
+            second = db.execute(
+                "SELECT flag_rejected_at,flag_hooked FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()
+        self.assertIsNone(second["flag_rejected_at"])
+        self.assertEqual(second["flag_hooked"], 1)
+
+    def test_new_digest_after_incorrect_is_queued_normally(self):
+        self._previous_incorrect_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id, flag=FLAG2)
+        self.assertTrue(self.app.state.solver_jobs._deliver_pending_hooks(second_id))
+        with self.service.db() as db:
+            second = db.execute(
+                "SELECT flag_rejected_at,flag_hooked FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()
+            challenge = db.execute(
+                "SELECT flag FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+            count = db.execute(
+                "SELECT count(*) FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()[0]
+        self.assertIsNone(second["flag_rejected_at"])
+        self.assertEqual(second["flag_hooked"], 1)
+        self.assertEqual(challenge["flag"], FLAG2)
+        self.assertEqual(count, 2)
+
+    def test_off_between_second_flag_and_hook_preserves_candidate(self):
+        self._previous_incorrect_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id)
+        response = self.http.put(
+            f"/api/workspaces/{self.workspace_id}/ctfd/settings",
+            json={"auto_submit": False},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(self.app.state.solver_jobs._deliver_pending_hooks(second_id))
+        with self.service.db() as db:
+            second = db.execute(
+                "SELECT flag_rejected_at,flag_hooked FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()
+            challenge = db.execute(
+                "SELECT flag FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+        self.assertIsNone(second["flag_rejected_at"])
+        self.assertEqual(second["flag_hooked"], 1)
+        self.assertEqual(challenge["flag"], FLAG)
+
+    def test_connection_change_between_second_flag_and_hook_preserves_candidate(self):
+        self._previous_incorrect_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id)
+        response = self.http.put(
+            f"/api/workspaces/{self.workspace_id}/ctfd/connection",
+            json={"url": SITE, "auth_type": "token", "token": "replacement-token"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(self.app.state.solver_jobs._deliver_pending_hooks(second_id))
+        with self.service.db() as db:
+            second = db.execute(
+                "SELECT flag_rejected_at,flag_hooked FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()
+            challenge = db.execute(
+                "SELECT flag FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+        self.assertIsNone(second["flag_rejected_at"])
+        self.assertEqual(second["flag_hooked"], 1)
+        self.assertEqual(challenge["flag"], FLAG)
+
     def test_incorrect_agent_flag_is_rejected_before_writeup_and_view_removed(self):
         source_id = uuid.uuid4().hex
         layout = self.app.state.storage_layout
