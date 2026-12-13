@@ -6693,13 +6693,42 @@ def _only_remote_endpoint_changed(old: str, new: str, remote: str) -> bool:
     if old == new or len(old) > 100_000 or len(new) > 100_000:
         return False
     try:
-        endpoint = parse_connection_info(remote)
-    except (RemoteAccessError, TypeError, ValueError):
+        endpoints = [parse_connection_info(remote)]
+    except RemoteAccessError as exc:
+        if exc.code != "remote_endpoint_ambiguous" or ";" not in remote:
+            return False
+        try:
+            # Multiple services are stored as a normalized semicolon list.
+            # Parse each entry independently: accepting arbitrary addresses
+            # found anywhere in the text could authorize a different URL.
+            endpoints = [parse_connection_info(part.strip()) for part in remote.split(";")]
+        except (RemoteAccessError, TypeError, ValueError):
+            return False
+        if len(endpoints) < 2 or len({(item.host, item.port) for item in endpoints}) != len(endpoints):
+            return False
+    except (TypeError, ValueError):
         return False
     old_literals, old_tokens = _description_endpoint_tokens(old)
     new_literals, new_tokens = _description_endpoint_tokens(new)
     if old_literals != new_literals or len(old_tokens) != len(new_tokens):
         return False
+    if len(endpoints) > 1:
+        # Position is part of a multi-service brief: a reordered port can
+        # silently point Desk at Gate even when both ports are in Remote.
+        # Partial Host:/Port: labels cannot be paired unambiguously here.
+        if len(new_tokens) != len(endpoints) or any(
+            token[0] not in {"url", "nc", "host_port"} for token in new_tokens
+        ):
+            return False
+        changed = False
+        for previous, current, endpoint in zip(old_tokens, new_tokens, endpoints):
+            if previous[0] != current[0] or previous[1] != current[1]:
+                return False
+            if (current[2], current[3]) != (endpoint.host, endpoint.port):
+                return False
+            changed |= previous[4] != current[4]
+        return changed
+    endpoint = endpoints[0]
     changed = False
     for previous, current in zip(old_tokens, new_tokens):
         old_kind, old_stable, _, _, old_text = previous

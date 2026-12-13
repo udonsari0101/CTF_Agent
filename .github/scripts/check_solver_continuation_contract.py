@@ -45,6 +45,7 @@ from ctf_agent.solver_exchange import (  # noqa: E402
     _activity_checkpoint_summary,
     _additional_remote_details_appended,
     _json_bytes,
+    _only_remote_endpoint_changed,
     _remote_description_resume,
     _related_evidence_context,
 )
@@ -161,6 +162,58 @@ class ContinuationContractTests(unittest.TestCase):
                 None, source, "owner", "workspace", "challenge",
                 hashlib.sha256(_json_bytes(current_base)).hexdigest(),
             ))
+
+    def test_three_service_endpoint_rotation_requires_each_new_destination(self) -> None:
+        old = (
+            "Services:\n"
+            "Desk: http://vm.example:22001/\n"
+            "Gate: http://vm.example:22002/\n"
+            "Weave: http://vm.example:22003/\n"
+            "Recover the protected record."
+        )
+        new = old.replace(":22001/", ":23001/").replace(":22002/", ":23002/").replace(":22003/", ":23003/")
+        remote = "http://vm.example:23001/ ; http://vm.example:23002/ ; http://vm.example:23003/"
+        self.assertTrue(_only_remote_endpoint_changed(old, new, remote))
+        one_changed = old.replace(":22002/", ":23002/")
+        one_changed_remote = "http://vm.example:22001/ ; http://vm.example:23002/ ; http://vm.example:22003/"
+        self.assertTrue(_only_remote_endpoint_changed(old, one_changed, one_changed_remote))
+        swapped = new.replace(":23001/", ":TEMP/").replace(":23002/", ":23001/").replace(":TEMP/", ":23002/")
+        self.assertFalse(_only_remote_endpoint_changed(old, swapped, remote))
+        self.assertFalse(_only_remote_endpoint_changed(old, new, "http://vm.example:23002/ ; http://vm.example:23001/ ; http://vm.example:23003/"))
+        self.assertFalse(_only_remote_endpoint_changed(old, new.replace(":23002/", ":23999/"), remote))
+        self.assertFalse(_only_remote_endpoint_changed(old, new.replace("Recover", "Erase"), remote))
+        self.assertFalse(_only_remote_endpoint_changed(old, new.replace("vm.example:23003", "other.example:23003"), remote))
+
+        payload = {
+            "name": "Multi-service", "category": "web", "description": new,
+            "flag_format": "CTF{...}", "attachments": [],
+            "remote": remote, "remote_mode": "endpoint",
+        }
+        current_base = {key: value for key, value in payload.items() if key not in {"remote", "remote_mode"}}
+        old_base = {**current_base, "description": old}
+        source = {
+            "challenge_description": old,
+            "challenge_base_sha256": hashlib.sha256(_json_bytes(old_base)).hexdigest(),
+        }
+        with patch("ctf_agent.solver_exchange._challenge_input_payload", return_value=payload):
+            self.assertTrue(_remote_description_resume(
+                None, source, "owner", "workspace", "challenge",
+                hashlib.sha256(_json_bytes(current_base)).hexdigest(),
+            ))
+
+    def test_single_service_rotation_and_host_port_pairing_remain_strict(self) -> None:
+        self.assertTrue(_only_remote_endpoint_changed(
+            "Connect: http://vm.example:22001/", "Connect: http://vm.example:23001/",
+            "http://vm.example:23001/",
+        ))
+        self.assertTrue(_only_remote_endpoint_changed(
+            "Host: old.example Port: 22001", "Host: new.example Port: 23001",
+            "http://new.example:23001/",
+        ))
+        self.assertFalse(_only_remote_endpoint_changed(
+            "Host: old.example Port: 22001", "Host: first.example Port: 23002",
+            "http://first.example:23001/ ; http://second.example:23002/",
+        ))
 
     def test_progress_only_detection_preserves_observed_facts(self) -> None:
         # Claude's structured private_notes pass through this detector.  A
