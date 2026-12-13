@@ -264,11 +264,24 @@ def capture_snapshot(
     if baseline is None:
         return False
     try:
-        # The coordinator may briefly copy the archive into the durable store.
-        # Keep room for both copies plus a fixed minimum before writing either.
-        if shutil.disk_usage(active).free < 2 * SNAPSHOT_LIMIT + SNAPSHOT_FREE_RESERVE:
+        sources = [
+            (source, name, source.lstat())
+            for source, name in _source_files(job_root, provider, baseline)
+        ]
+        file_count = len(sources)
+        raw_size = sum(info.st_size for _, _, info in sources)
+        if not file_count or file_count > SNAPSHOT_FILE_LIMIT or raw_size > SNAPSHOT_LIMIT:
             return False
-    except OSError:
+        # The coordinator briefly keeps a second copy. Bound the two copies
+        # using the files that will actually be archived, including a generous
+        # per-file tar/header allowance. Keep the existing 1 GiB free reserve.
+        archive_bound = min(
+            SNAPSHOT_LIMIT,
+            raw_size + file_count * 8192 + 1024 * 1024,
+        )
+        if shutil.disk_usage(active).free < 2 * archive_bound + SNAPSHOT_FREE_RESERVE:
+            return False
+    except (OSError, ValueError):
         return False
     if session_id is None:
         session_id = ""
@@ -284,8 +297,15 @@ def capture_snapshot(
         file_count = 0
         history_count = 0
         with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
-            for source, name in _source_files(job_root, provider, baseline):
+            for source, name, planned_info in sources:
                 info = source.lstat()
+                if (
+                    info.st_size != planned_info.st_size
+                    or info.st_ino != planned_info.st_ino
+                    or info.st_mtime_ns != planned_info.st_mtime_ns
+                    or info.st_ctime_ns != planned_info.st_ctime_ns
+                ):
+                    raise ContinuationInvalid("continuation changed after space check")
                 raw_size += info.st_size
                 file_count += 1
                 if raw_size > SNAPSHOT_LIMIT or file_count > SNAPSHOT_FILE_LIMIT:
@@ -319,6 +339,11 @@ def capture_snapshot(
             session_id = ""
         if not _regular_file(archive, SNAPSHOT_LIMIT):
             raise ContinuationInvalid("continuation exceeds size limit")
+        # Check the real compressed archive before the coordinator can make
+        # its second copy. A race or unusually large tar header must not use
+        # the fixed free-space reserve.
+        if shutil.disk_usage(active).free < archive.stat().st_size + SNAPSHOT_FREE_RESERVE:
+            raise ContinuationInvalid("continuation free-space reserve exhausted")
         with archive.open("r+b") as stream:
             stream.flush()
             os.fsync(stream.fileno())
