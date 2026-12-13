@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import os
 from pathlib import Path
 import signal
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 HELPER = Path(__file__).resolve().parents[2] / "deploy" / "ctf-guest"
@@ -19,6 +22,21 @@ HELPER = Path(__file__).resolve().parents[2] / "deploy" / "ctf-guest"
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process namespace required")
 class GuestLifecycle(unittest.TestCase):
+    def test_zombie_only_group_is_not_reported_as_running(self) -> None:
+        loader = SourceFileLoader("ctf_guest_liveness_test", str(HELPER))
+        spec = spec_from_loader(loader.name, loader)
+        module = module_from_spec(spec)
+        loader.exec_module(module)
+        state = {"pid": 424242, "start_ticks": 700}
+        with patch.object(module, "_process_info", return_value=(700, "Z")), \
+             patch.object(module, "_group_exists", return_value=True), \
+             patch.object(module, "_group_has_live_members", return_value=False):
+            self.assertFalse(module._same_guest_group(state))
+        with patch.object(module, "_process_info", return_value=(700, "Z")), \
+             patch.object(module, "_group_exists", return_value=True), \
+             patch.object(module, "_group_has_live_members", return_value=True):
+            self.assertTrue(module._same_guest_group(state))
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="ctf-guest-test-")
         self.addCleanup(self.temporary.cleanup)

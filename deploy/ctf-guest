@@ -26,6 +26,7 @@ LOG_NAME = re.compile(r"serial-[0-9]+\.log\Z")
 MAX_MARKER = 256
 MAX_WAIT = 30.0
 MAX_LOG_SCAN = 64 * 1024 * 1024
+DEAD_PROCESS_STATES = {"Z", "X", "x"}
 
 
 def _directory(path: Path) -> None:
@@ -101,7 +102,7 @@ def _process_start_ticks(pid: int) -> int | None:
 def _alive(state: dict[str, object]) -> bool:
     expected = state["start_ticks"]
     info = _process_info(state["pid"])
-    return expected is not None and info is not None and info[0] == expected and info[1] != "Z"
+    return expected is not None and info is not None and info[0] == expected and info[1] not in DEAD_PROCESS_STATES
 
 
 def _group_exists(group_id: int) -> bool:
@@ -116,11 +117,17 @@ def _same_guest_group(state: dict[str, object]) -> bool:
     pid = state["pid"]
     current = _process_info(pid)
     if current is not None:
-        return current[0] == state["start_ticks"] and _group_exists(pid)
+        if current[0] != state["start_ticks"] or not _group_exists(pid):
+            return False
+        if current[1] not in DEAD_PROCESS_STATES:
+            return True
+        # A zombie leader can retain a process-group ID without any executable
+        # guest left. A live child still makes this guest usable.
+        return _group_has_live_members(pid)
     # Linux reserves a process-group ID while members remain, even after its
     # leader exits. A reused PID has a different start tick and was rejected
     # above; a remaining group still belongs to this detached guest.
-    return _group_exists(pid)
+    return _group_exists(pid) and _group_has_live_members(pid)
 
 
 def _log_path(directory: Path, state: dict[str, object]) -> Path:
@@ -166,7 +173,7 @@ def _group_has_live_members(group_id: int) -> bool:
         try:
             raw = (item / "stat").read_text(encoding="ascii")
             fields = raw[raw.rfind(") ") + 2 :].split()
-            if int(fields[2]) == group_id and fields[0] != "Z":
+            if int(fields[2]) == group_id and fields[0] not in DEAD_PROCESS_STATES:
                 return True
         except (OSError, ValueError, IndexError):
             continue
