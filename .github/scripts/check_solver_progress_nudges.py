@@ -19,6 +19,7 @@ from ctf_agent import solver_worker as worker  # noqa: E402
 from ctf_agent.solver import ModelConfiguration  # noqa: E402
 from ctf_agent.request_remote import record_request  # noqa: E402
 from ctf_agent.solve_repeat import SolveRepeatObserver  # noqa: E402
+from ctf_agent.solver_retry import RetryCheckpoint  # noqa: E402
 
 
 class ProgressNudgeTests(unittest.TestCase):
@@ -579,6 +580,122 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertEqual(error, "flag_not_submitted")
         self.assertEqual(calls, 4)  # initial + one ordinary + two progress nudges
 
+    def test_final_progress_only_after_prior_tool_is_resumable(self) -> None:
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.driver._solve_tool_count += 1
+                self.driver._discovery_command_execution_seen = True
+                (self.challenge / "notes" / "ANALYSIS.md").write_text(
+                    "The first command produced an observation.", encoding="utf-8",
+                )
+            else:
+                self.driver._last_turn_soft_outcome = "progress_only"
+            return {}
+
+        result, error = self._run(turn, nudges=1, extra=0)
+        self.assertIsNone(result)
+        self.assertEqual(calls, 2)
+        self.assertEqual(error, "premature_progress_response")
+
+    def test_rejected_candidate_does_not_mask_final_progress_classification(self) -> None:
+        self.manifest.retry_checkpoint = RetryCheckpoint(
+            revision=1, rejected_flags=("CTF{old}",), private_notes="",
+            prior_writeup="",
+        )
+        candidate = self.challenge / ".flag-candidate"
+        candidate.write_text("CTF{old}", encoding="utf-8")
+        candidate.chmod(0o600)
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.driver._solve_tool_count += 1
+                self.driver._discovery_command_execution_seen = True
+                (self.challenge / "notes" / "ANALYSIS.md").write_text(
+                    "The first command yielded an observation.", encoding="utf-8",
+                )
+            else:
+                self.driver._last_turn_soft_outcome = "progress_only"
+            return {}
+
+        result, error = self._run(turn, nudges=1, extra=0)
+        self.assertIsNone(result)
+        self.assertEqual(calls, 2)
+        self.assertEqual(error, "premature_progress_response")
+
+    def test_returned_rejected_flag_is_never_validated(self) -> None:
+        self.manifest.retry_checkpoint = RetryCheckpoint(
+            revision=1, rejected_flags=("CTF{old}",), private_notes="",
+            prior_writeup="",
+        )
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            return {"flag": "CTF{old}"}
+
+        result, error = self._run(turn, nudges=1, extra=0)
+        self.assertIsNone(result)
+        self.assertEqual(calls, 2)
+        self.assertEqual(error, "flag_not_submitted")
+        self.assertNotIn("validating_flag", self.progress_codes)
+
+    def test_cancelled_progress_turn_is_not_provider_refusal(self) -> None:
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.driver._last_turn_soft_outcome = "progress_only"
+                cancelled.set()
+            return {}
+
+        with self.assertRaises(asyncio.CancelledError):
+            self._run(turn, nudges=1, extra=0)
+        self.assertEqual(calls, 2)
+
+    def test_final_progress_only_after_same_turn_tool_is_solver_exhaustion(self) -> None:
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.driver._solve_tool_count += 1
+                self.driver._discovery_command_execution_seen = True
+                self.driver._last_turn_soft_outcome = "progress_only"
+            return {}
+
+        result, error = self._run(turn, nudges=1, extra=0)
+        self.assertIsNone(result)
+        self.assertEqual(calls, 2)
+        self.assertEqual(error, "flag_not_submitted")
+
+    def test_verified_handoff_wins_over_progress_only_marker(self) -> None:
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {}
+            self.driver._discovery_command_execution_seen = True
+            self.driver._last_turn_soft_outcome = "progress_only"
+            return {"flag": "CTF{verified}"}
+
+        result, error = self._run(turn, nudges=1, extra=0)
+        self.assertIsNone(error)
+        self.assertEqual(calls, 2)
+        self.assertEqual(result["flag"], "CTF{verified}")
+
     def test_transient_provider_failure_resumes_once_in_same_thread(self) -> None:
         self.driver.thread_id = "existing-thread"
         prompts: list[str] = []
@@ -758,6 +875,32 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertEqual(efforts, ["high", "max"])
         self.assertEqual(self.progress_codes.count("reasoning_escalated"), 1)
         self.assertNotIn("MAX_REQUIRED", (self.challenge / "notes" / "NEXT.md").read_text())
+
+    def test_unconsumed_max_marker_does_not_skip_final_turn_accounting(self) -> None:
+        self.manifest.max_reasoning_available = True
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.driver._solve_tool_count += 1
+                self.driver._discovery_command_execution_seen = True
+            else:
+                (self.challenge / "notes" / "NEXT.md").write_text(
+                    "Verified blocker; next test a different control.\nMAX_REQUIRED\n",
+                    encoding="utf-8",
+                )
+                self.driver._last_turn_soft_outcome = "progress_only"
+            return {}
+
+        with patch.object(worker, "_consume_max_reasoning_request", return_value=False) as consume:
+            result, error = self._run(turn, nudges=1, extra=0)
+        consume.assert_called_once()
+        self.assertIsNone(result)
+        self.assertEqual(calls, 2)
+        self.assertEqual(error, "premature_progress_response")
+        self.assertNotIn("reasoning_escalated", self.progress_codes)
 
     def _max_request_in_final_answer(self, *, tool: bool, note: str | None):
         """One flag-less turn whose own message, not NEXT.md, carries the marker."""
