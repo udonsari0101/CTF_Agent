@@ -2695,7 +2695,7 @@ class SolverExchangeCoordinator:
                 active = bool(
                     submission["active_generation"] == submission["connection_generation"]
                 )
-                if (
+                if active and (
                     submission["status"] == "incorrect"
                     or (submission["status"] == "network_error" and
                         submission["result_code"] == "remote_submission_incorrect")

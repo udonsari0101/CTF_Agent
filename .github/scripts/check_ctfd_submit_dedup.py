@@ -706,6 +706,50 @@ class AtMostOnceTests(unittest.TestCase):
         self.assertEqual(published["markdown"], "# second candidate")
         self.assertEqual(held, 0)
 
+    def test_replaced_connection_does_not_apply_old_incorrect_verdict_to_held_job(self):
+        self._pending_first_solver()
+        second_id = self._start_solver()
+        self._emit_solver_result(second_id, writeup=True)
+        self._release_solver(second_id)
+        with self.service.db() as db:
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET status='incorrect',result_code='incorrect' "
+                "WHERE challenge_id=?", (self.challenge_id,),
+            )
+        response = self.http.put(
+            f"/api/workspaces/{self.workspace_id}/ctfd/connection",
+            json={"url": SITE, "auth_type": "token", "token": "replacement-token"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        with self.service.db() as db:
+            generations = db.execute(
+                "SELECT s.connection_generation,x.generation FROM ctfd_submit_jobs s "
+                "JOIN ctfd_submit_connections x ON x.workspace_id=s.workspace_id "
+                "WHERE s.challenge_id=?", (self.challenge_id,),
+            ).fetchone()
+        self.assertNotEqual(generations[0], generations[1])
+        self.assertTrue(self.service.process_once())
+        # An older incorrect submission may still be eligible for the
+        # ordinary rejection reconciler on later worker ticks.
+        self.service.process_once()
+        self.service.process_once()
+        with self.service.db() as db:
+            job = db.execute(
+                "SELECT flag_rejected_at,writeup_ctfd_hold FROM solver_jobs WHERE id=?",
+                (second_id,),
+            ).fetchone()
+            published = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+            view = self.app.state.storage_layout.challenge_path(
+                self.workspace_id, self.challenge_id, db=db,
+            ) / "writeup.md"
+        self.assertIsNone(job["flag_rejected_at"])
+        self.assertEqual(job["writeup_ctfd_hold"], 0)
+        self.assertEqual(published["markdown"], "# second candidate")
+        self.assertEqual(view.read_text(encoding="utf-8"), "# second candidate")
+
     def test_restart_reconciles_durable_correct_verdict_and_writeup_file(self):
         self._pending_first_solver()
         second_id = self._start_solver()
