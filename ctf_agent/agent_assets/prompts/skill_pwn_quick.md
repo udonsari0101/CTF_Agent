@@ -11,6 +11,8 @@ Use this short guide to choose the first experiment. The full, unchanged playboo
 
 The solver sandbox may not provide a working PTY or core dump. For local pwntools processes use pipes when an interactive terminal is unnecessary; for offsets use direct `gdb -q -nx -batch` with a matching input transcript. Do not repeat a failed PTY/corefile approach. Check `command -v` before relying on optional tools. The sandbox does not expose Docker to solve jobs.
 
+For a full-system QEMU target, measure one boot to an observable ready marker before choosing timeouts. If the guest supports repeated tests in one session, keep that guest and its serial/debug connection alive; do not reboot it for every payload. When a boot or test times out, inspect the saved serial output and process state before repeating it. A fixed `sleep` followed by `timeout` is not evidence that the guest failed. Use KVM only if the job actually exposes `/dev/kvm` and the host CPU matches the guest architecture; otherwise account for TCG boot time. Record the exact command and readiness observation in `notes/NEXT.md` so the next attempt does not pay for the same discovery.
+
 ## Open a reference when the primitive requires it
 
 | Evidence or next step | Read |

@@ -180,6 +180,9 @@ gdb -q ./chall -ex 'b *cmp_site' -ex run -ex 'x/s $rsi' -ex 'p/d (int)$rax' -ex 
 ```
 
 ## Kernel pwn primer (challenge ships `bzImage` + `rootfs.cpio` + `run.sh`)
+
+Full-system emulation can dominate the solve time. Inspect the supplied launch script for architecture, rootfs, serial channel, memory, and accelerators. First boot once and measure the time until a concrete login prompt, shell prompt, or challenge banner. Save serial output under `tmp/` and preserve an interactive guest or GDB session across distinct payload tests when its state permits. If an experiment requires a fresh boot, state why, record the ready marker, and bound that boot from the measured latency. After a timeout, inspect the guest process and serial log before relaunching. A blanket fixed sleep can hide a boot that never completed. KVM is an option only if `/dev/kvm` is available in this job and matches the guest architecture; never assume nested virtualization. TCG remains the fallback.
+
 ```
 # Optional extractor only if available: extract-vmlinux ./bzImage > vmlinux
 zcat rootfs.cpio | cpio -idv               # edit init → root shell for local dev, then repack
