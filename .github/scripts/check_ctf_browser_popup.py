@@ -89,6 +89,13 @@ class BrowserPopupTests(unittest.TestCase):
                     chrome = candidate
                     break
         if not chrome or not Path(chrome).is_file():
+            try:
+                from playwright.sync_api import sync_playwright
+                with sync_playwright() as playwright:
+                    chrome = playwright.chromium.executable_path
+            except (ImportError, OSError):
+                chrome = None
+        if not chrome or not Path(chrome).is_file():
             self.skipTest("local Chromium executable unavailable")
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PopupHandler)
