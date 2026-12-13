@@ -506,16 +506,16 @@ def _send(name: str, text: str | None, encoded: str | None, no_newline: bool,
             return 4
         if state.get("stdin") != "fifo":
             raise ValueError("guest was not started with --stdin fifo")
-        upload = _read_upload_state(_upload_path(directory))
-        if upload_token is None and upload is not None:
-            raise ValueError("guest upload is active; finish or reset it before sending other input")
-        if upload_token is not None and (
-                upload is None or upload["guest_log"] != state["log"]
-                or upload["token"] != upload_token):
-            raise ValueError("guest upload state or boot changed during transfer")
         if not _same_guest_group(state):
             print(f"guest={name} state=dead input=unavailable")
             return 4
+        upload = _read_upload_state(_upload_path(directory))
+        stale_upload = upload is not None and upload["guest_log"] != state["log"]
+        if upload_token is None and upload is not None and not stale_upload:
+            raise ValueError("guest upload is active; finish or reset it before sending other input")
+        if upload_token is not None and (
+                upload is None or stale_upload or upload["token"] != upload_token):
+            raise ValueError("guest upload state or boot changed during transfer")
         fifo = _fifo_path(directory)
         expected_identity = tuple(state["stdin_id"])
         fifo_info = _fifo_info(fifo)
@@ -581,7 +581,8 @@ def _upload_source(value: str) -> bytes:
             os.close(directory_fd)
             directory_fd = next_fd
         try:
-            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=directory_fd)
         except OSError as error:
             if error.errno == errno.ELOOP:
                 raise ValueError("upload source cannot contain a link") from error
@@ -590,7 +591,15 @@ def _upload_source(value: str) -> bytes:
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_UPLOAD_SOURCE:
                 raise ValueError(f"upload source must be a file of at most {MAX_UPLOAD_SOURCE} bytes")
-            data = os.read(fd, MAX_UPLOAD_SOURCE + 1)
+            chunks = []
+            remaining = before.st_size
+            while remaining:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
             after = os.fstat(fd)
             if (len(data) > MAX_UPLOAD_SOURCE or before.st_size != len(data)
                     or (before.st_dev, before.st_ino, before.st_mtime_ns)

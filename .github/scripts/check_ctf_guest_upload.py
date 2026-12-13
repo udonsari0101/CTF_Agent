@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 
 HELPER = Path(__file__).resolve().parents[2] / "deploy" / "ctf-guest"
@@ -174,6 +181,48 @@ class GuestUpload(unittest.TestCase):
         self.assertFalse((directory / "state.json").exists())
         self.started = False
         self._start()
+
+    def test_pending_upload_does_not_hide_dead_guest_from_plain_send(self) -> None:
+        self._start("0.3")
+        (self.root / "pending.bin").write_bytes(bytes(range(256)) * 16)
+        dest = self.remote / "pending.bin"
+        first = self._upload("pending.bin", dest, "--compress", "never", "--deadline", "0.1")
+        self.assertEqual(first.returncode, 3, first.stderr + first.stdout)
+        state = json.loads((self.root / "tmp" / "guests" / "vm" / "state.json").read_text())
+        os.killpg(state["pid"], signal.SIGTERM)
+        until = time.monotonic() + 3
+        while self._run("status", "vm").returncode == 0 and time.monotonic() < until:
+            time.sleep(0.05)
+        sent = self._run("send", "vm", "--text", "hello")
+        self.assertEqual(sent.returncode, 4, sent.stderr + sent.stdout)
+        self.assertIn("state=dead input=unavailable", sent.stdout)
+
+    def test_fifo_source_without_writer_is_rejected_before_deadline(self) -> None:
+        os.mkfifo(self.root / "source.fifo", 0o600)
+        result = self._run("upload", "vm", "--source", "source.fifo",
+                           "--dest", str(self.remote / "source.bin"),
+                           "--deadline", "0.2", timeout=1)
+        self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+        self.assertIn("upload source must be a file", result.stderr)
+
+    def test_short_regular_file_reads_do_not_claim_source_changed(self) -> None:
+        (self.root / "short.bin").write_bytes(b"abcdef")
+        loader = SourceFileLoader("ctf_guest_upload_short_read_subject", str(HELPER))
+        spec = spec_from_loader(loader.name, loader)
+        subject = module_from_spec(spec)
+        loader.exec_module(subject)
+        ordinary_read = os.read
+
+        def short_read(fd: int, count: int) -> bytes:
+            return ordinary_read(fd, min(count, 2))
+
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with mock.patch.object(subject.os, "read", side_effect=short_read):
+                self.assertEqual(subject._upload_source("short.bin"), b"abcdef")
+        finally:
+            os.chdir(old_cwd)
 
 
 if __name__ == "__main__":
