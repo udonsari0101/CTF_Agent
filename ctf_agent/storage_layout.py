@@ -1416,6 +1416,14 @@ class StorageLayout:
                 raise StorageArtifactError(
                     "writeup.md must be a regular file and cannot be a symlink."
                 )
+            if details and rejected_candidate_cleanup:
+                current = self._decode_text(path)
+                state = self._state(db, "writeup", challenge_id)
+                if state is None or self._digest(current) != state["content_sha256"]:
+                    # A user may edit the readable file after the DB rejected
+                    # the candidate. Preserve that edit outside the canonical
+                    # writeup.md before removing the rejected view.
+                    self._preserve_text(path, "external", current)
             path.unlink(missing_ok=True)
             db.execute(
                 "DELETE FROM readable_text_state WHERE kind='writeup' AND challenge_id=?",
@@ -1423,8 +1431,16 @@ class StorageLayout:
             )
             if notes_payload is not None:
                 notes_path = path.with_name("notes.md")
-                self._write_artifact(notes_path, notes_payload)
-                self._record_state(db, "notes", challenge_id, notes_path, notes_payload)
+                notes = self._sync_text(
+                    db, "notes", challenge_id, notes_path,
+                    notes_payload.decode("utf-8"),
+                )
+                if notes != (challenge["notes"] or ""):
+                    db.execute(
+                        "UPDATE challenges SET notes=?,updated_at=? WHERE id=? AND workspace_id=?",
+                        (notes, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                         challenge_id, workspace_id),
+                    )
 
     @staticmethod
     def forget(db, kind: str, entity_id: str) -> None:

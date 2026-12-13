@@ -529,6 +529,54 @@ class AtMostOnceTests(unittest.TestCase):
         self.assertFalse(view.exists())
         self.assertEqual(self.remote.submit_calls, 1)
 
+    def test_rejected_view_cleanup_preserves_external_text_edits(self):
+        source_id = uuid.uuid4().hex
+        layout = self.app.state.storage_layout
+        with self.service.db() as db:
+            db.execute(
+                """INSERT INTO solver_jobs
+                   (id,owner_user_id,workspace_id,challenge_id,account_id,
+                    provider,model,reasoning_effort,status,flag,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'codex','test-model','medium','writing',?,?,?)""",
+                (source_id, self.owner_id, self.workspace_id, self.challenge_id,
+                 uuid.uuid4().hex, FLAG, 1.0, 1.0),
+            )
+            db.execute(
+                "UPDATE ctfd_submit_jobs SET source_solver_job_id=? WHERE challenge_id=?",
+                (source_id, self.challenge_id),
+            )
+            db.execute(
+                "UPDATE challenges SET notes=? WHERE id=?",
+                ("original note", self.challenge_id),
+            )
+        layout.write_writeup(self.workspace_id, self.challenge_id, "# stale rejected draft")
+        layout.write_notes(self.workspace_id, self.challenge_id, "original note")
+        with self.service.db() as db:
+            folder = layout.challenge_path(self.workspace_id, self.challenge_id, db=db)
+        view, notes = folder / "writeup.md", folder / "notes.md"
+        self.remote.submit_mode = "incorrect"
+        with patch.object(layout, "remove_writeup", side_effect=OSError("temporary IO error")):
+            self.assertTrue(self.service.process_once())
+        view.write_text("# external write-up edit", encoding="utf-8")
+        notes.write_text("external note edit", encoding="utf-8")
+        self.assertTrue(self.service.process_once())
+        with self.service.db() as db:
+            challenge = db.execute(
+                "SELECT notes FROM challenges WHERE id=?", (self.challenge_id,),
+            ).fetchone()
+            submission = db.execute(
+                "SELECT solver_rejection_state FROM ctfd_submit_jobs WHERE challenge_id=?",
+                (self.challenge_id,),
+            ).fetchone()
+        self.assertEqual(submission["solver_rejection_state"], "applied")
+        self.assertFalse(view.exists())
+        preserved = list(folder.glob("writeup.external-*.md"))
+        self.assertEqual(len(preserved), 1)
+        self.assertEqual(preserved[0].read_text(encoding="utf-8"), "# external write-up edit")
+        self.assertEqual(notes.read_text(encoding="utf-8"), "external note edit")
+        self.assertEqual(challenge["notes"], "external note edit")
+        self.assertEqual(self.remote.submit_calls, 1)
+
     def test_rejected_view_cleanup_preserves_concurrent_new_writeup(self):
         source_id = uuid.uuid4().hex
         next_id = uuid.uuid4().hex
