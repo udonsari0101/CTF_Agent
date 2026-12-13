@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 from unittest.mock import patch
 
 
@@ -116,6 +117,40 @@ class GuestLifecycle(unittest.TestCase):
                 parent.wait(timeout=3)
             if parent.stderr:
                 parent.stderr.close()
+
+    def test_detached_http_callback_listener_lifecycle(self) -> None:
+        listener = self.workdir / "tmp" / "callback.py"
+        listener.parent.mkdir(exist_ok=True)
+        listener.write_text(
+            "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            " def do_GET(self):\n"
+            "  print('HIT:'+self.path,flush=True)\n"
+            "  self.send_response(204);self.end_headers()\n"
+            " def log_message(self,*args): pass\n"
+            "server=ThreadingHTTPServer(('127.0.0.1',0),Handler)\n"
+            "print('READY:'+str(server.server_port),flush=True)\n"
+            "server.serve_forever()\n",
+            encoding="utf-8",
+        )
+        self.names.append("callback")
+        started = self._run("start", "callback", "--", sys.executable, str(listener))
+        self.assertEqual(started.returncode, 0, started.stderr + started.stdout)
+        ready = self._run("wait", "callback", "--contains", "READY:", "--deadline", "3")
+        self.assertEqual(ready.returncode, 0, ready.stderr + ready.stdout)
+        log_path = (self.workdir / "tmp" / "guests" / "callback"
+                    / str(self._state("callback")["log"]))
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+        port = int(next(line.split(":", 1)[1] for line in lines if line.startswith("READY:")))
+        self.assertEqual(self._run("status", "callback").returncode, 0)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/probe?tag=harmless", timeout=2) as response:
+            self.assertEqual(response.status, 204)
+        observed = self._run(
+            "wait", "callback", "--contains", "HIT:/probe?tag=harmless", "--deadline", "2",
+        )
+        self.assertEqual(observed.returncode, 0, observed.stderr + observed.stdout)
+        self.assertEqual(self._run("stop", "callback").returncode, 0)
+        self.assertEqual(self._run("status", "callback").returncode, 4)
 
     def test_bounded_wait_reports_alive_without_marker(self) -> None:
         self.names.append("quiet")

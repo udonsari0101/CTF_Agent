@@ -3,7 +3,9 @@
 The worker owns this object.  It never receives a prompt, response, command,
 or provider-assigned identifier in its durable snapshot.  ``provider_gap`` is
 time outside observed tools and explicit retries; it does not distinguish
-model inference from network or client overhead.
+model inference from network or client overhead. ``tool_ms`` is wall-clock
+time with a completed root tool active, not time exclusively blocked on that
+tool: provider events and other work may overlap it.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ class ProviderTurnTiming:
         self.provider_gap_ns = 0
         self.unknown_ns = 0
         self.event_count = 0
+        self.provider_events_during_tool = 0
         self.tool_count = 0
         self.retry_count = 0
         self.max_gap_ns = 0
@@ -61,6 +64,10 @@ class ProviderTurnTiming:
             return
         self._advance()
         self.event_count = min(MAX_COUNT, self.event_count + 1)
+        if self.active_tools:
+            self.provider_events_during_tool = min(
+                MAX_COUNT, self.provider_events_during_tool + 1
+            )
         if self.first_event_ns is None:
             self.first_event_ns = self.last_ns
         elif not self.active_tools and not self.retry_active:
@@ -139,6 +146,7 @@ class ProviderTurnTiming:
             ),
             "max_provider_gap_ms": self.max_gap_ns // 1_000_000,
             "event_count": self.event_count,
+            "provider_events_during_tool": self.provider_events_during_tool,
             "tool_count": self.tool_count,
             "retry_count": self.retry_count,
             "unpaired_tool_count": len(self.active_tools),

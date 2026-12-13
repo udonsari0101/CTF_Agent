@@ -6984,6 +6984,7 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             "provider", "outcome", "turn_index", "total_ms", "first_event_ms",
             "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
             "unattributed_ms", "max_provider_gap_ms", "event_count", "tool_count",
+            "provider_events_during_tool",
             "retry_count", "unpaired_tool_count", "tool_overflow",
             "tool_identity_incomplete", "timing_complete",
         },
@@ -7046,7 +7047,10 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
         count_fields = ("event_count", "tool_count", "retry_count", "unpaired_tool_count")
         first_event = value.get("first_event_ms")
         if (
-            set(value) != allowed[kind]
+            # A coordinator can ingest durable records from a worker that
+            # started before this private diagnostic field was introduced.
+            set(value) - {"provider_events_during_tool"}
+            != allowed[kind] - {"provider_events_during_tool"}
             or value.get("provider") not in {"codex", "claude"}
             or value.get("outcome") not in {"completed", "cancelled", "provider_failed", "worker_failed"}
             or type(value.get("turn_index")) is not int
@@ -7062,6 +7066,11 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             or type(value.get("tool_overflow")) is not bool
             or type(value.get("tool_identity_incomplete")) is not bool
             or value["unpaired_tool_count"] > 64
+            or ("provider_events_during_tool" in value and (
+                type(value["provider_events_during_tool"]) is not int
+                or not 0 <= value["provider_events_during_tool"] <= 2**31 - 1
+                or value["provider_events_during_tool"] > value["event_count"]
+            ))
             or (value["timing_complete"] and (
                 value["tool_overflow"] or value["tool_identity_incomplete"]
                 or value["unpaired_tool_count"] > 0
