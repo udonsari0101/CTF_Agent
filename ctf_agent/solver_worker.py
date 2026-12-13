@@ -43,7 +43,7 @@ from typing import Any, Awaitable, Callable, Mapping, Protocol
 from .codex_native import native_codex_binary as _native_codex_binary
 from .agent_workspace import INITIAL_GOAL, NUDGE, POISON_REGOAL, _asset_text, normalize_categories, prepare_agent_workspace
 from .archive_workspace import ArchiveSafetyError
-from .flag_provenance import literal_in_supplied_inputs
+from .flag_provenance import scan_supplied_inputs
 from .solver_continuation import (
     ContinuationInput,
     ContinuationInvalid,
@@ -8646,14 +8646,19 @@ class SolverWorker:
                         return False
                     if published_flag is not None:
                         return False
-                    if candidate in unverified_source_candidates or (
-                        manifest.remote_mode == "endpoint"
-                        and literal_in_supplied_inputs(
-                            scratch, candidate, manifest.challenge_text
-                        )
-                    ):
-                        unverified_source_candidates.add(candidate)
+                    if candidate in unverified_source_candidates:
                         return False
+                    if manifest.remote_mode == "endpoint":
+                        source_scan = scan_supplied_inputs(
+                            scratch, candidate, manifest.challenge_text,
+                            attachments_root=(
+                                self.input_root / "active" / "challenge" / "attachments"
+                                if self.input_root is not None else None
+                            ),
+                        )
+                        if source_scan.found:
+                            unverified_source_candidates.add(candidate)
+                            return False
                     written_notes = _solver_notes(scratch)
                     if written_notes and not notes:
                         notes = bounded_checkpoint_notes(written_notes)

@@ -1,8 +1,9 @@
-"""Record a solver's verified flag candidate without printing the flag.
+"""Record a solver's flag candidate without printing the flag.
 
 This is the isolated-worker equivalent of the original ctf_agent
-``submit-flag`` helper.  The coordinator reads the resulting file only after
-the model turn has ended and validates it against the structured response.
+``submit-flag`` helper. The worker watches the private candidate file during
+discovery and validates its contents before handing a candidate to the
+coordinator. A recorded candidate is not an accepted CTFd answer.
 """
 
 from __future__ import annotations
@@ -119,7 +120,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if _unverified_source_literal(Path.cwd(), arguments[0]):
             sys.stderr.write(
                 "submit-flag: candidate appears in supplied files; "
-                "a remote-backed challenge needs independent verification\n"
+                "automatic handoff cannot independently verify it; record "
+                "the evidence for operator review\n"
             )
             return 65
         record_candidate(arguments[0])
@@ -129,7 +131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception:
         sys.stderr.write("submit-flag: unable to record candidate\n")
         return 73
-    sys.stdout.write("submit-flag: candidate recorded for verification\n")
+    sys.stdout.write("submit-flag: candidate recorded for worker checks\n")
     return 0
 
 
