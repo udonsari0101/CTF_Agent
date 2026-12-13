@@ -5544,6 +5544,8 @@ is a fresh isolated job; do not repeat completed work.
             candidate = interrupted_candidate or _validated_flag_candidate(
                 challenge / ".flag-candidate"
             )
+            if candidate in rejected_flags:
+                candidate = None
             if candidate is None:
                 request_path = challenge / ".remote-request"
                 if (
@@ -5630,25 +5632,26 @@ is a fresh isolated job; do not repeat completed work.
                         retryable=False,
                         stage="solve",
                     )
-                if (
+                max_request_eligible = (
                     not reasoning_escalated
                     and getattr(manifest, "max_reasoning_available", False)
                     and effective_manifest.configuration.provider == "codex"
                     and effective_manifest.configuration.reasoning_effort not in {"max", "ultra"}
                     and objective_evidence
                     and _next_note_documented(challenge)
-                    and (
-                        _max_reasoning_requested(challenge)
-                        or getattr(self, "_last_turn_max_requested", False)
+                )
+                request_in_note = False
+                if max_request_eligible:
+                    request_in_note = _max_reasoning_requested(challenge)
+                    max_request_eligible = request_in_note or getattr(
+                        self, "_last_turn_max_requested", False
                     )
-                ):
+                if max_request_eligible:
                     if cancelled.is_set():
                         raise asyncio.CancelledError
-                    if (
-                        _max_reasoning_requested(challenge)
-                        and not _consume_max_reasoning_request(challenge)
-                    ):
-                        continue
+                    if request_in_note:
+                        max_request_eligible = _consume_max_reasoning_request(challenge)
+                if max_request_eligible:
                     written_notes = _solver_notes(challenge)
                     cycle_notes = (
                         f"{private_notes}\n\n# Agent work notes\n\n{written_notes}"
@@ -5697,8 +5700,14 @@ is a fresh isolated job; do not repeat completed work.
                     MAX_SOLVE_NUDGES > 0
                     and current_attempt == last_allowed_attempt
                     and self._last_turn_soft_outcome == "progress_only"
-                    and not self._discovery_command_execution_seen
+                    and (
+                        not self._discovery_command_execution_seen
+                        or self._solve_tool_count == prior_tool_count
+                    )
                 ):
+                    # Earlier tool work cannot make a tool-free last turn into
+                    # a completed answer. A tool in this turn is real solver
+                    # work even when notes did not earn an extension.
                     raise WorkerRefusal(
                         "premature_progress_response",
                         "공급자가 마지막 문제 풀이 응답에서 진행 예정만 알리고 작업을 끝냈습니다.",
@@ -5706,8 +5715,6 @@ is a fresh isolated job; do not repeat completed work.
                         retryable=True,
                         stage="solve",
                     )
-                continue
-            if candidate in rejected_flags:
                 continue
             if returned and returned != candidate:
                 raise WorkerRefusal("flag_handoff_mismatch", "submit-flag와 풀이 결과의 Flag가 일치하지 않습니다.", stage="solve")
