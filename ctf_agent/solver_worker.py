@@ -3333,6 +3333,12 @@ class CodexAppServer:
         self._turn_delegated_child_threads: set[str] = set()
         self._turn_delegated_tool_starts: set[str] = set()
         self._turn_root_dispatch_starts: set[str] = set()
+        self._turn_open_spawn_starts: set[str] = set()
+        # Codex v1 can emit child tool events before the root spawn item names
+        # the new thread. Keep only paired event IDs until that handoff lands.
+        self._turn_unattributed_child_tools: dict[
+            tuple[str, str], tuple[bool | None, frozenset[str]]
+        ] = {}
         self._delegated_progress_seen_ids: set[str] = set()
         self._first_solve_tool_at: float | None = None
         self._consecutive_exec_create_failures = 0
@@ -3365,6 +3371,77 @@ class CodexAppServer:
         self.first_model_text_reporter = None
         if reporter is not None:
             reporter()
+
+    def _buffer_unattributed_child_tool_item(
+        self, method: object, source_thread_id: object, item: object,
+    ) -> None:
+        if (
+            not self._turn_open_spawn_starts
+            or not isinstance(source_thread_id, str)
+            or source_thread_id == self.thread_id
+            or source_thread_id in self.thread_agents
+            or source_thread_id in self._turn_delegated_child_threads
+            or not isinstance(item, Mapping)
+            or item.get("type") not in {"commandExecution", "webSearch"}
+        ):
+            return
+        activity_id = _provider_activity_id("codex", source_thread_id, item.get("id"))
+        if activity_id is None or activity_id in self._delegated_progress_seen_ids:
+            return
+        key = (source_thread_id, activity_id)
+        if method == "item/started":
+            if key not in self._turn_unattributed_child_tools and (
+                len(self._turn_unattributed_child_tools)
+                + len(self._turn_delegated_tool_starts)
+                + len(self._delegated_progress_seen_ids)
+            ) < MAX_LIVE_ACTIVITY_EVENTS:
+                self._turn_unattributed_child_tools[key] = (
+                    None, frozenset(self._turn_open_spawn_starts)
+                )
+        elif method == "item/completed" and key in self._turn_unattributed_child_tools:
+            success, spawn_ids = self._turn_unattributed_child_tools[key]
+            if success is None:
+                self._turn_unattributed_child_tools[key] = (
+                    not (item.get("type") == "commandExecution" and _codex_exec_create_failed(item)),
+                    spawn_ids,
+                )
+
+    def _attribute_delegated_child_thread(
+        self, child_thread: str, *, spawn_activity_id: str | None = None,
+    ) -> None:
+        self._turn_delegated_child_threads.add(child_thread)
+        if spawn_activity_id is None:
+            return
+        for (thread, activity_id), (success, spawn_ids) in tuple(
+            self._turn_unattributed_child_tools.items()
+        ):
+            if thread != child_thread or spawn_activity_id not in spawn_ids:
+                continue
+            self._turn_unattributed_child_tools.pop((thread, activity_id))
+            if activity_id in self._delegated_progress_seen_ids:
+                continue
+            if (
+                len(self._turn_delegated_tool_starts)
+                + len(self._delegated_progress_seen_ids)
+            ) >= MAX_LIVE_ACTIVITY_EVENTS:
+                continue
+            if success is None:
+                self._turn_delegated_tool_starts.add(activity_id)
+            else:
+                self._delegated_progress_seen_ids.add(activity_id)
+                if success:
+                    self._delegated_progress_count += 1
+
+    def _close_pending_delegated_spawn(self, spawn_activity_id: str) -> None:
+        self._turn_open_spawn_starts.discard(spawn_activity_id)
+        for key, (success, spawn_ids) in tuple(self._turn_unattributed_child_tools.items()):
+            if spawn_activity_id not in spawn_ids:
+                continue
+            remaining = spawn_ids - {spawn_activity_id}
+            if remaining:
+                self._turn_unattributed_child_tools[key] = success, remaining
+            else:
+                self._turn_unattributed_child_tools.pop(key)
 
     async def _report_activity(
         self,
@@ -4748,6 +4825,8 @@ print(json.dumps(result,separators=(",",":")))
         self._turn_delegated_child_threads.clear()
         self._turn_delegated_tool_starts.clear()
         self._turn_root_dispatch_starts.clear()
+        self._turn_open_spawn_starts.clear()
+        self._turn_unattributed_child_tools.clear()
         thread_id = await self._thread(manifest)
         if cancelled.is_set():
             raise asyncio.CancelledError
@@ -5021,6 +5100,9 @@ print(json.dumps(result,separators=(",",":")))
             elif method in ("item/started", "item/completed"):
                 source_thread_id = values.get("threadId", thread_id)
                 if source_thread_id != thread_id and source_thread_id not in self.thread_agents:
+                    self._buffer_unattributed_child_tool_item(
+                        method, source_thread_id, values.get("item"),
+                    )
                     continue
                 source_agent_id = (
                     "root" if source_thread_id == thread_id else self.thread_agents[source_thread_id]
@@ -5104,6 +5186,7 @@ print(json.dumps(result,separators=(",",":")))
                     prior_children = set(self.thread_agents)
                     await self._track_codex_agent_item(item, source_thread_id, manifest)
                     receivers = item.get("receiverThreadIds") if isinstance(item, Mapping) else None
+                    collab_tool = item.get("tool") if isinstance(item, Mapping) else None
                     current_root_dispatch = (
                         source_thread_id == thread_id
                         and values.get("turnId", self.turn_id) == self.turn_id
@@ -5114,6 +5197,8 @@ print(json.dumps(result,separators=(",",":")))
                         and len(self._turn_root_dispatch_starts) < MAX_LIVE_AGENT_EVENTS
                     ):
                         self._turn_root_dispatch_starts.add(item_activity_id)
+                        if collab_tool == "spawnAgent" and not receivers:
+                            self._turn_open_spawn_starts.add(item_activity_id)
                     paired_completion = (
                         current_root_dispatch and method == "item/completed"
                         and item_activity_id in self._turn_root_dispatch_starts
@@ -5122,8 +5207,22 @@ print(json.dumps(result,separators=(",",":")))
                         self._turn_root_dispatch_starts.remove(item_activity_id)
                     if current_root_dispatch and (method == "item/started" or paired_completion):
                         for child_thread in receivers[:MAX_LIVE_AGENT_NODES] if isinstance(receivers, list) else ():
-                            if isinstance(child_thread, str) and child_thread in self.thread_agents:
-                                self._turn_delegated_child_threads.add(child_thread)
+                            if (
+                                isinstance(child_thread, str)
+                                and child_thread in self.thread_agents
+                                and (collab_tool == "spawnAgent" or child_thread in prior_children)
+                            ):
+                                self._attribute_delegated_child_thread(
+                                    child_thread,
+                                    spawn_activity_id=(
+                                        item_activity_id if paired_completion
+                                        and collab_tool == "spawnAgent"
+                                        and item_activity_id in self._turn_open_spawn_starts
+                                        else None
+                                    ),
+                                )
+                    if paired_completion and item_activity_id in self._turn_open_spawn_starts:
+                        self._close_pending_delegated_spawn(item_activity_id)
                     reported_children: set[str] = set()
                     for child_thread in receivers if isinstance(receivers, list) else ():
                         if (
@@ -5465,7 +5564,10 @@ smallest observable path to a verified flag; do not split a still-unknown
 single chain across agents. Give each child a distinct question, an expected
 artifact or test, and a stop condition. Keep one owner for each file or remote
 action, collect results before opening another branch, and stop parallel
-branches that repeat the same evidence. Continue in this same workspace and
+branches that repeat the same evidence. On a resumed solve, include relevant
+verified dead ends from notes/NEXT.md in each child task, with the control
+conditions and reason to reopen them. A different actor, session, build, or
+action order may justify a new test. Continue in this same workspace and
 submit the verified flag through submit-flag yourself.
 """
         elif getattr(configuration, "provider", None) == "claude" and getattr(configuration, "ultracode", False):

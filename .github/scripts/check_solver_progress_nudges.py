@@ -301,6 +301,7 @@ class ProgressNudgeTests(unittest.TestCase):
             child_thread = "child-thread"
             dispatch = {
                 "id": "dispatch-1", "type": "collabAgentToolCall",
+                "tool": "spawnAgent",
                 "senderThreadId": "root-thread",
                 "receiverThreadIds": [child_thread],
                 "prompt": "Independently inspect the local fixture.",
@@ -440,6 +441,7 @@ class ProgressNudgeTests(unittest.TestCase):
             )
             started = {
                 "id": "spawn-1", "type": "collabAgentToolCall",
+                "tool": "spawnAgent",
                 "senderThreadId": "root-thread", "receiverThreadIds": [],
             }
             completed = {**started, "receiverThreadIds": ["child-thread"]}
@@ -472,6 +474,123 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertEqual(asyncio.run(run("turn-1", True)), 1)
         self.assertEqual(asyncio.run(run("old-turn", True)), 0)
         self.assertEqual(asyncio.run(run("turn-1", False)), 0)
+
+    def test_v1_child_work_before_spawn_completion_counts_only_after_paired_handoff(self) -> None:
+        async def run(*, paired: bool, complete_before_handoff: bool,
+                      launcher_failed: bool = False,
+                      child_turn: str = "turn-1",
+                      known_child: bool = False,
+                      cross_tool: str | None = None,
+                      spawn_receiver: str = "child-thread",
+                      stray_after_handoff: bool = False) -> int:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+
+            async def start_thread(_manifest: object) -> str:
+                driver.thread_id = "root-thread"
+                return "root-thread"
+
+            async def request(method: str, _params: object) -> dict[str, object]:
+                self.assertEqual(method, "turn/start")
+                return {"turn": {"id": "turn-1"}}
+
+            async def progress(_code: str) -> None:
+                pass
+
+            async def report_node(**_event: object) -> None:
+                pass
+
+            driver.agent_reporter = report_node
+            if known_child:
+                driver.thread_agents["child-thread"] = worker._provider_agent_id(
+                    "codex", "child-thread"
+                )
+            driver._thread = start_thread
+            driver.request = request
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            manifest = SimpleNamespace(
+                configuration=driver.configuration, job_mode="solve",
+                subagents_enabled=True, network_enabled=True,
+            )
+            started = {
+                "id": "spawn-1", "type": "collabAgentToolCall",
+                "tool": "spawnAgent",
+                "senderThreadId": "root-thread", "receiverThreadIds": [],
+            }
+            completed = {**started, "receiverThreadIds": [spawn_receiver]}
+            wait_item = {
+                "id": "wait-1", "type": "collabAgentToolCall",
+                "tool": cross_tool, "senderThreadId": "root-thread",
+                "receiverThreadIds": ["child-thread"],
+            }
+            command = {
+                "id": "child-command", "type": "commandExecution",
+                "command": "printf fixture",
+                "aggregatedOutput": (
+                    "Failed to create unified exec process: test"
+                    if launcher_failed else "fixture"
+                ),
+                "exitCode": -1 if launcher_failed else 0,
+            }
+            events = [("item/started", "root-thread", started)] if paired else []
+            if stray_after_handoff:
+                events.append(("item/completed", "root-thread", completed))
+            events.append(("item/started", "child-thread", command))
+            if complete_before_handoff:
+                events.append(("item/completed", "child-thread", command))
+            if cross_tool:
+                events.extend((
+                    ("item/started", "root-thread", wait_item),
+                    ("item/completed", "root-thread", wait_item),
+                ))
+            if not stray_after_handoff:
+                events.append(("item/completed", "root-thread", completed))
+            if not complete_before_handoff:
+                events.append(("item/completed", "child-thread", command))
+            for method, source, item in events:
+                driver.notifications.put_nowait({
+                    "method": method,
+                    "params": {"threadId": source, "turnId": (
+                        child_turn if source == "child-thread" else "turn-1"
+                    ), "item": item},
+                })
+            driver.notifications.put_nowait({
+                "method": "turn/completed",
+                "params": {"threadId": "root-thread", "turn": {
+                    "id": "turn-1", "status": "completed",
+                }},
+            })
+            await driver._turn(manifest, "offline fixture", None, asyncio.Event(), progress)
+            self.assertEqual(driver._solve_tool_count, 0)
+            return driver._delegated_progress_count
+
+        self.assertEqual(asyncio.run(run(paired=True, complete_before_handoff=True)), 1)
+        self.assertEqual(asyncio.run(run(paired=True, complete_before_handoff=False)), 1)
+        self.assertEqual(asyncio.run(run(paired=False, complete_before_handoff=True)), 0)
+        self.assertEqual(asyncio.run(run(paired=True, complete_before_handoff=True,
+                                         launcher_failed=True)), 0)
+        # Child turns have their own IDs. A newly spawned unknown child may
+        # legitimately differ from the root turn, while a previously known
+        # child's old work must not be retrocredited to this handoff.
+        self.assertEqual(asyncio.run(run(paired=True, complete_before_handoff=True,
+                                         child_turn="child-turn")), 1)
+        self.assertEqual(asyncio.run(run(paired=True, complete_before_handoff=True,
+                                         child_turn="old-child-turn", known_child=True)), 0)
+        self.assertEqual(asyncio.run(run(paired=True, complete_before_handoff=True,
+                                         spawn_receiver="other-thread")), 0)
+        for cross_tool in ("wait", "sendInput"):
+            with self.subTest(cross_tool=cross_tool):
+                self.assertEqual(asyncio.run(run(
+                    paired=True, complete_before_handoff=True,
+                    cross_tool=cross_tool, spawn_receiver="other-thread",
+                )), 0)
+        self.assertEqual(asyncio.run(run(
+            paired=True, complete_before_handoff=True,
+            spawn_receiver="other-thread", stray_after_handoff=True,
+        )), 0)
 
     def test_current_root_subagent_started_activity_counts_child_work(self) -> None:
         async def run(activity_turn: str) -> int:
@@ -566,6 +685,7 @@ class ProgressNudgeTests(unittest.TestCase):
             )
             dispatch = {
                 "id": "spawn-1", "type": "collabAgentToolCall",
+                "tool": "spawnAgent",
                 "senderThreadId": "root-thread", "receiverThreadIds": ["child-thread"],
             }
             commands = [
