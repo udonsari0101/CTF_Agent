@@ -524,20 +524,6 @@ def _load_session_storage(path: Path) -> tuple[dict[str, dict[str, str]], str | 
     return (origins, None) if origins is not None else ({}, "corrupt_state")
 
 
-def _restore_session_storage_script(origin: str, values: dict[str, str]) -> str:
-    # Values stay inside an init script and never enter result JSON.
-    encoded_origin = json.dumps(origin, ensure_ascii=True)
-    encoded_values = json.dumps(json.dumps(values, ensure_ascii=True), ensure_ascii=True)
-    return (
-        "(() => { try {"
-        "if (window.top !== window || location.origin !== " + encoded_origin + ") return;"
-        "if (sessionStorage.length !== 0) return;"
-        "for (const [key, value] of Object.entries(JSON.parse(" + encoded_values + "))) "
-        "sessionStorage.setItem(key, value);"
-        "} catch (_) {} })();"
-    )
-
-
 def _capture_session_storage(page) -> tuple[str, dict[str, str]] | None:
     """Capture only bounded top-level storage; a browser failure is nonfatal."""
 
@@ -821,7 +807,11 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                 "skipped": skipped,
             }
 
+        synthetic_urls: set[str] = set()
+
         def add(kind: str, event: dict) -> None:
+            if kind == "network" and event.get("url") in synthetic_urls:
+                return
             _record_event(observations, kind, event)
 
         browser_env = guard.browser_environment(runtime)
@@ -892,85 +882,106 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                         })
                     return page
 
-                restore_cdp = None
-                restore_identifier = None
-                restore_state = "absent"
-                if (storage_path is not None and target_origin is not None
-                        and storage_origins.get(target_origin)):
-                    try:
-                        restore_cdp = context.new_cdp_session(active[0])
-                        restore_cdp.send("Page.enable")
-                        response = restore_cdp.send(
-                            "Page.addScriptToEvaluateOnNewDocument",
-                            {"source": _restore_session_storage_script(
-                                target_origin, storage_origins[target_origin],
-                            )},
-                        )
-                        restore_identifier = response.get("identifier")
-                        if not isinstance(restore_identifier, str) or not restore_identifier:
-                            raise ValueError("browser session restore setup failed")
-                        restore_state = "pending"
-                    except (OSError, ValueError, PlaywrightError):
-                        # Protocol errors may echo the secret-bearing source.
-                        raise ValueError("browser session restore setup failed") from None
+                restore_values = (
+                    storage_origins.get(target_origin)
+                    if storage_path is not None and target_origin is not None else None
+                )
 
-                    def remove_restore_script() -> None:
-                        nonlocal restore_identifier, restore_state, storage_unsafe
-                        if restore_state != "pending":
-                            return
-                        identifier = restore_identifier
-                        # Playwright can deliver a frame event while a CDP send
-                        # yields. Claim the removal before sending so another
-                        # callback cannot remove the same identifier twice.
-                        restore_state = "removing"
-                        try:
-                            restore_cdp.send(
-                                "Page.removeScriptToEvaluateOnNewDocument",
-                                {"identifier": identifier},
-                            )
-                        except (OSError, PlaywrightError):
-                            restore_state = "failed"
-                            storage_unsafe = True
-                        else:
-                            restore_identifier = None
-                            restore_state = "removed"
-
-                    def remove_on_first_commit(frame) -> None:
-                        if frame != active[0].main_frame:
-                            return
-                        remove_restore_script()
-
-                    active[0].on("framenavigated", remove_on_first_commit)
-                    observations["session_state"]["restored_origin"] = target_origin
-
-                def finish_initial_restore() -> None:
+                def prepare_session_storage(page) -> None:
                     nonlocal storage_unsafe
-                    if restore_state == "absent":
+                    if not restore_values:
                         return
-                    # A frame callback may be inside its synchronous CDP send
-                    # when the navigation call returns. Give it a bounded turn
-                    # to complete before any later page action.
-                    for _ in range(5):
-                        if restore_state != "removing":
-                            break
-                        try:
-                            active[0].wait_for_timeout(20)
-                        except (OSError, PlaywrightError):
-                            break
-                    if restore_state == "removed":
-                        return
-                    if restore_state in ("failed", "removing"):
+                    # Seed the target origin in this tab before visiting the
+                    # challenge. A temporary init script can replay secrets on
+                    # a fast client redirect even when removed at first commit.
+                    seed_url = target_origin + "/.ctf-browser-seed-" + secrets.token_hex(16)
+                    seed_marker = secrets.token_hex(16)
+                    synthetic_urls.add(seed_url)
+                    routed = [False]
+
+                    def seed_route(route) -> None:
+                        routed[0] = True
+                        route.fulfill(
+                            status=200, content_type="text/html",
+                            body=("<!doctype html><meta name='ctf-browser-seed' content='"
+                                  + seed_marker + "'>"),
+                            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                        )
+
+                    cleanup_failed = False
+                    setup_failed = False
+                    cdp = None
+                    network_enabled = False
+                    bypass_enabled = False
+                    route_installed = False
+                    try:
+                        cdp = context.new_cdp_session(page)
+                        cdp.send("Network.enable")
+                        network_enabled = True
+                        cdp.send("Network.setBypassServiceWorker", {"bypass": True})
+                        bypass_enabled = True
+                        page.route(seed_url, seed_route)
+                        route_installed = True
+                        response = page.goto(
+                            seed_url, wait_until="domcontentloaded", timeout=arguments.timeout,
+                        )
+                        if not routed[0] or response is None or response.status != 200:
+                            raise ValueError("seed navigation failed")
+                        restored = page.evaluate("""({values, origin, marker}) => {
+                          try {
+                            if (window.top !== window || location.origin !== origin ||
+                                document.querySelector("meta[name='ctf-browser-seed']")?.content !== marker)
+                              return 'invalid_seed';
+                            if (sessionStorage.length !== 0) return 'already_present';
+                            for (const [key, value] of Object.entries(values))
+                              sessionStorage.setItem(key, value);
+                            return 'restored';
+                          } catch (_) { return 'failed'; }
+                        }""", {"values": restore_values, "origin": target_origin,
+                                "marker": seed_marker})
+                        if restored not in ("restored", "already_present"):
+                            raise ValueError("seed storage failed")
+                        page.evaluate("location.replace('about:blank')")
+                        page.wait_for_url("about:blank", timeout=arguments.timeout)
+                    except (OSError, ValueError, PlaywrightError):
+                        setup_failed = True
+                    finally:
+                        if route_installed:
+                            try:
+                                page.unroute(seed_url, seed_route)
+                            except (OSError, PlaywrightError):
+                                cleanup_failed = True
+                        if bypass_enabled:
+                            try:
+                                cdp.send("Network.setBypassServiceWorker", {"bypass": False})
+                            except (OSError, PlaywrightError):
+                                cleanup_failed = True
+                        if network_enabled:
+                            try:
+                                cdp.send("Network.disable")
+                            except (OSError, PlaywrightError):
+                                cleanup_failed = True
+                        if cdp is not None:
+                            try:
+                                cdp.detach()
+                            except (OSError, PlaywrightError):
+                                cleanup_failed = True
+                    if setup_failed or cleanup_failed:
                         storage_unsafe = True
-                        raise ValueError("browser session restore cleanup failed")
-                    # No commit callback has removed the source yet. Remove it
-                    # before any later page action, including same-document
-                    # navigations that do not fire a frame event.
-                    remove_restore_script()
-                    if restore_state != "removed":
-                        storage_unsafe = True
-                        raise ValueError("browser session restore cleanup failed")
-                    observations["session_state"]["restored_origin"] = None
-                    observations["session_state"]["skipped"] = "commit_not_observed"
+                        raise ValueError(
+                            "browser session restore cleanup failed" if cleanup_failed
+                            else "browser session restore setup failed"
+                        ) from None
+                    if restored == "restored":
+                        observations["session_state"]["restored_origin"] = target_origin
+                    else:
+                        observations["session_state"]["skipped"] = "already_present"
+
+                def initial_goto(page, url: str):
+                    prepare_session_storage(page)
+                    return page.goto(
+                        url, wait_until="domcontentloaded", timeout=arguments.timeout,
+                    )
 
                 def attach(page) -> None:
                     page.on("console", lambda message: add("console", {
@@ -1002,9 +1013,7 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                 actions = []
                 if arguments.url:
                     try:
-                        navigation = active[0].goto(
-                            arguments.url, wait_until="domcontentloaded", timeout=arguments.timeout
-                        )
+                        navigation = initial_goto(active[0], arguments.url)
                     except PlaywrightError as error:
                         # Playwright's message can contain the unredacted input URL.
                         # Emit the observations, then return a generic CLI error.
@@ -1020,8 +1029,6 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                         partial.update(_page_catalog(context, active[0]))
                         _emit_result(partial, output)
                         raise ValueError("initial navigation failed; partial observations emitted") from None
-                    finally:
-                        finish_initial_restore()
                     actions.append({
                         "index": 0, "action": "goto", "stage": "initial_navigation",
                         "result": navigation.status if navigation is not None else None,
@@ -1033,23 +1040,24 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                             remember_page(_select_page(context, step), explicit=True)
                             value = _page_catalog(context, active[0])
                         else:
+                            page = selected_live_page(index)
                             try:
-                                page = selected_live_page(index)
-                                try:
+                                if (index == 1 and not arguments.url
+                                        and step["action"] == "goto"):
+                                    response = initial_goto(page, _required(step, "url"))
+                                    value = response.status if response is not None else None
+                                else:
                                     value = _execute(page, step, job_root, arguments.timeout)
-                                except PlaywrightError:
-                                    # A close can arrive while a passive wait is
-                                    # running. Only this action can be repeated
-                                    # safely on the fallback tab.
-                                    if step["action"] != "wait" or not page.is_closed():
-                                        raise
-                                    replacement = selected_live_page(index)
-                                    if replacement is page:
-                                        raise
-                                    value = _execute(replacement, step, job_root, arguments.timeout)
-                            finally:
-                                if index == 1 and step["action"] == "goto":
-                                    finish_initial_restore()
+                            except PlaywrightError:
+                                # A close can arrive while a passive wait is
+                                # running. Only this action can be repeated
+                                # safely on the fallback tab.
+                                if step["action"] != "wait" or not page.is_closed():
+                                    raise
+                                replacement = selected_live_page(index)
+                                if replacement is page:
+                                    raise
+                                value = _execute(replacement, step, job_root, arguments.timeout)
                         # A browser evaluation may return a value that is not
                         # directly JSON serializable. Store the normalized
                         # value so a late result write cannot lose all steps.

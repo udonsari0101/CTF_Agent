@@ -205,6 +205,44 @@ def main() -> None:
             lambda: enqueue(followup_source_job_id=first["id"], followup_prompt="Explain"),
             "followup_input_changed",
         )
+        old_url = "http://vm.example:22001/"
+        new_url = "http://vm.example:23001/"
+        with closing(connect(settings)) as db, db:
+            db.execute(
+                """UPDATE challenges SET description=?,remote=?,remote_mode='endpoint',
+                   status='pending',completion_source=NULL,flag=NULL WHERE id=?""",
+                (f"Inspect artifact. Remote: {old_url}", old_url, challenge),
+            )
+        rotating_source = enqueue()
+        with closing(connect(settings)) as db, db:
+            db.execute(
+                """UPDATE solver_jobs SET status='completed',released_ingested=1,
+                   released_at=43,private_notes='Old VM observation.' WHERE id=?""",
+                (rotating_source["id"],),
+            )
+            db.execute(
+                "UPDATE challenges SET description=?,remote=? WHERE id=?",
+                (f"Inspect artifact. Remote: {new_url}", new_url, challenge),
+            )
+        rotated_followup = enqueue(
+            followup_source_job_id=rotating_source["id"],
+            followup_prompt="Continue on the renewed VM",
+        )
+        assert rotated_followup["continuation_source_job_id"] == rotating_source["id"]
+        assert rotated_followup["continuation_mode"] == "checkpoint"
+        coordinator.cancel(rotated_followup["id"], owner)
+        with closing(connect(settings)) as db, db:
+            db.execute(
+                "UPDATE challenges SET description=? WHERE id=?",
+                (f"Different artifact. Remote: {new_url}", challenge),
+            )
+        expect_error(
+            lambda: enqueue(
+                followup_source_job_id=rotating_source["id"],
+                followup_prompt="Continue with changed material",
+            ),
+            "followup_input_changed",
+        )
     print("PASS: terminal follow-up uses source notes and preserves challenge result")
 
 

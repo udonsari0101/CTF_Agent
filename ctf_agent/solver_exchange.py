@@ -1428,7 +1428,27 @@ class SolverExchangeCoordinator:
                 challenge_base_sha256 = _challenge_base_sha256(
                     db, owner_user_id, workspace_id, challenge_id
                 )
+                followup_remote_resume = False
                 if followup_source is not None and followup_source["challenge_input_sha256"] != challenge_input_sha256:
+                    # Follow-up text is still useful when only an expiring VM
+                    # endpoint rotated. Prove the immutable material is the
+                    # same before binding the old session to the new input.
+                    followup_remote_resume = bool(
+                        followup_source["remote_mode"] == "endpoint"
+                        and challenge["remote_mode"] == "endpoint"
+                        and (
+                            followup_source["challenge_base_sha256"] == challenge_base_sha256
+                            or _remote_description_resume(
+                                db, followup_source, owner_user_id, workspace_id,
+                                challenge_id, challenge_base_sha256,
+                                allow_appended_details=False,
+                            )
+                        )
+                    )
+                if followup_source is not None and (
+                    followup_source["challenge_input_sha256"] != challenge_input_sha256
+                    and not followup_remote_resume
+                ):
                     raise ExchangeError(
                         "followup_input_changed",
                         "이 세션 이후 문제 입력이 변경됐습니다. 변경된 입력으로 새 풀이를 시작해 주세요.",
@@ -1602,6 +1622,8 @@ class SolverExchangeCoordinator:
                         category="input",
                     )
                 retry_checkpoint_json = None
+                remote_resume = False
+                description_resume = False
                 if checkpoint_row and job_mode == "solve" and followup_source is None:
                     try:
                         checkpoint = decode_checkpoint(checkpoint_row["checkpoint_json"])
@@ -1843,7 +1865,14 @@ class SolverExchangeCoordinator:
                             and source["remote_mode"] in {"unknown", "none", "endpoint"}
                             and remote_mode in {"none", "endpoint"}
                         )
-                        if saved_exact or saved_remote:
+                        saved_followup_remote = bool(
+                            source and followup_source and followup_remote_resume
+                            and source["id"] == followup_source["id"]
+                            and saved["input_sha256"] == source["challenge_input_sha256"]
+                            and source["remote_mode"] == "endpoint"
+                            and remote_mode == "endpoint"
+                        )
+                        if saved_exact or saved_remote or saved_followup_remote:
                             continuation_source_job_id = saved["source_job_id"]
                             runtime_match = _matching_provider_runtime(
                                 source, configuration.provider,
@@ -1863,7 +1892,7 @@ class SolverExchangeCoordinator:
                                 and bool(source["subagents_enabled"]) == effective_subagents_enabled
                                 and runtime_match
                             )
-                            continuation_mode = "session" if (saved_exact or saved_remote) and exact_configuration and saved["session_id"] else "workspace"
+                            continuation_mode = "session" if (saved_exact or saved_remote or saved_followup_remote) and exact_configuration and saved["session_id"] else "workspace"
                 if ultra_source_job_id is not None:
                     source = db.execute(
                         "SELECT * FROM solver_jobs WHERE id=? AND owner_user_id=? AND workspace_id=? AND challenge_id=?",
@@ -4142,13 +4171,20 @@ class SolverExchangeCoordinator:
                 (source_id, job["owner_user_id"], job["workspace_id"], job["challenge_id"]),
             ).fetchone()
             description_resume = bool(
-                source and checkpoint and checkpoint.reason in {
+                source and checkpoint and (
+                    checkpoint.reason in {
                     "needs_remote", "cancelled", "timeout", "provider_failure", "turn_limit",
-                }
+                    }
+                    or (checkpoint.reason == "completed" and job.get("followup_source_job_id") == source_id)
+                )
                 and source["challenge_base_sha256"] != job["challenge_base_sha256"]
                 and _remote_description_resume(
                     db, source, job["owner_user_id"], job["workspace_id"],
                     job["challenge_id"], job["challenge_base_sha256"],
+                    allow_appended_details=not (
+                        checkpoint.reason == "completed"
+                        and job.get("followup_source_job_id") == source_id
+                    ),
                 )
             )
         if not saved or not source or source["challenge_input_sha256"] != saved["input_sha256"]:
@@ -4161,9 +4197,12 @@ class SolverExchangeCoordinator:
                 and job["remote_mode"] in {"none", "endpoint"}
             )
             endpoint_rotation = bool(
-                checkpoint and checkpoint.reason in {
-                    "cancelled", "timeout", "provider_failure", "turn_limit",
-                }
+                checkpoint and (
+                    checkpoint.reason in {
+                        "cancelled", "timeout", "provider_failure", "turn_limit",
+                    }
+                    or (checkpoint.reason == "completed" and job.get("followup_source_job_id") == source_id)
+                )
                 and source["remote_mode"] == "endpoint"
                 and job["remote_mode"] == "endpoint"
             )
@@ -6769,6 +6808,8 @@ def _remote_description_resume(
     workspace_id: str,
     challenge_id: str,
     current_base_sha256: str,
+    *,
+    allow_appended_details: bool = True,
 ) -> bool:
     """Prove that only connection details in the brief changed since source."""
 
@@ -6792,7 +6833,9 @@ def _remote_description_resume(
         secrets.compare_digest(hashlib.sha256(_json_bytes(old_base_payload)).hexdigest(), old_base)
         and (
             _only_remote_endpoint_changed(old_description, current_description, payload["remote"])
-            or _additional_remote_details_appended(old_description, current_description)
+            or (allow_appended_details and _additional_remote_details_appended(
+                old_description, current_description,
+            ))
         )
     )
 

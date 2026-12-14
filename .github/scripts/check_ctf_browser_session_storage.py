@@ -270,6 +270,39 @@ class BrowserSessionStorageTests(unittest.TestCase):
                                                      "sessionStorage.getItem('tok') === null"}])
         self.assertIn("/show?had=true", Handler.seen)
         self.assertIs(result["actions"][-1]["result"], True)
+        self.assertFalse(any(".ctf-browser-seed-" in event.get("url", "")
+                             for event in result["network"]))
+
+    def test_client_redirect_during_initial_goto_step_does_not_replay(self) -> None:
+        self.run_browser("step-redirect", self.a + "/set", keep=True)
+        result = self.run_browser("step-redirect", "", keep=True, steps=[
+            {"action": "goto", "url": self.a + "/logout-redirect"},
+            {"action": "evaluate", "expression": "sessionStorage.getItem('tok') === null"},
+        ])
+        self.assertIn("/show?had=true", Handler.seen)
+        self.assertIs(result["actions"][-1]["result"], True)
+
+    def test_existing_origin_storage_skips_snapshot_without_aborting(self) -> None:
+        self.run_browser("already-present", self.a + "/set", keep=True)
+        original_evaluate = Page.evaluate
+        inserted = False
+
+        def add_existing(page, expression, arg=None):
+            nonlocal inserted
+            if "sessionStorage.setItem" in expression and not inserted:
+                inserted = True
+                original_evaluate(page, "sessionStorage.setItem('existing', 'value')")
+            return original_evaluate(page, expression, arg)
+
+        with patch.object(Page, "evaluate", add_existing):
+            result = self.run_browser("already-present", self.a + "/show", keep=True,
+                                      steps=[{"action": "evaluate", "expression":
+                                              "sessionStorage.getItem('existing') === 'value' && "
+                                              "sessionStorage.getItem('tok') === null"}])
+        self.assertTrue(inserted)
+        self.assertIs(result["actions"][-1]["result"], True)
+        self.assertIsNone(result["session_state"]["restored_origin"])
+        self.assertEqual(result["session_state"]["skipped"], "already_present")
 
     def test_uncapturable_final_state_does_not_retain_old_snapshot(self) -> None:
         self.run_browser("oversize", self.a + "/set", keep=True)
@@ -335,9 +368,9 @@ class BrowserSessionStorageTests(unittest.TestCase):
         self.run_browser("cleanup-error", self.a + "/set", keep=True)
         original_send = CDPSession.send
 
-        def fail_remove(session, method, params=None):
-            if method == "Page.removeScriptToEvaluateOnNewDocument":
-                raise PlaywrightError("script contains STORAGE_SECRET_1213")
+        def fail_cleanup(session, method, params=None):
+            if method == "Network.setBypassServiceWorker" and params == {"bypass": False}:
+                raise PlaywrightError("cleanup contains STORAGE_SECRET_1213")
             return original_send(session, method, params)
 
         output, error = StringIO(), StringIO()
@@ -345,7 +378,7 @@ class BrowserSessionStorageTests(unittest.TestCase):
         try:
             os.chdir(self.workdir)
             with patch.object(browser, "_load_browser_guard", return_value=self.guard), \
-                    patch.object(CDPSession, "send", fail_remove), \
+                    patch.object(CDPSession, "send", fail_cleanup), \
                     redirect_stdout(output), redirect_stderr(error):
                 status = browser.main(["--session", "cleanup-error",
                                        "--keep-session-storage", self.a + "/show"])
@@ -355,50 +388,23 @@ class BrowserSessionStorageTests(unittest.TestCase):
         self.assertIn("browser session restore cleanup failed", error.getvalue())
         self.assertNotIn("STORAGE_SECRET_1213", error.getvalue())
         self.assertEqual(output.getvalue(), "")
-
-    def test_reentrant_frame_event_cannot_remove_script_twice(self) -> None:
-        self.run_browser("reentrant", self.a + "/set", keep=True)
-        original_on = Page.on
-        original_send = CDPSession.send
-        callback: dict[str, object] = {}
-        injected = False
-
-        def record_listener(page, event, handler):
-            if event == "framenavigated":
-                callback.update(page=page, handler=handler)
-            return original_on(page, event, handler)
-
-        def reenter_send(session, method, params=None):
-            nonlocal injected
-            if (method == "Page.removeScriptToEvaluateOnNewDocument"
-                    and not injected and callback):
-                injected = True
-                callback["handler"](callback["page"].main_frame)
-            return original_send(session, method, params)
-
-        with patch.object(Page, "on", record_listener), \
-                patch.object(CDPSession, "send", reenter_send):
-            result = self.run_browser("reentrant", self.a + "/show", keep=True,
-                                      steps=[{"action": "evaluate", "expression":
-                                              "sessionStorage.getItem('tok') === 'STORAGE_SECRET_1213'"}])
-        self.assertTrue(injected)
-        self.assertIs(result["actions"][-1]["result"], True)
+        self.assertNotIn("/show", Handler.seen)
 
     def test_restore_error_does_not_print_browser_exception_or_value(self) -> None:
         self.run_browser("restore-error", self.a + "/set", keep=True)
-        original_send = CDPSession.send
+        original_evaluate = Page.evaluate
 
-        def fail_script(session, method, params=None):
-            if method == "Page.addScriptToEvaluateOnNewDocument":
-                raise PlaywrightError("script contains STORAGE_SECRET_1213")
-            return original_send(session, method, params)
+        def fail_seed(page, expression, arg=None):
+            if "sessionStorage.setItem" in expression:
+                raise PlaywrightError("seed contains STORAGE_SECRET_1213")
+            return original_evaluate(page, expression, arg)
 
         output, error = StringIO(), StringIO()
         prior = Path.cwd()
         try:
             os.chdir(self.workdir)
             with patch.object(browser, "_load_browser_guard", return_value=self.guard), \
-                    patch.object(CDPSession, "send", fail_script), \
+                    patch.object(Page, "evaluate", fail_seed), \
                     redirect_stdout(output), redirect_stderr(error):
                 status = browser.main(["--session", "restore-error",
                                        "--keep-session-storage", self.a + "/show"])
@@ -408,6 +414,7 @@ class BrowserSessionStorageTests(unittest.TestCase):
         self.assertIn("browser session restore setup failed", error.getvalue())
         self.assertNotIn("STORAGE_SECRET_1213", error.getvalue())
         self.assertEqual(output.getvalue(), "")
+        self.assertNotIn("/show", Handler.seen)
 
 
 if __name__ == "__main__":

@@ -669,11 +669,93 @@ class ContinuationContractTests(unittest.TestCase):
                 self.assertIsNotNone(continuation)
                 self.assertEqual(continuation[3], "session")
                 self.assertEqual(continuation[1]["input_sha256"], "c" * 64)
+        # A follow-up has a completed checkpoint even when its source was an
+        # unfinished solve. Its explicit source binding may still resume the
+        # same native session after an endpoint-only rotation.
+        job["followup_source_job_id"] = source_id
+        job["retry_checkpoint_json"] = encode_checkpoint(RetryCheckpoint(
+            revision=1, rejected_flags=(), private_notes="", prior_writeup="",
+            reason="completed",
+        ))
+        continuation = SolverExchangeCoordinator._continuation_for_stage(coordinator, job)
+        self.assertIsNotNone(continuation)
+        self.assertEqual(continuation[3], "session")
+        self.assertEqual(continuation[1]["input_sha256"], "c" * 64)
+        del job["followup_source_job_id"]
+        self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
+        job["retry_checkpoint_json"] = encode_checkpoint(RetryCheckpoint(
+            revision=1, rejected_flags=(), private_notes="", prior_writeup="",
+            reason="cancelled",
+        ))
         job["challenge_base_sha256"] = "e" * 64
         self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
         job["challenge_base_sha256"] = "b" * 64
         job["remote_mode"] = "none"
         self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
+
+    def test_followup_description_port_rotation_restores_real_bundle(self) -> None:
+        meta = self._capture("codex")
+        source_id = "e" * 32
+        store = self.root / "continuations"
+        store.mkdir()
+        shutil.copytree(self.active / "continuation", store / source_id)
+        old_description = "Find the flag at http://vm.example:1001/"
+        new_description = "Find the flag at http://vm.example:2002/"
+        current = {
+            "name": "DreamFlow", "category": "web", "description": new_description,
+            "flag_format": "CTF{...}", "attachments": [],
+            "remote": "http://vm.example:2002/", "remote_mode": "endpoint",
+        }
+        current_base = {k: v for k, v in current.items() if k not in {"remote", "remote_mode"}}
+        source_base = {**current_base, "description": old_description}
+        old_base_sha = hashlib.sha256(_json_bytes(source_base)).hexdigest()
+        new_base_sha = hashlib.sha256(_json_bytes(current_base)).hexdigest()
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE solver_continuations(
+              source_job_id TEXT, owner_user_id TEXT, workspace_id TEXT,
+              challenge_id TEXT, input_sha256 TEXT, archive_sha256 TEXT,
+              archive_size INTEGER, session_id TEXT);
+            CREATE TABLE solver_jobs(
+              id TEXT, owner_user_id TEXT, workspace_id TEXT, challenge_id TEXT,
+              released_ingested INTEGER, challenge_input_sha256 TEXT,
+              challenge_base_sha256 TEXT, remote_mode TEXT, provider TEXT,
+              challenge_description TEXT);
+        """)
+        db.execute("INSERT INTO solver_jobs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (source_id, "owner", "workspace", "challenge", 1,
+                    INPUT_SHA256, old_base_sha, "endpoint", "codex", old_description))
+        db.execute("INSERT INTO solver_continuations VALUES(?,?,?,?,?,?,?,?)",
+                   (source_id, "owner", "workspace", "challenge", INPUT_SHA256,
+                    meta["archive_sha256"], meta["archive_size"], SESSION_ID))
+        coordinator = SimpleNamespace(_connect=lambda: db, continuations_dir=store)
+        job = {
+            "continuation_source_job_id": source_id, "followup_source_job_id": source_id,
+            "job_mode": "solve", "owner_user_id": "owner", "workspace_id": "workspace",
+            "challenge_id": "challenge", "challenge_base_sha256": new_base_sha,
+            "challenge_input_sha256": "c" * 64, "remote_mode": "endpoint",
+            "continuation_mode": "session",
+            "retry_checkpoint_json": encode_checkpoint(RetryCheckpoint(
+                revision=1, rejected_flags=(), private_notes="", prior_writeup="",
+                reason="completed",
+            )),
+        }
+        with patch("ctf_agent.solver_exchange._challenge_input_payload", return_value=current):
+            continuation = SolverExchangeCoordinator._continuation_for_stage(coordinator, job)
+        self.assertIsNotNone(continuation)
+        self.assertEqual(continuation[3], "session")
+        self.assertEqual(continuation[1]["input_sha256"], "c" * 64)
+
+        # A new endpoint in a suffix cannot carry unrelated changed material.
+        current["description"] = (
+            old_description + "\nDifferent artifact. Connect http://vm.example:2002/"
+        )
+        current_base["description"] = current["description"]
+        job["challenge_base_sha256"] = hashlib.sha256(_json_bytes(current_base)).hexdigest()
+        with patch("ctf_agent.solver_exchange._challenge_input_payload", return_value=current):
+            self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
 
     def test_cross_provider_handoff_carries_work_but_not_session_history(self) -> None:
         meta = self._capture("codex")
