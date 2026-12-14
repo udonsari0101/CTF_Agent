@@ -3327,6 +3327,12 @@ class CodexAppServer:
         self._last_turn_max_requested = False
         self._discovery_command_execution_seen = False
         self._solve_tool_count = 0
+        # Child work may earn a bounded progress turn, but it must not satisfy
+        # root-only gates such as MAX_REQUIRED or remote-input review.
+        self._delegated_progress_count = 0
+        self._turn_delegated_child_threads: set[str] = set()
+        self._turn_delegated_tool_starts: set[str] = set()
+        self._delegated_progress_seen_ids: set[str] = set()
         self._first_solve_tool_at: float | None = None
         self._consecutive_exec_create_failures = 0
         self._exec_create_failure_keys: set[tuple[object, object]] = set()
@@ -4738,6 +4744,8 @@ print(json.dumps(result,separators=(",",":")))
         self._deferred_guidance_ids.clear()
         self._route_hint_steer_attempted = False
         self._route_hint_ready.clear()
+        self._turn_delegated_child_threads.clear()
+        self._turn_delegated_tool_starts.clear()
         thread_id = await self._thread(manifest)
         if cancelled.is_set():
             raise asyncio.CancelledError
@@ -5061,6 +5069,23 @@ print(json.dumps(result,separators=(",",":")))
                     item.get("id") if isinstance(item, Mapping) else None,
                 )
                 if (
+                    source_thread_id in self._turn_delegated_child_threads
+                    and item_type in {"commandExecution", "webSearch"}
+                    and item_activity_id is not None
+                ):
+                    if (
+                        method == "item/started"
+                        and item_activity_id not in self._delegated_progress_seen_ids
+                        and len(self._turn_delegated_tool_starts) < MAX_LIVE_ACTIVITY_EVENTS
+                        and len(self._delegated_progress_seen_ids) < MAX_LIVE_ACTIVITY_EVENTS
+                    ):
+                        self._turn_delegated_tool_starts.add(item_activity_id)
+                    elif method == "item/completed" and item_activity_id in self._turn_delegated_tool_starts:
+                        self._turn_delegated_tool_starts.remove(item_activity_id)
+                        self._delegated_progress_seen_ids.add(item_activity_id)
+                        if not exec_create_failure:
+                            self._delegated_progress_count += 1
+                if (
                     method == "item/completed" and source_agent_id == "root"
                     and item_type in {"commandExecution", "webSearch"}
                     and not exec_create_failure
@@ -5075,6 +5100,14 @@ print(json.dumps(result,separators=(",",":")))
                     prior_children = set(self.thread_agents)
                     await self._track_codex_agent_item(item, source_thread_id, manifest)
                     receivers = item.get("receiverThreadIds") if isinstance(item, Mapping) else None
+                    if (
+                        method == "item/started"
+                        and source_thread_id == thread_id
+                        and values.get("turnId", self.turn_id) == self.turn_id
+                    ):
+                        for child_thread in receivers[:MAX_LIVE_AGENT_NODES] if isinstance(receivers, list) else ():
+                            if isinstance(child_thread, str) and child_thread in self.thread_agents:
+                                self._turn_delegated_child_threads.add(child_thread)
                     reported_children: set[str] = set()
                     for child_thread in receivers if isinstance(receivers, list) else ():
                         if (
@@ -5313,6 +5346,8 @@ print(json.dumps(result,separators=(",",":")))
         self._last_turn_soft_outcome = None
         self._discovery_command_execution_seen = False
         self._solve_tool_count = 0
+        self._delegated_progress_count = 0
+        self._delegated_progress_seen_ids = set()
         self._first_solve_tool_at = None
         self._consecutive_exec_create_failures = 0
         self._exec_create_failure_keys = set()
@@ -5511,6 +5546,7 @@ is a fresh isolated job; do not repeat completed work.
             attempt += 1
             await progress("analyzing")
             prior_tool_count = self._solve_tool_count
+            prior_delegated_progress_count = self._delegated_progress_count
             prior_written_notes = _solver_notes(challenge)
             prior_private_notes = private_notes
             prompt = (recovery_prompt or (
@@ -5759,7 +5795,10 @@ is a fresh isolated job; do not repeat completed work.
                     MAX_SOLVE_NUDGES > 0
                     and current_attempt == last_allowed_attempt
                     and progress_nudges < MAX_PROGRESS_NUDGES
-                    and self._solve_tool_count > prior_tool_count
+                    and (
+                        self._solve_tool_count > prior_tool_count
+                        or self._delegated_progress_count > prior_delegated_progress_count
+                    )
                     and (
                         written_notes != prior_written_notes
                         or private_notes != prior_private_notes
@@ -5774,7 +5813,10 @@ is a fresh isolated job; do not repeat completed work.
                     and self._last_turn_soft_outcome == "progress_only"
                     and (
                         not self._discovery_command_execution_seen
-                        or self._solve_tool_count == prior_tool_count
+                        or (
+                            self._solve_tool_count == prior_tool_count
+                            and self._delegated_progress_count == prior_delegated_progress_count
+                        )
                     )
                 ):
                     # Earlier tool work cannot make a tool-free last turn into

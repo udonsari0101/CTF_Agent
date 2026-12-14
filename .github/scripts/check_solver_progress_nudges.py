@@ -318,11 +318,20 @@ class ProgressNudgeTests(unittest.TestCase):
                 "command": "printf fixture", "aggregatedOutput": "fixture",
                 "exitCode": 0,
             }
+            orphan = {
+                "id": "orphan-command", "type": "commandExecution",
+                "command": "printf orphan", "aggregatedOutput": "orphan",
+                "exitCode": 0,
+            }
             for method, source, item in (
                 ("item/started", "root-thread", dispatch),
                 ("item/completed", "root-thread", dispatch),
                 ("item/started", "root-thread", child_started),
                 ("item/completed", "root-thread", child_started),
+                ("item/completed", child_thread, orphan),
+                ("item/started", child_thread, command),
+                ("item/completed", child_thread, command),
+                ("item/completed", child_thread, command),
                 ("item/started", child_thread, command),
                 ("item/completed", child_thread, command),
                 ("item/started", "root-thread", child_completed),
@@ -349,8 +358,50 @@ class ProgressNudgeTests(unittest.TestCase):
             self.assertEqual(driver.agent_nodes[child_id]["status"], "completed")
             child_shell = [event for event in activities
                            if event.get("agent_id") == child_id and event.get("tool") == "shell"]
-            self.assertEqual([event["phase"] for event in child_shell], ["started", "completed"])
+            self.assertEqual(
+                [event["phase"] for event in child_shell],
+                ["completed", "started", "completed", "completed", "started", "completed"],
+            )
             self.assertEqual(child_shell[-1]["output"], "fixture")
+            self.assertEqual(getattr(driver, "_delegated_progress_count", 0), 1)
+            self.assertEqual(driver._solve_tool_count, 0)  # root-only evidence gates stay unchanged
+
+            # A child remains known to the thread after the turn. Its later
+            # activity cannot extend a new turn without a fresh root handoff.
+            for method in ("item/started", "item/completed"):
+                driver.notifications.put_nowait({
+                    "method": method,
+                    "params": {"threadId": child_thread, "item": {
+                        "id": "late-command", "type": "commandExecution",
+                        "command": "printf late", "aggregatedOutput": "late", "exitCode": 0,
+                    }},
+                })
+            driver.notifications.put_nowait({
+                "method": "turn/completed",
+                "params": {"threadId": "root-thread", "turn": {
+                    "id": "turn-1", "status": "completed",
+                }},
+            })
+            await driver._turn(manifest, "next offline turn", None, asyncio.Event(), progress)
+            self.assertEqual(getattr(driver, "_delegated_progress_count", 0), 1)
+
+            # A fresh handoff in a later turn cannot count a replayed item ID.
+            for method, source, item in (
+                ("item/started", "root-thread", dispatch),
+                ("item/started", child_thread, command),
+                ("item/completed", child_thread, command),
+            ):
+                driver.notifications.put_nowait({
+                    "method": method, "params": {"threadId": source, "item": item},
+                })
+            driver.notifications.put_nowait({
+                "method": "turn/completed",
+                "params": {"threadId": "root-thread", "turn": {
+                    "id": "turn-1", "status": "completed",
+                }},
+            })
+            await driver._turn(manifest, "third offline turn", None, asyncio.Event(), progress)
+            self.assertEqual(getattr(driver, "_delegated_progress_count", 0), 1)
 
         for effort in ("medium", "xhigh"):
             with self.subTest(effort=effort):
@@ -540,6 +591,49 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(result["flag"], "CTF{verified}")
         self.assertEqual(calls, 3)
+
+    def test_delegated_child_tool_and_notes_allow_one_bounded_extra_turn(self) -> None:
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                # The app-server event path is tested above. Exercise the
+                # discovery policy with its separate, delegated progress count.
+                self.driver._delegated_progress_count = getattr(
+                    self.driver, "_delegated_progress_count", 0,
+                ) + 1
+                self.driver._discovery_command_execution_seen = True
+                (self.challenge / "notes" / "ANALYSIS.md").write_text(
+                    f"Delegated verification {calls} returned a new observation.",
+                    encoding="utf-8",
+                )
+            return {}
+
+        result, error = self._run(turn, nudges=1, extra=1)
+        self.assertIsNone(result)
+        self.assertEqual(error, "flag_not_submitted")
+        self.assertEqual(calls, 3)  # one ordinary nudge + one earned extension
+
+    def test_delegated_progress_only_is_not_classified_premature(self) -> None:
+        calls = 0
+
+        async def turn(_manifest, _prompt, _schema, _cancelled, _progress):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.driver._delegated_progress_count = getattr(
+                    self.driver, "_delegated_progress_count", 0,
+                ) + 1
+                self.driver._discovery_command_execution_seen = True
+                self.driver._last_turn_soft_outcome = "progress_only"
+            return {}
+
+        result, error = self._run(turn, nudges=1, extra=0)
+        self.assertIsNone(result)
+        self.assertEqual(error, "flag_not_submitted")
+        self.assertEqual(calls, 2)
 
     def test_no_extra_turn_for_model_only_or_unrecorded_tool_work(self) -> None:
         for activity in ("none", "notes_only", "tool_only"):
