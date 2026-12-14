@@ -4602,23 +4602,30 @@ print(json.dumps(result,separators=(",",":")))
                         **self._sandbox_parameters("thread/resume", self.challenge,
                             network_access=getattr(manifest, "network_enabled", True))}
                 )
-                thread = restored.get("thread")
-                if (
-                    not isinstance(thread, dict)
-                    or thread.get("id") != original_id
-                    or thread.get("ephemeral") is True
+            except AppServerFailure as exc:
+                # Only the exact missing-rollout response proves that this
+                # saved thread cannot resume. Preserve its ID on other errors.
+                if not (
+                    isinstance(exc.payload, Mapping)
+                    and type(exc.payload.get("code")) is int
+                    and exc.payload.get("code") == -32600
+                    and exc.payload.get("message") == f"no rollout found for thread id {original_id}"
                 ):
+                    raise
+            else:
+                thread = restored.get("thread")
+                if not isinstance(thread, dict) or not isinstance(thread.get("id"), str):
                     raise AppServerFailure({"code": "invalid_response"})
-                self.thread_id = original_id
-                if self.continuation_event:
-                    self.continuation_event("session_resumed")
-                return original_id
-            except (AppServerFailure, WorkerRefusal):
-                # A corrupt or incompatible local provider history must not
-                # discard the restored files and bounded checkpoint.
-                self.resume_thread_id = None
-                if self.continuation_event:
-                    self.continuation_event("workspace_restored")
+                if thread.get("id") == original_id and thread.get("ephemeral") is not True:
+                    self.thread_id = original_id
+                    if self.continuation_event:
+                        self.continuation_event("session_resumed")
+                    return original_id
+                # A different thread or an ephemeral one cannot represent the
+                # saved local history. Continue with its restored workspace.
+            self.resume_thread_id = None
+            if self.continuation_event:
+                self.continuation_event("workspace_restored")
         # Do not send ``environments: []``.  In app-server v2 an explicit
         # empty list disables environment access and therefore removes the
         # built-in shell tools.  Omission selects the cwd-bound local
@@ -8104,6 +8111,14 @@ def _post_login_canary_profile(driver: CodexDriverProtocol) -> str:
     )
 
 
+def _snapshot_session_id(driver: object) -> str | None:
+    if isinstance(driver, ClaudePrintDriver):
+        return driver.session_id
+    if isinstance(driver, CodexAppServer):
+        return driver.thread_id or driver.resume_thread_id
+    return None
+
+
 class SolverWorker:
     def __init__(
         self,
@@ -9498,13 +9513,7 @@ class SolverWorker:
                             and job_root is not None
                             and driver is not None
                         ):
-                            session_id = (
-                                driver.session_id
-                                if isinstance(driver, ClaudePrintDriver)
-                                else driver.thread_id
-                                if isinstance(driver, CodexAppServer)
-                                else None
-                            )
+                            session_id = _snapshot_session_id(driver)
                             await asyncio.to_thread(
                                 capture_snapshot,
                                 active,

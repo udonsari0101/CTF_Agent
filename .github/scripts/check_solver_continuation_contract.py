@@ -54,6 +54,7 @@ from ctf_agent.solver_worker import (  # noqa: E402
     ClaudePrintDriver,
     CodexAppServer,
     _bounded_soft_turn_outcome,
+    _snapshot_session_id,
 )
 
 INPUT_SHA256 = "a" * 64
@@ -775,7 +776,10 @@ class ContinuationContractTests(unittest.TestCase):
         async def request(method, params):
             seen.append(method)
             if method == "thread/resume":
-                raise AppServerFailure({"code": "provider_session_not_found"})
+                raise AppServerFailure({
+                    "code": -32600,
+                    "message": f"no rollout found for thread id {SESSION_ID}",
+                })
             return {"thread": {"id": "new-thread"}, "model": "gpt-6-sol"}
 
         driver.request = request
@@ -787,6 +791,73 @@ class ContinuationContractTests(unittest.TestCase):
         self.assertEqual(seen, ["thread/resume", "thread/start"])
         self.assertEqual(events, ["workspace_restored"])
         self.assertIsNone(driver.resume_thread_id)
+
+    def test_codex_other_invalid_request_preserves_session(self) -> None:
+        for message in (
+            "invalid config",
+            "no rollout found for thread id 00000000-0000-0000-0000-000000000000",
+        ):
+            with self.subTest(message=message):
+                driver = object.__new__(CodexAppServer)
+                driver.thread_id = None
+                driver.resume_thread_id = SESSION_ID
+                driver.challenge = self.workdir
+                events = []
+                driver.continuation_event = events.append
+                driver._sandbox_parameters = lambda *args, **kwargs: {"sandbox": "workspace-write"}
+                seen = []
+
+                async def request(method, params):
+                    seen.append(method)
+                    raise AppServerFailure({"code": -32600, "message": message})
+
+                driver.request = request
+                manifest = SimpleNamespace(
+                    configuration=ModelConfiguration("codex", "gpt-6-sol", "high"),
+                    network_enabled=True,
+                )
+                with self.assertRaises(AppServerFailure) as raised:
+                    asyncio.run(driver._thread(manifest))
+                self.assertEqual(raised.exception.payload["message"], message)
+                self.assertEqual(seen, ["thread/resume"])
+                self.assertEqual(events, [])
+                self.assertEqual(driver.resume_thread_id, SESSION_ID)
+
+    def test_codex_transient_resume_failure_preserves_session(self) -> None:
+        driver = object.__new__(CodexAppServer)
+        driver.thread_id = None
+        driver.resume_thread_id = SESSION_ID
+        driver.challenge = self.workdir
+        events = []
+        driver.continuation_event = events.append
+        driver._sandbox_parameters = lambda *args, **kwargs: {"sandbox": "workspace-write"}
+        seen = []
+
+        async def request(method, params):
+            seen.append(method)
+            raise AppServerFailure({"code": "provider_unavailable", "retryable": True})
+
+        driver.request = request
+        manifest = SimpleNamespace(
+            configuration=ModelConfiguration("codex", "gpt-6-sol", "high"),
+            network_enabled=True,
+        )
+        with self.assertRaises(AppServerFailure) as raised:
+            asyncio.run(driver._thread(manifest))
+        self.assertEqual(raised.exception.payload["code"], "provider_unavailable")
+        self.assertEqual(seen, ["thread/resume"])
+        self.assertEqual(events, [])
+        self.assertEqual(driver.resume_thread_id, SESSION_ID)
+        self.assertEqual(_snapshot_session_id(driver), SESSION_ID)
+        history = self.old / "home" / "sessions" / "2026" / "11" / "04" / f"rollout-{SESSION_ID}.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text('{"type":"message"}\n', encoding="utf-8")
+        self.assertTrue(capture_snapshot(
+            self.active, self.old, "codex", _snapshot_session_id(driver),
+            INPUT_SHA256, self.baseline,
+        ))
+        meta = json.loads((self.active / "continuation" / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["session_id"], SESSION_ID)
 
     def test_claude_resume_rejection_retries_once_as_fresh_session(self) -> None:
         driver = ClaudePrintDriver(

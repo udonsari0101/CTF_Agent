@@ -245,6 +245,36 @@ def _required(step: dict, key: str) -> str:
     return value
 
 
+def _evaluate_with_timeout(page, expression: str, timeout: int) -> object:
+    # Playwright's evaluate has no timeout and awaits returned Promises. Keep
+    # its string evaluation semantics, including calling a function result,
+    # while bounding an asynchronous expression that never settles.
+    marker = "ctf-browser-evaluate-timeout-" + secrets.token_hex(16)
+    try:
+        return page.evaluate(r"""({ expression, timeout, marker }) => {
+            let timer;
+            const deadline = new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(marker)), timeout);
+            });
+            let result;
+            try {
+                let source = expression.trim();
+                if (/^(async)?\s*function(\s|\()/.test(source))
+                    source = '(' + source + ')';
+                result = globalThis.eval(source);
+                if (typeof result === 'function') result = result();
+            } catch (error) {
+                clearTimeout(timer);
+                throw error;
+            }
+            return Promise.race([result, deadline]).finally(() => clearTimeout(timer));
+        }""", {"expression": expression, "timeout": timeout, "marker": marker})
+    except PlaywrightError as error:
+        if marker in str(error):
+            raise PlaywrightTimeoutError("browser evaluate timed out") from None
+        raise
+
+
 def _execute(page, step: dict, job_root: Path, timeout: int) -> object:
     action = step["action"]
     if action == "goto":
@@ -288,7 +318,7 @@ def _execute(page, step: dict, job_root: Path, timeout: int) -> object:
             raise ValueError(f"wait requires milliseconds (or ms) from 0-{MAX_WAIT_MS}")
         page.wait_for_timeout(milliseconds)
     elif action == "evaluate":
-        return page.evaluate(_required(step, "expression"))
+        return _evaluate_with_timeout(page, _required(step, "expression"), timeout)
     elif action == "screenshot":
         path = _job_path(_required(step, "path"), job_root)
         page.screenshot(path=str(path), full_page=True, timeout=timeout)

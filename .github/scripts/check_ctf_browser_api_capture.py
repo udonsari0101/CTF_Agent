@@ -88,7 +88,7 @@ class ApiCaptureTests(unittest.TestCase):
                 def locator(self, _selector: str) -> object:
                     return SimpleNamespace(inner_text=lambda **_kwargs: "visible page")
 
-                def evaluate(self, _expression: str) -> object:
+                def evaluate(self, _expression: str, _arg: object = None) -> object:
                     return datetime(2026, 12, 13, tzinfo=timezone.utc)
 
                 def title(self) -> str:

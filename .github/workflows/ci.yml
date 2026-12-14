@@ -381,6 +381,8 @@ jobs:
         run: python .github/scripts/check_ctf_browser_api_capture.py
       - name: Check browser popup page recovery
         run: python .github/scripts/check_ctf_browser_popup.py
+      - name: Check bounded browser evaluation
+        run: python .github/scripts/check_ctf_browser_evaluate_timeout.py
       - name: Check opt-in browser sessionStorage persistence
         run: python .github/scripts/check_ctf_browser_session_storage.py
       - name: Check scripts and local stack
