@@ -14,6 +14,7 @@ Submit with `submit-flag "CTF{...}"` — a **candidate** a human verifies (no au
 
 - **Belief is not proof.** You've succeeded only when you *observe* the effect: the crash at the predicted address, the leak reading what you claimed, or the real flag in a fresh run's output.
 - A genuine Flag can come from a supplied artifact, a local checker, or a remote service. Determine its provenance from the brief and observed behavior. A local build may contain a placeholder: never submit a value merely because it looks like a Flag, nor an example like `flag{...}`/`CTF{placeholder}`. **If the brief marks the remote as "none"**, begin with the supplied files and logic. If observed file or runtime behavior proves a missing external service or input is indispensable to obtain the genuine Flag, record the evidence and request that exact input once; do not assume the brief is infallible or invent an endpoint.
+- **Live Flag handoff:** If your fresh action against the intended live target yields a Flag-format candidate through a verified path to the secret (not an echoed input, example, or known decoy), record the request/response provenance and call `submit-flag` immediately. Replay, a polished solver, and the write-up can follow. If that path is uncertain, verify it first.
 - **Candidate + POISON.** Keep a second hypothesis ready before submitting. A rejected flag is POISON — record it in `notes/NEXT.md`, never resubmit.
 - Don't stop until the flag is accepted; don't spray guesses.
 
@@ -52,6 +53,7 @@ Run this loop, **branching selectively** — take the steps the challenge needs,
 **Meta-cognition — interleave this throughout (it's how a CTF player actually thinks):**
 - Question your assumptions: something you dismissed as "this surely won't work" — *test it*; something you assumed "will obviously work" — *verify it actually does*.
 - **Re-scan the primitives you already hold** for one you overlooked, then **re-chain** them a different way into an exploit. Often the missing step is combining two primitives you already have, not finding a new bug.
+- When you gain a new request channel or vantage (backend fetch, proxy, browser), retest the nearest source-derived guards through that channel before hunting another primitive. Label each negative result with its channel; denial at a public edge does not disprove a backend-reachable route.
 - After two inconclusive expensive experiments or roughly 8–10 minutes without a new verified observation, pause briefly and compare the shortest remaining paths to the flag. Record the current result, one falsifying test for each leading hypothesis, and the next chosen experiment in `notes/NEXT.md`. Stop duplicate branches and switch tactics if the current path is no longer the cheapest. Continue a path that is producing new evidence; this is a review point, not a hard solve timeout.
 
 ---
