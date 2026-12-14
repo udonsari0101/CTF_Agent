@@ -251,9 +251,9 @@ class ProgressNudgeTests(unittest.TestCase):
         observer = SolveRepeatObserver()
         observer.started("live", "curl http://example.invalid/role")
         observer.completed("live", json.dumps({
-            "client_id": "client-example", "client_secret": "secret-example",
+            "access_token": "example-access-token-123456",
         }), 0)
-        observer.started("auth", "curl -H 'Authorization: Bearer example' http://example.invalid/known")
+        observer.started("auth", "curl -H 'Authorization: Bearer example-access-token-123456' http://example.invalid/known")
         observer.completed("auth", "HTTP 200", 0)
         for index in range(3):
             observer.started(str(index), f"curl http://example.invalid/{index}")
@@ -266,18 +266,56 @@ class ProgressNudgeTests(unittest.TestCase):
                 observer = SolveRepeatObserver()
                 observer.started("live", "curl http://example.invalid/role")
                 observer.completed("live", json.dumps({
-                    "client_id": "client-example",
-                    "client_secret": "secret-example",
+                    "access_token": "example-access-token-123456",
                 }), 0)
                 observer.started(
                     "auth",
-                    "curl -H 'Authorization: Bearer example' http://example.invalid/known",
+                    "curl -H 'Authorization: Bearer example-access-token-123456' http://example.invalid/known",
                 )
                 observer.completed("auth", auth_output, 0)
                 for index in range(3):
                     observer.started(str(index), f"curl http://example.invalid/{index}")
                     observer.completed(str(index), "HTTP 200", 0)
                 self.assertFalse(observer.has_credential_hint())
+
+    def test_unrelated_authorization_header_does_not_consume_credential_opportunity(self) -> None:
+        observer = SolveRepeatObserver()
+        observer.started("live", "curl http://example.invalid/role")
+        observer.completed("live", json.dumps({
+            "AccessKeyId": "ASIAEXAMPLE123456",
+            "SecretAccessKey": "example-secret-value",
+            "Token": "(truncated)",
+        }), 0)
+        # A metadata probe may contain one copied secret in a header while
+        # still lacking the paired key ID required to use those credentials.
+        observer.started("metadata", "curl -H 'Authorization: example-secret-value' http://example.invalid/latest/meta-data/")
+        observer.completed("metadata", json.dumps({"Code": "Success", "InstanceProfileId": "profile-example"}), 0)
+        self.assertTrue(observer.has_credential_opportunity())
+        for index in range(2):
+            observer.started(str(index), f"curl http://example.invalid/guess/{index}")
+            observer.completed(str(index), "HTTP 200 ordinary content", 0)
+        self.assertTrue(observer.has_credential_hint())
+
+    def test_paired_credential_use_requires_both_observed_values(self) -> None:
+        observer = SolveRepeatObserver()
+        observer.started("live", "curl http://example.invalid/role")
+        observer.completed("live", json.dumps({
+            "AccessKeyId": "ASIAEXAMPLE123456",
+            "SecretAccessKey": "example-secret-value",
+        }), 0)
+        observer.started(
+            "auth",
+            "python -c 'import requests; access="
+            "ASIAEXAMPLE123456; secret=example-secret-value; "
+            "requests.post(\"http://example.invalid/known\", "
+            "headers={\"Authorization\": \"signed\"})'",
+        )
+        observer.completed("auth", "", 0)
+        self.assertFalse(observer.has_credential_opportunity())
+        for index in range(3):
+            observer.started(str(index), f"curl http://example.invalid/guess/{index}")
+            observer.completed(str(index), "HTTP 200 ordinary content", 0)
+        self.assertFalse(observer.has_credential_hint())
 
     def test_credential_opportunity_steers_once_without_secret_and_falls_back(self) -> None:
         async def run(reject_steer: bool) -> None:

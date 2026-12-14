@@ -32,8 +32,12 @@ _CREDENTIAL_SINGLES = {"apikey", "accesstoken", "sessiontoken", "refreshtoken"}
 _JSON_DOCUMENT_START = re.compile(r"[\[{]")
 
 
-def _credential_opportunity(output: str) -> bool:
-    """Recognize structured credential fields without retaining their values."""
+def _credential_opportunity(output: str, material: list[str] | None = None) -> bool:
+    """Recognize structured credential fields; optionally return transient values.
+
+    Callers must turn ``material`` into keyed fingerprints before returning.
+    The observer never stores the parsed credential text.
+    """
 
     if not 0 < len(output) <= 64 * 1024:
         return False
@@ -43,18 +47,22 @@ def _credential_opportunity(output: str) -> bool:
             return False
         if isinstance(value, dict):
             fields = {
-                re.sub(r"[^a-z0-9]", "", name.casefold()): len(field.strip())
+                re.sub(r"[^a-z0-9]", "", name.casefold()): field.strip()
                 for name, field in value.items()
                 if isinstance(name, str) and isinstance(field, str) and len(field.strip()) >= 4
             }
             keys = set(fields)
-            if any(keys & first and keys & second for first, second in _CREDENTIAL_PAIRS):
-                return True
-            if any(
-                key in _CREDENTIAL_SINGLES and length >= 16
-                for key, length in fields.items()
-            ):
-                return True
+            for first, second in _CREDENTIAL_PAIRS:
+                first_match, second_match = keys & first, keys & second
+                if first_match and second_match:
+                    if material is not None:
+                        material.extend((fields[next(iter(first_match))], fields[next(iter(second_match))]))
+                    return True
+            for key, field in fields.items():
+                if key in _CREDENTIAL_SINGLES and len(field) >= 16:
+                    if material is not None:
+                        material.append(field)
+                    return True
             return any(inspect(child, depth + 1) for child in value.values())
         if isinstance(value, list):
             return any(inspect(child, depth + 1) for child in value[:32])
@@ -95,6 +103,7 @@ class SolveRepeatObserver:
         self._hint_pending = False
         self._route_hint_pending = False
         self._credential_seen = False
+        self._credential_fingerprints: tuple[tuple[int, bytes], ...] = ()
         self._credential_unvalidated_calls = 0
         self._credential_hint_pending = False
         self._credential_hint_issued = False
@@ -111,7 +120,10 @@ class SolveRepeatObserver:
         # Keep only a boolean so the observer never retains the command text.
         browser_observation = "ctf-browser-act" in command or "ctf-browser " in command
         network_observation = bool(_NETWORK_COMMAND.search(command))
-        authenticated_request = bool(_AUTH_COMMAND.search(command))
+        # A generic Authorization header can belong to an unrelated metadata
+        # request. Only a command containing one of the observed values can
+        # clear this particular credential opportunity.
+        authenticated_request = bool(_AUTH_COMMAND.search(command)) and self._uses_observed_credential(data)
         self._pending[activity_id] = (
             self._digest(data), browser_observation, network_observation,
             authenticated_request,
@@ -128,6 +140,7 @@ class SolveRepeatObserver:
         if self._credential_seen and network_observation and authenticated_request:
             self._credential_seen = False
             self._credential_hint_pending = False
+            self._credential_fingerprints = ()
         if not isinstance(output, str):
             return
         data = output.encode("utf-8", errors="replace")
@@ -157,13 +170,20 @@ class SolveRepeatObserver:
         if prior_route_misses < 3 <= sum(self._recent_route_misses):
             self._route_hint_pending = True
 
+        material: list[str] = []
         if (
             not self._credential_hint_issued
             and network_observation
-            and _credential_opportunity(output)
+            and _credential_opportunity(output, material)
         ):
             self._credential_seen = True
             self._credential_unvalidated_calls = 0
+            fingerprints = []
+            for field in material[:8]:
+                value = field.encode("utf-8", errors="replace")
+                if 4 <= len(value) <= 512:
+                    fingerprints.append((len(value), self._digest(value)))
+            self._credential_fingerprints = tuple(fingerprints)
         elif self._credential_seen and network_observation:
             if not self._credential_hint_pending:
                 self._credential_unvalidated_calls += 1
@@ -204,3 +224,16 @@ class SolveRepeatObserver:
 
     def _digest(self, value: bytes) -> bytes:
         return hashlib.blake2s(value, key=self._key, digest_size=16).digest()
+
+    def _uses_observed_credential(self, command: bytes) -> bool:
+        if not self._credential_seen or not self._credential_fingerprints or len(command) > 8192:
+            return False
+        # Paired credentials must be linked as a pair. One copied value in an
+        # unrelated Authorization header does not show that the pair was used.
+        for length, fingerprint in self._credential_fingerprints:
+            if not any(
+                self._digest(command[index:index + length]) == fingerprint
+                for index in range(len(command) - length + 1)
+            ):
+                return False
+        return True
