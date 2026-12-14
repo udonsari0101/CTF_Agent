@@ -29,19 +29,13 @@ _CREDENTIAL_PAIRS = (
     ({"username", "user"}, {"password", "passwd"}),
 )
 _CREDENTIAL_SINGLES = {"apikey", "accesstoken", "sessiontoken", "refreshtoken"}
+_JSON_DOCUMENT_START = re.compile(r"[\[{]")
 
 
 def _credential_opportunity(output: str) -> bool:
     """Recognize structured credential fields without retaining their values."""
 
     if not 0 < len(output) <= 64 * 1024:
-        return False
-    start = output.find("{")
-    if start < 0:
-        return False
-    try:
-        document, _ = json.JSONDecoder().raw_decode(output[start:])
-    except (TypeError, ValueError):
         return False
 
     def inspect(value: object, depth: int) -> bool:
@@ -64,7 +58,7 @@ def _credential_opportunity(output: str) -> bool:
             return any(inspect(child, depth + 1) for child in value.values())
         if isinstance(value, list):
             return any(inspect(child, depth + 1) for child in value[:32])
-        if isinstance(value, str) and value.lstrip().startswith("{") and len(value) <= 64 * 1024:
+        if isinstance(value, str) and value.lstrip().startswith(("{", "[")) and len(value) <= 64 * 1024:
             try:
                 nested, _ = json.JSONDecoder().raw_decode(value.lstrip())
             except (TypeError, ValueError):
@@ -72,7 +66,24 @@ def _credential_opportunity(output: str) -> bool:
             return inspect(nested, depth + 1)
         return False
 
-    return inspect(document, 0)
+    # A shell result may contain a status prefix and several independent JSON
+    # documents. Bound both input size and decode attempts; skip malformed
+    # braces without keeping any parsed value after this call returns.
+    decoder = json.JSONDecoder()
+    position = 0
+    for _ in range(32):
+        marker = _JSON_DOCUMENT_START.search(output, position)
+        if marker is None:
+            break
+        try:
+            document, end = decoder.raw_decode(output, marker.start())
+        except (TypeError, ValueError):
+            position = marker.end()
+            continue
+        if inspect(document, 0):
+            return True
+        position = max(end, marker.end())
+    return False
 
 
 class SolveRepeatObserver:

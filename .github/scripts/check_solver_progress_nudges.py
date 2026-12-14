@@ -214,6 +214,24 @@ class ProgressNudgeTests(unittest.TestCase):
         self.assertTrue(observer.take_credential_hint())
         self.assertFalse(observer.take_credential_hint())
 
+    def test_credential_opportunity_in_second_json_document(self) -> None:
+        observer = SolveRepeatObserver()
+        response = (
+            "HTTP 200\n"
+            + json.dumps({"Code": "Success", "InstanceProfileId": "profile-example"})
+            + "\n"
+            + json.dumps({
+                "AccessKeyId": "ASIAEXAMPLE123456",
+                "SecretAccessKey": "example-secret-value",
+            })
+        )
+        observer.started("live", "curl http://example.invalid/role")
+        observer.completed("live", response, 0)
+        for index in range(3):
+            observer.started(str(index), f"curl http://example.invalid/guess/{index}")
+            observer.completed(str(index), "HTTP 200", 0)
+        self.assertTrue(observer.has_credential_hint())
+
     def test_credential_opportunity_ignores_weak_text_and_auth_use(self) -> None:
         for response in (
             "AccessKeyId=example SecretAccessKey=example",
