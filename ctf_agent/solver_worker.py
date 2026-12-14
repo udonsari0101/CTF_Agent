@@ -3332,6 +3332,7 @@ class CodexAppServer:
         self._delegated_progress_count = 0
         self._turn_delegated_child_threads: set[str] = set()
         self._turn_delegated_tool_starts: set[str] = set()
+        self._turn_root_dispatch_starts: set[str] = set()
         self._delegated_progress_seen_ids: set[str] = set()
         self._first_solve_tool_at: float | None = None
         self._consecutive_exec_create_failures = 0
@@ -4746,6 +4747,7 @@ print(json.dumps(result,separators=(",",":")))
         self._route_hint_ready.clear()
         self._turn_delegated_child_threads.clear()
         self._turn_delegated_tool_starts.clear()
+        self._turn_root_dispatch_starts.clear()
         thread_id = await self._thread(manifest)
         if cancelled.is_set():
             raise asyncio.CancelledError
@@ -5076,8 +5078,10 @@ print(json.dumps(result,separators=(",",":")))
                     if (
                         method == "item/started"
                         and item_activity_id not in self._delegated_progress_seen_ids
-                        and len(self._turn_delegated_tool_starts) < MAX_LIVE_ACTIVITY_EVENTS
-                        and len(self._delegated_progress_seen_ids) < MAX_LIVE_ACTIVITY_EVENTS
+                        and (
+                            len(self._turn_delegated_tool_starts)
+                            + len(self._delegated_progress_seen_ids)
+                        ) < MAX_LIVE_ACTIVITY_EVENTS
                     ):
                         self._turn_delegated_tool_starts.add(item_activity_id)
                     elif method == "item/completed" and item_activity_id in self._turn_delegated_tool_starts:
@@ -5100,11 +5104,23 @@ print(json.dumps(result,separators=(",",":")))
                     prior_children = set(self.thread_agents)
                     await self._track_codex_agent_item(item, source_thread_id, manifest)
                     receivers = item.get("receiverThreadIds") if isinstance(item, Mapping) else None
-                    if (
-                        method == "item/started"
-                        and source_thread_id == thread_id
+                    current_root_dispatch = (
+                        source_thread_id == thread_id
                         and values.get("turnId", self.turn_id) == self.turn_id
+                        and item_activity_id is not None
+                    )
+                    if (
+                        current_root_dispatch and method == "item/started"
+                        and len(self._turn_root_dispatch_starts) < MAX_LIVE_AGENT_EVENTS
                     ):
+                        self._turn_root_dispatch_starts.add(item_activity_id)
+                    paired_completion = (
+                        current_root_dispatch and method == "item/completed"
+                        and item_activity_id in self._turn_root_dispatch_starts
+                    )
+                    if paired_completion:
+                        self._turn_root_dispatch_starts.remove(item_activity_id)
+                    if current_root_dispatch and (method == "item/started" or paired_completion):
                         for child_thread in receivers[:MAX_LIVE_AGENT_NODES] if isinstance(receivers, list) else ():
                             if isinstance(child_thread, str) and child_thread in self.thread_agents:
                                 self._turn_delegated_child_threads.add(child_thread)
@@ -5134,6 +5150,16 @@ print(json.dumps(result,separators=(",",":")))
                     await self._track_codex_agent_item(item, source_thread_id, manifest)
                     child_thread = item.get("agentThreadId")
                     child_id = self.thread_agents.get(child_thread) if isinstance(child_thread, str) else None
+                    if (
+                        method == "item/started"
+                        and source_thread_id == thread_id
+                        and values.get("turnId", self.turn_id) == self.turn_id
+                        and item_activity_id is not None
+                        and item.get("kind") == "started"
+                        and isinstance(child_thread, str)
+                        and child_id is not None
+                    ):
+                        self._turn_delegated_child_threads.add(child_thread)
                     # Codex emits this instantaneous state as an item/started +
                     # item/completed pair with the same kind. Persist the node
                     # idempotently above, but show one activity row per state.

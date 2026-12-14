@@ -364,6 +364,7 @@ class ProgressNudgeTests(unittest.TestCase):
             )
             self.assertEqual(child_shell[-1]["output"], "fixture")
             self.assertEqual(getattr(driver, "_delegated_progress_count", 0), 1)
+            self.assertTrue(driver._discovery_command_execution_seen)
             self.assertEqual(driver._solve_tool_count, 0)  # root-only evidence gates stay unchanged
 
             # A child remains known to the thread after the turn. Its later
@@ -406,6 +407,200 @@ class ProgressNudgeTests(unittest.TestCase):
         for effort in ("medium", "xhigh"):
             with self.subTest(effort=effort):
                 asyncio.run(run(effort))
+
+    def test_spawn_receivers_on_completed_handoff_require_current_root_start(self) -> None:
+        async def run(dispatch_turn: str, include_start: bool) -> int:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+
+            async def report_node(**_event: object) -> None:
+                pass
+
+            async def start_thread(_manifest: object) -> str:
+                driver.thread_id = "root-thread"
+                return "root-thread"
+
+            async def request(method: str, _params: object) -> dict[str, object]:
+                self.assertEqual(method, "turn/start")
+                return {"turn": {"id": "turn-1"}}
+
+            async def progress(_code: str) -> None:
+                pass
+
+            driver.agent_reporter = report_node
+            driver._thread = start_thread
+            driver.request = request
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            manifest = SimpleNamespace(
+                configuration=driver.configuration, job_mode="solve",
+                subagents_enabled=True, network_enabled=True,
+            )
+            started = {
+                "id": "spawn-1", "type": "collabAgentToolCall",
+                "senderThreadId": "root-thread", "receiverThreadIds": [],
+            }
+            completed = {**started, "receiverThreadIds": ["child-thread"]}
+            command = {
+                "id": "child-command", "type": "commandExecution",
+                "command": "printf fixture", "aggregatedOutput": "fixture", "exitCode": 0,
+            }
+            events = (
+                [("item/started", "root-thread", started)] if include_start else []
+            ) + [
+                ("item/completed", "root-thread", completed),
+                ("item/started", "child-thread", command),
+                ("item/completed", "child-thread", command),
+            ]
+            for method, source, item in events:
+                driver.notifications.put_nowait({
+                    "method": method,
+                    "params": {"threadId": source, "turnId": dispatch_turn, "item": item},
+                })
+            driver.notifications.put_nowait({
+                "method": "turn/completed",
+                "params": {"threadId": "root-thread", "turn": {
+                    "id": "turn-1", "status": "completed",
+                }},
+            })
+            await driver._turn(manifest, "offline fixture", None, asyncio.Event(), progress)
+            self.assertEqual(driver._solve_tool_count, 0)
+            return driver._delegated_progress_count
+
+        self.assertEqual(asyncio.run(run("turn-1", True)), 1)
+        self.assertEqual(asyncio.run(run("old-turn", True)), 0)
+        self.assertEqual(asyncio.run(run("turn-1", False)), 0)
+
+    def test_current_root_subagent_started_activity_counts_child_work(self) -> None:
+        async def run(activity_turn: str) -> int:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+
+            async def report_node(**_event: object) -> None:
+                pass
+
+            async def start_thread(_manifest: object) -> str:
+                driver.thread_id = "root-thread"
+                return "root-thread"
+
+            async def request(method: str, _params: object) -> dict[str, object]:
+                self.assertEqual(method, "turn/start")
+                return {"turn": {"id": "turn-1"}}
+
+            async def progress(_code: str) -> None:
+                pass
+
+            driver.agent_reporter = report_node
+            driver._thread = start_thread
+            driver.request = request
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            manifest = SimpleNamespace(
+                configuration=driver.configuration, job_mode="solve",
+                subagents_enabled=True, network_enabled=True,
+            )
+            started = {
+                "id": "child-start", "type": "subAgentActivity",
+                "agentThreadId": "child-thread", "kind": "started",
+            }
+            command = {
+                "id": "child-command", "type": "commandExecution",
+                "command": "printf fixture", "aggregatedOutput": "fixture", "exitCode": 0,
+            }
+            for method, source, item, turn_id in (
+                ("item/started", "root-thread", started, activity_turn),
+                ("item/completed", "root-thread", started, activity_turn),
+                ("item/started", "child-thread", command, "child-turn"),
+                ("item/completed", "child-thread", command, "child-turn"),
+            ):
+                driver.notifications.put_nowait({
+                    "method": method,
+                    "params": {"threadId": source, "turnId": turn_id, "item": item},
+                })
+            driver.notifications.put_nowait({
+                "method": "turn/completed",
+                "params": {"threadId": "root-thread", "turn": {
+                    "id": "turn-1", "status": "completed",
+                }},
+            })
+            await driver._turn(manifest, "offline fixture", None, asyncio.Event(), progress)
+            self.assertEqual(driver._solve_tool_count, 0)
+            return driver._delegated_progress_count
+
+        self.assertEqual(asyncio.run(run("turn-1")), 1)
+        self.assertEqual(asyncio.run(run("old-turn")), 0)
+
+    def test_delegated_pending_and_seen_items_share_one_bound(self) -> None:
+        async def run() -> None:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+
+            async def report_node(**_event: object) -> None:
+                pass
+
+            async def start_thread(_manifest: object) -> str:
+                driver.thread_id = "root-thread"
+                return "root-thread"
+
+            async def request(method: str, _params: object) -> dict[str, object]:
+                self.assertEqual(method, "turn/start")
+                return {"turn": {"id": "turn-1"}}
+
+            async def progress(_code: str) -> None:
+                pass
+
+            driver.agent_reporter = report_node
+            driver._thread = start_thread
+            driver.request = request
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            manifest = SimpleNamespace(
+                configuration=driver.configuration, job_mode="solve",
+                subagents_enabled=True, network_enabled=True,
+            )
+            dispatch = {
+                "id": "spawn-1", "type": "collabAgentToolCall",
+                "senderThreadId": "root-thread", "receiverThreadIds": ["child-thread"],
+            }
+            commands = [
+                {"id": f"command-{index}", "type": "commandExecution",
+                 "command": "printf fixture", "aggregatedOutput": "fixture", "exitCode": 0}
+                for index in range(3)
+            ]
+            events = [
+                ("item/started", "root-thread", dispatch),
+                ("item/started", "child-thread", commands[0]),
+                ("item/started", "child-thread", commands[1]),
+                ("item/completed", "child-thread", commands[0]),
+                ("item/started", "child-thread", commands[2]),
+                ("item/completed", "child-thread", commands[1]),
+                ("item/completed", "child-thread", commands[2]),
+            ]
+            for method, source, item in events:
+                driver.notifications.put_nowait({
+                    "method": method, "params": {"threadId": source, "item": item},
+                })
+            driver.notifications.put_nowait({
+                "method": "turn/completed",
+                "params": {"threadId": "root-thread", "turn": {
+                    "id": "turn-1", "status": "completed",
+                }},
+            })
+            with patch.object(worker, "MAX_LIVE_ACTIVITY_EVENTS", 2):
+                await driver._turn(manifest, "offline fixture", None, asyncio.Event(), progress)
+            self.assertEqual(driver._delegated_progress_count, 2)
+            self.assertLessEqual(
+                len(driver._turn_delegated_tool_starts) + len(driver._delegated_progress_seen_ids),
+                2,
+            )
+
+        asyncio.run(run())
 
     def test_refinement_disables_subagents_even_if_requested(self) -> None:
         self.assertFalse(worker._codex_subagents_enabled(
