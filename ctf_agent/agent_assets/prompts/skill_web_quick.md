@@ -8,6 +8,7 @@ Use this entry for the first observation. The complete web playbook is `../../sk
 2. Write a compact path map in `notes/NEXT.md`: controlled input → reachable route/handler → guard → consumer → possible path to the Flag. For a black-box service, use observed links, forms, scripts, and API calls. Carry cookies, CSRF state, and returned IDs through one harmless write/readback in the same session.
    On retry or VM replacement, read restored observations first. Refresh changed addresses, session credentials, IDs, and one normal control per service. Reuse route and parser negatives only if the build and authorization are comparable; otherwise recheck one representative negative. Continue from the missing consumer instead of repeating the entire inventory. A prior handoff is evidence to check, not a substitute for a changed-condition control.
 3. Rank two hypotheses by the cheapest test that could disprove each. Record the expected result, request/time budget, and actual difference from the normal control. A stored upload or accepted request is only one link in the chain; find the observed consumer before claiming its effect.
+   For a repeating local or remote script, set a whole-script deadline, not only per-request timeouts; preserve partial results.
 
 ## Open the matching section before a specialised test
 
