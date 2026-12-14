@@ -7291,6 +7291,9 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             "provider_events_during_tool",
             "retry_count", "unpaired_tool_count", "tool_overflow",
             "tool_identity_incomplete", "timing_complete",
+            "credential_detected", "credential_hint_eligible",
+            "credential_steer_attempted", "credential_steer_accepted",
+            "credential_steer_rejected", "credential_next_turn_accepted",
         },
         "agent": common | {"agent_id", "parent_id", "label", "status", "provider", "model"},
         "context_usage": common | {
@@ -7350,6 +7353,11 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
         new_duration_fields = {
             "tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms",
         }
+        credential_fields = {
+            "credential_detected", "credential_hint_eligible",
+            "credential_steer_attempted", "credential_steer_accepted",
+            "credential_steer_rejected", "credential_next_turn_accepted",
+        }
         present_new_fields = new_duration_fields & set(value)
         has_new_buckets = present_new_fields == new_duration_fields
         has_setup = "setup_ms" in value
@@ -7364,10 +7372,14 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
         if (
             # A coordinator can ingest durable records from a worker that
             # started before this private diagnostic field was introduced.
-            set(value) - {"provider_events_during_tool", "setup_ms"} - new_duration_fields
-            != allowed[kind] - {"provider_events_during_tool", "setup_ms"} - new_duration_fields
+            set(value) - {"provider_events_during_tool", "setup_ms"} - new_duration_fields - credential_fields
+            != allowed[kind] - {"provider_events_during_tool", "setup_ms"} - new_duration_fields - credential_fields
             or present_new_fields not in (set(), new_duration_fields)
             or (has_setup and not has_new_buckets)
+            or any(type(value.get(key)) is not int or value[key] not in (0, 1)
+                   for key in credential_fields & set(value))
+            or value.get("credential_steer_accepted", 0)
+               + value.get("credential_steer_rejected", 0) > value.get("credential_steer_attempted", 0)
             or value.get("provider") not in {"codex", "claude"}
             or value.get("outcome") not in {"completed", "cancelled", "provider_failed", "worker_failed"}
             or type(value.get("turn_index")) is not int

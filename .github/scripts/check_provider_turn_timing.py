@@ -328,6 +328,16 @@ class ProviderTimingTests(unittest.TestCase):
             "provider": "codex", "turn_index": 1, **details,
         }
         self.assertEqual(_validate_event(event, "j" * 32, 1), event)
+        advisory = {
+            **event,
+            "credential_detected": 1,
+            "credential_hint_eligible": 1,
+            "credential_steer_attempted": 1,
+            "credential_steer_accepted": 1,
+            "credential_steer_rejected": 0,
+            "credential_next_turn_accepted": 0,
+        }
+        self.assertEqual(_validate_event(advisory, "j" * 32, 1), advisory)
         legacy_setup = {key: value for key, value in event.items() if key != "setup_ms"}
         legacy_setup["await_first_event_ms"] += event["setup_ms"]
         self.assertEqual(_validate_event(legacy_setup, "j" * 32, 1), legacy_setup)
@@ -352,6 +362,9 @@ class ProviderTimingTests(unittest.TestCase):
         self.assertEqual(_validate_event(oldest, "j" * 32, 1), oldest)
         private_fields = ("prompt", "body", "token", "flag", "command", "output")
         bad_events = [{**event, field: "secret"} for field in private_fields]
+        bad_events.append({**advisory, "credential_detected": "secret"})
+        bad_events.append({**advisory, "credential_steer_attempted": True})
+        bad_events.append({**advisory, "credential_steer_rejected": 1})
         bad_events.append({**event, "total_ms": 3_000})
         bad_events.append({**event, "tool_identity_incomplete": True})
         bad_events.append({**event, "provider_events_during_tool": True})

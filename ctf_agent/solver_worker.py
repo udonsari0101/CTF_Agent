@@ -3360,6 +3360,7 @@ class CodexAppServer:
         self._route_hint_steer_attempted = False
         self._credential_hint_ready = asyncio.Event()
         self._credential_hint_steer_attempted = False
+        self._credential_advisory_metrics: dict[str, int] = {}
         self.guidance_mailbox: GuidanceMailbox | None = None
         self.activity_reporter: Callable[..., Awaitable[None]] | None = None
         self.evidence_reporter: Callable[..., Awaitable[None]] | None = None
@@ -3487,7 +3488,13 @@ class CodexAppServer:
                 if phase == "started":
                     repeat_observer.started(activity_id, command)
                 elif phase == "completed":
+                    credential_seen_before = repeat_observer.has_credential_opportunity()
                     repeat_observer.completed(activity_id, output, exit_code)
+                    if (
+                        not credential_seen_before
+                        and repeat_observer.has_credential_opportunity()
+                    ):
+                        self._credential_advisory_metrics["credential_detected"] = 1
                     route_hint_ready = getattr(self, "_route_hint_ready", None)
                     if (
                         route_hint_ready is not None
@@ -3502,6 +3509,7 @@ class CodexAppServer:
                         and repeat_observer.has_credential_hint()
                     ):
                         credential_hint_ready.set()
+                        self._credential_advisory_metrics["credential_hint_eligible"] = 1
         # This phase measures the first observable root tool result, not merely
         # a provider's completed marker. A silent command still has its exit
         # code; web/file completion markers without output do not qualify.
@@ -4789,6 +4797,16 @@ print(json.dumps(result,separators=(",",":")))
             )
 
     def _begin_provider_timing(self) -> None:
+        # Private, value-free per-turn diagnostics. They are not exposed in the
+        # public activity stream and cannot contain observed credential text.
+        self._credential_advisory_metrics = {
+            "credential_detected": 0,
+            "credential_hint_eligible": 0,
+            "credential_steer_attempted": 0,
+            "credential_steer_accepted": 0,
+            "credential_steer_rejected": 0,
+            "credential_next_turn_accepted": 0,
+        }
         if self.timing_reporter is None or self._provider_timing_turns >= MAX_PROVIDER_TIMING_TURNS:
             self._provider_timing = None
             return
@@ -4801,7 +4819,11 @@ print(json.dumps(result,separators=(",",":")))
         if timing is None or self.timing_reporter is None:
             return
         try:
-            self.timing_reporter(turn_index=self._provider_timing_turns, **timing.finish(outcome))
+            self.timing_reporter(
+                turn_index=self._provider_timing_turns,
+                **timing.finish(outcome),
+                **self._credential_advisory_metrics,
+            )
         except Exception:
             # Diagnostics must never change the solve's outcome.
             pass
@@ -4899,6 +4921,8 @@ print(json.dumps(result,separators=(",",":")))
                 for guidance in initial_guidance:
                     self.guidance_mailbox.release(guidance)
             raise AppServerFailure({"code": "invalid_response"})
+        if CREDENTIAL_OPPORTUNITY_ADVISORY in prompt:
+            self._credential_advisory_metrics["credential_next_turn_accepted"] = 1
         if self.guidance_mailbox is not None:
             for guidance in initial_guidance:
                 self.guidance_mailbox.delivered(guidance, "next_turn")
@@ -4913,6 +4937,46 @@ print(json.dumps(result,separators=(",",":")))
         last_provider_error: object = {"code": "provider_unavailable"}
         latest_rate_limit = self.rate_limit_context
         while True:
+            # A busy provider can keep the notification queue nonempty for an
+            # entire turn. Attempt the one-time steer between notifications,
+            # before dequeuing the next one, so no notification is discarded.
+            if (
+                self._credential_hint_ready.is_set()
+                and not self._credential_hint_steer_attempted
+                and not cancelled.is_set()
+                and not self._flag_interrupt_ready.is_set()
+                and not self.reader_stopped.is_set()
+                and not (
+                    self.guidance_mailbox is not None
+                    and self.guidance_mailbox.has_pending_same_turn(
+                        excluded=self._deferred_guidance_ids,
+                    )
+                )
+            ):
+                self._credential_hint_ready.clear()
+                self._credential_hint_steer_attempted = True
+                observer = self._solve_repeat_observer
+                if observer.has_credential_hint():
+                    self._credential_advisory_metrics["credential_steer_attempted"] = 1
+                    try:
+                        steered = await self.request(
+                            "turn/steer",
+                            {
+                                "threadId": thread_id,
+                                "expectedTurnId": self.turn_id,
+                                "input": [{"type": "text", "text": CREDENTIAL_OPPORTUNITY_ADVISORY}],
+                                "clientUserMessageId": secrets.token_hex(16),
+                            },
+                            timeout=10,
+                        )
+                    except (AppServerFailure, TimeoutError):
+                        self._credential_advisory_metrics["credential_steer_rejected"] = 1
+                    else:
+                        if steered.get("turnId") == self.turn_id:
+                            observer.take_credential_hint()
+                            self._credential_advisory_metrics["credential_steer_accepted"] = 1
+                        else:
+                            self._credential_advisory_metrics["credential_steer_rejected"] = 1
             notification_task = asyncio.create_task(self.notifications.get())
             cancel_task = asyncio.create_task(cancelled.wait())
             reader_stopped_task = asyncio.create_task(self.reader_stopped.wait())
@@ -5014,30 +5078,10 @@ print(json.dumps(result,separators=(",",":")))
                 and notification_task not in done
                 and reader_stopped_task not in done
                 and flag_interrupt_task not in done
-                and self.notifications.empty()
-                and not cancelled.is_set()
-                and not self._flag_interrupt_ready.is_set()
+                and cancel_task not in done
             ):
-                self._credential_hint_ready.clear()
-                self._credential_hint_steer_attempted = True
-                observer = self._solve_repeat_observer
-                if observer.has_credential_hint():
-                    try:
-                        steered = await self.request(
-                            "turn/steer",
-                            {
-                                "threadId": thread_id,
-                                "expectedTurnId": self.turn_id,
-                                "input": [{"type": "text", "text": CREDENTIAL_OPPORTUNITY_ADVISORY}],
-                                "clientUserMessageId": secrets.token_hex(16),
-                            },
-                            timeout=10,
-                        )
-                    except (AppServerFailure, TimeoutError):
-                        pass
-                    else:
-                        if steered.get("turnId") == self.turn_id:
-                            observer.take_credential_hint()
+                # The wakeup itself carries no provider notification. The
+                # next loop performs the steer before waiting again.
                 continue
             if (
                 route_hint_task in done
@@ -7765,6 +7809,18 @@ class GuidanceMailbox:
         return any(
             path.stem not in self.finished and path.stem not in self.inflight
             for path in self._paths()
+        )
+
+    def has_pending_same_turn(self, *, excluded: set[str] | None = None) -> bool:
+        """Give a deliverable operator instruction priority over auto advice."""
+
+        skipped = excluded or set()
+        return any(
+            self._record(path).requested_delivery == "same_turn"
+            for path in self._paths()
+            if path.stem not in self.finished
+            and path.stem not in self.inflight
+            and path.stem not in skipped
         )
 
     async def next(

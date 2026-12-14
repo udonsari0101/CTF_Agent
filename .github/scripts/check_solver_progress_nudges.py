@@ -346,6 +346,208 @@ class ProgressNudgeTests(unittest.TestCase):
             with self.subTest(reject_steer=reject_steer):
                 asyncio.run(run(reject_steer))
 
+    def test_credential_steer_runs_between_busy_notifications_and_records_delivery(self) -> None:
+        async def run(steer_result: object) -> None:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+            driver._thread = AsyncMock(return_value="thread-1")
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            timing_rows: list[dict[str, object]] = []
+            driver.timing_reporter = lambda **details: timing_rows.append(details)
+            steers: list[dict[str, object]] = []
+
+            async def feed() -> None:
+                await asyncio.sleep(0.01)
+                events = [("live", "curl http://example.invalid/role", json.dumps({
+                    "api_key": "example-key-long-enough",
+                }))]
+                events.extend(
+                    (f"guess-{index}", f"curl http://example.invalid/guess/{index}", "HTTP 200")
+                    for index in range(3)
+                )
+                for activity_id, command, output in events:
+                    await driver._report_activity(
+                        "started", "shell", "probe", command=command,
+                        agent_id="root", activity_id=activity_id,
+                    )
+                    await driver._report_activity(
+                        "completed", "shell", "probe", output=output,
+                        exit_code=0, agent_id="root", activity_id=activity_id,
+                    )
+                # The queue remains nonempty until the terminal notification.
+                # A steer that waits for an empty queue cannot run in this turn.
+                for _ in range(20):
+                    driver.notifications.put_nowait({
+                        "method": "account/rateLimits/updated", "params": {},
+                    })
+                driver.notifications.put_nowait({
+                    "method": "turn/completed",
+                    "params": {"threadId": "thread-1", "turn": {
+                        "id": "turn-1", "status": "completed",
+                    }},
+                })
+
+            async def request(method: str, params: dict[str, object], **_kwargs):
+                if method == "turn/start":
+                    asyncio.create_task(feed())
+                    return {"turn": {"id": "turn-1"}}
+                self.assertEqual(method, "turn/steer")
+                steers.append(params)
+                if isinstance(steer_result, Exception):
+                    raise steer_result
+                return steer_result
+
+            driver.request = request
+            manifest = SimpleNamespace(configuration=driver.configuration, network_enabled=True)
+            result = await asyncio.wait_for(
+                driver._turn(manifest, "solve", None, asyncio.Event(), self._progress), 2,
+            )
+            self.assertEqual(result, {})
+            self.assertEqual(driver.notifications.qsize(), 0)
+            self.assertEqual(len(steers), 1)
+            self.assertEqual(steers[0]["expectedTurnId"], "turn-1")
+            self.assertNotIn("example-key-long-enough", steers[0]["input"][0]["text"])
+            self.assertEqual(len(timing_rows), 1)
+            row = timing_rows[0]
+            self.assertEqual(row["credential_detected"], 1)
+            self.assertEqual(row["credential_hint_eligible"], 1)
+            self.assertEqual(row["credential_steer_attempted"], 1)
+            accepted = steer_result == {"turnId": "turn-1"}
+            self.assertEqual(row["credential_steer_accepted"], int(accepted))
+            self.assertEqual(row["credential_steer_rejected"], int(not accepted))
+            self.assertEqual(driver._solve_repeat_observer.has_credential_hint(), not accepted)
+
+        # The accepted mock verifies scheduler and response handling. A real
+        # app-server may reject when a completion is already queued; that race
+        # must leave the one-time advisory for the next provider turn.
+        for steer_result in (
+            {"turnId": "turn-1"},
+            {"turnId": "old-turn"},
+            worker.AppServerFailure({"code": "turn_not_active"}),
+        ):
+            with self.subTest(steer_result=steer_result):
+                asyncio.run(run(steer_result))
+
+    def test_credential_next_turn_advisory_records_turn_start_ack(self) -> None:
+        async def run() -> None:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+            driver._thread = AsyncMock(return_value="thread-1")
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            timing_rows: list[dict[str, object]] = []
+            driver.timing_reporter = lambda **details: timing_rows.append(details)
+
+            async def request(method: str, _params: dict[str, object], **_kwargs):
+                self.assertEqual(method, "turn/start")
+                driver.notifications.put_nowait({
+                    "method": "turn/completed",
+                    "params": {"threadId": "thread-1", "turn": {
+                        "id": "turn-1", "status": "completed",
+                    }},
+                })
+                return {"turn": {"id": "turn-1"}}
+
+            driver.request = request
+            manifest = SimpleNamespace(configuration=driver.configuration, network_enabled=True)
+            await driver._turn(
+                manifest, worker.CREDENTIAL_OPPORTUNITY_ADVISORY,
+                None, asyncio.Event(), self._progress,
+            )
+            self.assertEqual(timing_rows[0]["credential_next_turn_accepted"], 1)
+            self.assertEqual(timing_rows[0]["credential_steer_attempted"], 0)
+
+        asyncio.run(run())
+
+    def test_operator_same_turn_guidance_precedes_automatic_credential_advice(self) -> None:
+        async def run() -> None:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+            driver._thread = AsyncMock(return_value="thread-1")
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            order: list[str] = []
+            record = SimpleNamespace(
+                guidance_id="a" * 32, message="USER_PRIORITY_MARKER",
+                requested_delivery="same_turn",
+            )
+
+            class Mailbox:
+                pending = False
+
+                def take_nowait_many(self):
+                    return []
+
+                def has_pending_same_turn(self, *, excluded=None):
+                    return self.pending
+
+                async def next(self, _cancelled, *, excluded=None):
+                    while not self.pending:
+                        await asyncio.sleep(0)
+                    self.pending = False
+                    return record
+
+                def delivered(self, _record, _method):
+                    pass
+
+                def release(self, _record):
+                    pass
+
+            mailbox = Mailbox()
+            driver.guidance_mailbox = mailbox
+
+            async def feed() -> None:
+                await asyncio.sleep(0.01)
+                events = [("live", "curl http://example.invalid/role", json.dumps({
+                    "api_key": "example-key-long-enough",
+                }))]
+                events.extend(
+                    (str(index), f"curl http://example.invalid/guess/{index}", "HTTP 200")
+                    for index in range(3)
+                )
+                for activity_id, command, output in events:
+                    await driver._report_activity(
+                        "started", "shell", "probe", command=command,
+                        agent_id="root", activity_id=activity_id,
+                    )
+                    await driver._report_activity(
+                        "completed", "shell", "probe", output=output,
+                        exit_code=0, agent_id="root", activity_id=activity_id,
+                    )
+                mailbox.pending = True
+
+            async def request(method: str, params: dict[str, object], **_kwargs):
+                if method == "turn/start":
+                    asyncio.create_task(feed())
+                    return {"turn": {"id": "turn-1"}}
+                self.assertEqual(method, "turn/steer")
+                message = params["input"][0]["text"]
+                order.append("user" if "USER_PRIORITY_MARKER" in message else "auto")
+                if order[-1] == "auto":
+                    driver.notifications.put_nowait({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-1", "turn": {
+                            "id": "turn-1", "status": "completed",
+                        }},
+                    })
+                return {"turnId": "turn-1"}
+
+            driver.request = request
+            manifest = SimpleNamespace(configuration=driver.configuration, network_enabled=True)
+            await asyncio.wait_for(
+                driver._turn(manifest, "solve", None, asyncio.Event(), self._progress), 2,
+            )
+            self.assertEqual(order, ["user", "auto"])
+
+        asyncio.run(run())
+
     def test_credential_opportunity_rejected_steer_reaches_next_turn(self) -> None:
         observer = self.driver._solve_repeat_observer = SolveRepeatObserver()
         observer.started("live", "curl http://example.invalid/role")

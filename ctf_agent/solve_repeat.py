@@ -197,5 +197,10 @@ class SolveRepeatObserver:
     def has_credential_hint(self) -> bool:
         return self._credential_hint_pending and not self._credential_hint_issued
 
+    def has_credential_opportunity(self) -> bool:
+        """Report only whether a live structured opportunity is still unvalidated."""
+
+        return self._credential_seen
+
     def _digest(self, value: bytes) -> bytes:
         return hashlib.blake2s(value, key=self._key, digest_size=16).digest()
