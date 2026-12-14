@@ -151,6 +151,15 @@ CREDENTIAL_OPPORTUNITY_ADVISORY = (
     "If no such endpoint is known, use a bounded first-party lookup. Never "
     "send credentials to guessed or unrelated hosts."
 )
+CREDENTIAL_FOLLOWUP_ADVISORY = (
+    "The previously observed structured credentials still have no observed "
+    "provenance-linked use after six further root network results. Recheck the "
+    "first-party protocol and the credential scope now. If an observed in-scope "
+    "endpoint permits it, make one read-only authenticated request and compare "
+    "its response with the unauthenticated control. Otherwise record the exact "
+    "missing prerequisite and switch to a different falsifiable hypothesis. "
+    "Do not send credentials to guessed or unrelated hosts."
+)
 CODEX_ULTRA_MAX_SUBAGENTS = _nonnegative_int_setting("CTF_CODEX_ULTRA_MAX_SUBAGENTS", 2)
 if not 1 <= CODEX_ULTRA_MAX_SUBAGENTS <= 16:
     raise RuntimeError("CTF_CODEX_ULTRA_MAX_SUBAGENTS must be between 1 and 16")
@@ -3360,6 +3369,8 @@ class CodexAppServer:
         self._route_hint_steer_attempted = False
         self._credential_hint_ready = asyncio.Event()
         self._credential_hint_steer_attempted = False
+        self._credential_followup_ready = asyncio.Event()
+        self._credential_followup_steer_attempted = False
         self._credential_advisory_metrics: dict[str, int] = {}
         self.guidance_mailbox: GuidanceMailbox | None = None
         self.activity_reporter: Callable[..., Awaitable[None]] | None = None
@@ -3510,6 +3521,14 @@ class CodexAppServer:
                     ):
                         credential_hint_ready.set()
                         self._credential_advisory_metrics["credential_hint_eligible"] = 1
+                    credential_followup_ready = getattr(self, "_credential_followup_ready", None)
+                    if (
+                        credential_followup_ready is not None
+                        and not getattr(self, "_credential_followup_steer_attempted", False)
+                        and repeat_observer.has_credential_followup()
+                    ):
+                        credential_followup_ready.set()
+                        self._credential_advisory_metrics["credential_followup_eligible"] = 1
         # This phase measures the first observable root tool result, not merely
         # a provider's completed marker. A silent command still has its exit
         # code; web/file completion markers without output do not qualify.
@@ -4806,6 +4825,11 @@ print(json.dumps(result,separators=(",",":")))
             "credential_steer_accepted": 0,
             "credential_steer_rejected": 0,
             "credential_next_turn_accepted": 0,
+            "credential_followup_eligible": 0,
+            "credential_followup_steer_attempted": 0,
+            "credential_followup_steer_accepted": 0,
+            "credential_followup_steer_rejected": 0,
+            "credential_followup_next_turn_accepted": 0,
         }
         if self.timing_reporter is None or self._provider_timing_turns >= MAX_PROVIDER_TIMING_TURNS:
             self._provider_timing = None
@@ -4846,6 +4870,7 @@ print(json.dumps(result,separators=(",",":")))
             outcome = "worker_failed"
             raise
         finally:
+            self._solve_repeat_observer.end_credential_turn()
             self._finish_provider_timing(outcome)
 
     async def _turn_impl(
@@ -4866,6 +4891,8 @@ print(json.dumps(result,separators=(",",":")))
         self._route_hint_ready.clear()
         self._credential_hint_steer_attempted = False
         self._credential_hint_ready.clear()
+        self._credential_followup_steer_attempted = False
+        self._credential_followup_ready.clear()
         self._turn_delegated_child_threads.clear()
         self._turn_delegated_tool_starts.clear()
         self._turn_root_dispatch_starts.clear()
@@ -4923,6 +4950,9 @@ print(json.dumps(result,separators=(",",":")))
             raise AppServerFailure({"code": "invalid_response"})
         if CREDENTIAL_OPPORTUNITY_ADVISORY in prompt:
             self._credential_advisory_metrics["credential_next_turn_accepted"] = 1
+        if CREDENTIAL_FOLLOWUP_ADVISORY in prompt:
+            self._solve_repeat_observer.take_credential_followup()
+            self._credential_advisory_metrics["credential_followup_next_turn_accepted"] = 1
         if self.guidance_mailbox is not None:
             for guidance in initial_guidance:
                 self.guidance_mailbox.delivered(guidance, "next_turn")
@@ -4973,16 +5003,54 @@ print(json.dumps(result,separators=(",",":")))
                         self._credential_advisory_metrics["credential_steer_rejected"] = 1
                     else:
                         if steered.get("turnId") == self.turn_id:
-                            observer.take_credential_hint()
+                            observer.acknowledge_credential_steer()
                             self._credential_advisory_metrics["credential_steer_accepted"] = 1
                         else:
                             self._credential_advisory_metrics["credential_steer_rejected"] = 1
+            if (
+                self._credential_followup_ready.is_set()
+                and not self._credential_followup_steer_attempted
+                and not cancelled.is_set()
+                and not self._flag_interrupt_ready.is_set()
+                and not self.reader_stopped.is_set()
+                and not (
+                    self.guidance_mailbox is not None
+                    and self.guidance_mailbox.has_pending_same_turn(
+                        excluded=self._deferred_guidance_ids,
+                    )
+                )
+            ):
+                self._credential_followup_ready.clear()
+                self._credential_followup_steer_attempted = True
+                observer = self._solve_repeat_observer
+                if observer.has_credential_followup():
+                    self._credential_advisory_metrics["credential_followup_steer_attempted"] = 1
+                    try:
+                        steered = await self.request(
+                            "turn/steer",
+                            {
+                                "threadId": thread_id,
+                                "expectedTurnId": self.turn_id,
+                                "input": [{"type": "text", "text": CREDENTIAL_FOLLOWUP_ADVISORY}],
+                                "clientUserMessageId": secrets.token_hex(16),
+                            },
+                            timeout=10,
+                        )
+                    except (AppServerFailure, TimeoutError):
+                        self._credential_advisory_metrics["credential_followup_steer_rejected"] = 1
+                    else:
+                        if steered.get("turnId") == self.turn_id:
+                            observer.take_credential_followup()
+                            self._credential_advisory_metrics["credential_followup_steer_accepted"] = 1
+                        else:
+                            self._credential_advisory_metrics["credential_followup_steer_rejected"] = 1
             notification_task = asyncio.create_task(self.notifications.get())
             cancel_task = asyncio.create_task(cancelled.wait())
             reader_stopped_task = asyncio.create_task(self.reader_stopped.wait())
             flag_interrupt_task = asyncio.create_task(self._flag_interrupt_ready.wait())
             route_hint_task = asyncio.create_task(self._route_hint_ready.wait())
             credential_hint_task = asyncio.create_task(self._credential_hint_ready.wait())
+            credential_followup_task = asyncio.create_task(self._credential_followup_ready.wait())
             guidance_task = (
                 asyncio.create_task(
                     self.guidance_mailbox.next(
@@ -5000,6 +5068,7 @@ print(json.dumps(result,separators=(",",":")))
                 flag_interrupt_task,
                 route_hint_task,
                 credential_hint_task,
+                credential_followup_task,
                 *((guidance_task,) if guidance_task is not None else ()),
             )
             done, pending = await asyncio.wait(
@@ -5074,7 +5143,7 @@ print(json.dumps(result,separators=(",",":")))
                     self.guidance_mailbox.delivered(guidance, "same_turn")
                 continue
             if (
-                credential_hint_task in done
+                (credential_hint_task in done or credential_followup_task in done)
                 and notification_task not in done
                 and reader_stopped_task not in done
                 and flag_interrupt_task not in done
@@ -5792,6 +5861,8 @@ is a fresh isolated job; do not repeat completed work.
                 prompt += "\n\n" + WEB_ROUTE_MISS_ADVISORY
             if current_attempt > 0 and repeat_observer is not None and repeat_observer.take_credential_hint():
                 prompt += "\n\n" + CREDENTIAL_OPPORTUNITY_ADVISORY
+            if current_attempt > 0 and repeat_observer is not None and repeat_observer.has_credential_followup():
+                prompt += "\n\n" + CREDENTIAL_FOLLOWUP_ADVISORY
             recovery_prompt = ""
             self._last_turn_max_requested = False
             try:

@@ -8,16 +8,27 @@ never a stop rule.
 from __future__ import annotations
 
 from collections import Counter, deque
+import ast
 import hashlib
 import json
 import re
 import secrets
+import shlex
 
 
 _NETWORK_COMMAND = re.compile(
     r"https?://|\b(?:curl|wget|httpx|requests|urllib|fetch|ncat|nc)\b",
     re.IGNORECASE,
 )
+_DIRECT_NETWORK_CLIENTS = frozenset({
+    "curl", "wget", "httpx", "ncat", "nc", "ctf-browser", "ctf-browser-act",
+})
+_TRUSTED_SHELL_WRAPPER = "/usr/local/libexec/ctf-command/bash"
+_PYTHON_EXECUTABLE = re.compile(r"^(?:python|python3(?:\.[0-9]+)?)$")
+_PYTHON_HTTP_METHODS = frozenset({
+    "get", "post", "request", "put", "patch", "delete", "head", "options",
+})
+_MAX_CLASSIFIER_PYTHON_BYTES = 8192
 _AUTH_COMMAND = re.compile(
     r"\b(?:authorization|bearer|aws4-hmac|sigv4|x-api-key)\b|"
     r"(?:--user|-u)\s+[^\s]+:",
@@ -30,6 +41,99 @@ _CREDENTIAL_PAIRS = (
 )
 _CREDENTIAL_SINGLES = {"apikey", "accesstoken", "sessiontoken", "refreshtoken"}
 _JSON_DOCUMENT_START = re.compile(r"[\[{]")
+
+
+def _direct_network_execution(command: str) -> bool:
+    """Conservatively count a launched network client, not a printed URL.
+
+    This intentionally misses network calls hidden in scripts and shell chains;
+    false negatives only suppress the optional second checkpoint.
+    """
+    try:
+        words = shlex.split(command)
+    except (ValueError, MemoryError, RecursionError):
+        return False
+    if not words:
+        return False
+    if words[0] == _TRUSTED_SHELL_WRAPPER and len(words) == 3 and words[1] == "-lc":
+        return _trusted_shell_network_execution(words[2])
+    index = 0
+    while index < len(words) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*=.*", words[index]):
+        index += 1
+    if index < len(words) and words[index] == "timeout" and index + 2 < len(words):
+        index += 2
+    if index >= len(words):
+        return False
+    client = words[index].rsplit("/", 1)[-1].casefold()
+    return (
+        client in _DIRECT_NETWORK_CLIENTS
+        and index + 1 < len(words)
+        and words[index + 1] not in {"--help", "--version", "-h", "-V"}
+    )
+
+
+def _trusted_shell_network_execution(script: str) -> bool:
+    """Use bounded static evidence from a trusted wrapper's first command.
+
+    An AST call may sit on an untaken branch, so this is still an inference,
+    not proof that a network request was actually dispatched.
+    """
+    first_line, _, rest = script.lstrip().partition("\n")
+    try:
+        words = shlex.split(first_line)
+    except (ValueError, MemoryError, RecursionError):
+        # A quoted `python -c` body can itself span multiple lines.
+        try:
+            words = shlex.split(script)
+        except (ValueError, MemoryError, RecursionError):
+            return False
+    if not words:
+        return False
+    if _direct_network_execution(first_line):
+        return True
+    executable = words[0].rsplit("/", 1)[-1].casefold()
+    if not _PYTHON_EXECUTABLE.fullmatch(executable):
+        return False
+    code = ""
+    if len(words) >= 3 and words[1] == "-c":
+        # shlex on the full script handles quoted multiline -c bodies.
+        try:
+            full_words = shlex.split(script)
+        except (ValueError, MemoryError, RecursionError):
+            return False
+        if len(full_words) >= 3 and full_words[1] == "-c":
+            code = full_words[2]
+    elif len(words) >= 3 and words[1] == "-":
+        delimiter = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z_0-9]*)['\"]?", first_line)
+        if delimiter is not None:
+            marker = delimiter.group(1)
+            code = rest.split("\n" + marker, 1)[0]
+    if not code or len(code.encode("utf-8", errors="replace")) > _MAX_CLASSIFIER_PYTHON_BYTES:
+        return False
+    try:
+        tree = ast.parse(code)
+        nodes = tuple(ast.walk(tree))
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return False
+    for node in nodes:
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        call = node.func
+        if (
+            isinstance(call.value, ast.Name)
+            and call.value.id in {"requests", "httpx"}
+            and call.attr in _PYTHON_HTTP_METHODS
+        ):
+            return True
+        if (
+            call.attr == "urlopen"
+            and isinstance(call.value, ast.Attribute)
+            and call.value.attr == "request"
+            and isinstance(call.value.value, ast.Name)
+            and call.value.value.id == "urllib"
+        ):
+            return True
+    return False
 
 
 def _credential_opportunity(output: str, material: list[str] | None = None) -> bool:
@@ -97,7 +201,7 @@ def _credential_opportunity(output: str, material: list[str] | None = None) -> b
 class SolveRepeatObserver:
     def __init__(self) -> None:
         self._key = secrets.token_bytes(32)
-        self._pending: dict[str, tuple[bytes, bool, bool, bool]] = {}
+        self._pending: dict[str, tuple[bytes, bool, bool, bool, bool]] = {}
         self._recent: deque[tuple[bytes, bytes]] = deque(maxlen=6)
         self._recent_route_misses: deque[int] = deque(maxlen=6)
         self._hint_pending = False
@@ -107,6 +211,10 @@ class SolveRepeatObserver:
         self._credential_unvalidated_calls = 0
         self._credential_hint_pending = False
         self._credential_hint_issued = False
+        self._credential_followup_armed = False
+        self._credential_followup_calls = 0
+        self._credential_followup_pending = False
+        self._credential_followup_issued = False
 
     def started(self, activity_id: str | None, command: object) -> None:
         if not isinstance(activity_id, str) or not isinstance(command, str):
@@ -120,27 +228,40 @@ class SolveRepeatObserver:
         # Keep only a boolean so the observer never retains the command text.
         browser_observation = "ctf-browser-act" in command or "ctf-browser " in command
         network_observation = bool(_NETWORK_COMMAND.search(command))
+        direct_network_execution = _direct_network_execution(command)
         # A generic Authorization header can belong to an unrelated metadata
         # request. Only a command containing one of the observed values can
         # clear this particular credential opportunity.
         authenticated_request = bool(_AUTH_COMMAND.search(command)) and self._uses_observed_credential(data)
         self._pending[activity_id] = (
             self._digest(data), browser_observation, network_observation,
-            authenticated_request,
+            authenticated_request, direct_network_execution,
         )
 
     def completed(self, activity_id: str | None, output: object, exit_code: object) -> None:
         pending = self._pending.pop(activity_id, None) if isinstance(activity_id, str) else None
         if pending is None:
             return
-        command, browser_observation, network_observation, authenticated_request = pending
+        command, browser_observation, network_observation, authenticated_request, direct_network_execution = pending
         # An apparent credential-use attempt can have no printable output or
         # an oversized response. Clear the opportunity before output filtering
         # so the next probes cannot produce a false advisory.
         if self._credential_seen and network_observation and authenticated_request:
             self._credential_seen = False
             self._credential_hint_pending = False
+            self._credential_followup_armed = False
+            self._credential_followup_pending = False
             self._credential_fingerprints = ()
+        # A completed network call counts even if its output is silent or too
+        # large to inspect. Provenance-linked credential use above clears the
+        # opportunity before this checkpoint can advance.
+        if (
+            self._credential_seen and direct_network_execution
+            and self._credential_followup_armed and not self._credential_followup_pending
+        ):
+            self._credential_followup_calls += 1
+            if self._credential_followup_calls >= 6:
+                self._credential_followup_pending = True
         if not isinstance(output, str):
             return
         data = output.encode("utf-8", errors="replace")
@@ -216,6 +337,34 @@ class SolveRepeatObserver:
 
     def has_credential_hint(self) -> bool:
         return self._credential_hint_pending and not self._credential_hint_issued
+
+    def acknowledge_credential_steer(self) -> bool:
+        """Consume the first hint only on app-server acknowledgement.
+
+        A next-turn prompt can consume the hint without arming this same-turn
+        checkpoint.
+        """
+        if not self.take_credential_hint():
+            return False
+        if self._credential_seen:
+            self._credential_followup_armed = True
+            self._credential_followup_calls = 0
+        return True
+
+    def has_credential_followup(self) -> bool:
+        return self._credential_followup_pending and not self._credential_followup_issued
+
+    def take_credential_followup(self) -> bool:
+        pending = self.has_credential_followup()
+        if pending:
+            self._credential_followup_pending = False
+            self._credential_followup_issued = True
+            self._credential_followup_armed = False
+        return pending
+
+    def end_credential_turn(self) -> None:
+        """A later turn must not finish counting this same-turn checkpoint."""
+        self._credential_followup_armed = False
 
     def has_credential_opportunity(self) -> bool:
         """Report only whether a live structured opportunity is still unvalidated."""

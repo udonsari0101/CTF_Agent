@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import sys
 import tempfile
 import unittest
@@ -231,6 +232,141 @@ class ProgressNudgeTests(unittest.TestCase):
             observer.started(str(index), f"curl http://example.invalid/guess/{index}")
             observer.completed(str(index), "HTTP 200", 0)
         self.assertTrue(observer.has_credential_hint())
+
+    def test_second_credential_checkpoint_requires_six_later_root_network_results(self) -> None:
+        def observed() -> SolveRepeatObserver:
+            observer = SolveRepeatObserver()
+            observer.started("live", "curl http://example.invalid/role")
+            observer.completed("live", json.dumps({
+                "access_token": "example-access-token-123456",
+            }), 0)
+            for index in range(3):
+                observer.started(f"early-{index}", f"curl http://example.invalid/early/{index}")
+                observer.completed(f"early-{index}", "HTTP 200", 0)
+            self.assertTrue(observer.has_credential_hint())
+            return observer
+
+        observer = observed()
+        # A next-turn prompt consumes the first hint but is not a same-turn
+        # app-server acknowledgement.
+        self.assertTrue(observer.take_credential_hint())
+        for index in range(6):
+            observer.started(f"later-{index}", f"curl http://example.invalid/later/{index}")
+            observer.completed(f"later-{index}", "HTTP 200", 0)
+        self.assertFalse(observer.has_credential_followup())
+
+        observer = observed()
+        self.assertTrue(observer.acknowledge_credential_steer())
+        observer.started("local", "cat /tmp/notes")
+        observer.completed("local", "HTTP 200", 0)
+        observer.started("child-like", "curl http://example.invalid/child")
+        # An unpaired completion cannot advance the count.
+        observer.completed("unpaired", "HTTP 200", 0)
+        for index in range(5):
+            observer.started(f"later-{index}", f"curl http://example.invalid/later/{index}")
+            observer.completed(f"later-{index}", "HTTP 200", 0)
+            self.assertFalse(observer.has_credential_followup())
+        observer.started("later-5", "curl http://example.invalid/later/5")
+        observer.completed("later-5", "", 0)
+        self.assertTrue(observer.has_credential_followup())
+        self.assertTrue(observer.take_credential_followup())
+        self.assertFalse(observer.take_credential_followup())
+
+        observer = observed()
+        self.assertTrue(observer.acknowledge_credential_steer())
+        for index in range(5):
+            observer.started(f"later-{index}", f"curl http://example.invalid/later/{index}")
+            observer.completed(f"later-{index}", "HTTP 200", 0)
+        observer.end_credential_turn()
+        observer.started("next-turn", "curl http://example.invalid/next")
+        observer.completed("next-turn", "HTTP 200", 0)
+        self.assertFalse(observer.has_credential_followup())
+
+    def test_second_credential_checkpoint_clears_on_provenance_linked_use(self) -> None:
+        observer = SolveRepeatObserver()
+        observer.started("live", "curl http://example.invalid/role")
+        observer.completed("live", json.dumps({
+            "access_token": "example-access-token-123456",
+        }), 0)
+        for index in range(3):
+            observer.started(f"early-{index}", f"curl http://example.invalid/early/{index}")
+            observer.completed(f"early-{index}", "HTTP 200", 0)
+        self.assertTrue(observer.acknowledge_credential_steer())
+        for index in range(5):
+            observer.started(f"later-{index}", f"curl http://example.invalid/later/{index}")
+            observer.completed(f"later-{index}", "HTTP 200", 0)
+        observer.started(
+            "auth", "curl -H 'Authorization: Bearer example-access-token-123456' "
+            "http://example.invalid/known",
+        )
+        observer.completed("auth", "", 0)
+        self.assertFalse(observer.has_credential_opportunity())
+        self.assertFalse(observer.has_credential_followup())
+
+    def test_second_credential_checkpoint_ignores_local_url_prints(self) -> None:
+        observer = SolveRepeatObserver()
+        observer.started("live", "curl http://example.invalid/role")
+        observer.completed("live", json.dumps({
+            "access_token": "example-access-token-123456",
+        }), 0)
+        for index in range(3):
+            observer.started(f"early-{index}", f"curl http://example.invalid/early/{index}")
+            observer.completed(f"early-{index}", "HTTP 200", 0)
+        self.assertTrue(observer.acknowledge_credential_steer())
+        for index in range(6):
+            activity_id = f"print-{index}"
+            observer.started(activity_id, f"printf 'http://example.invalid/{index}\\n'")
+            observer.completed(activity_id, f"http://example.invalid/{index}", 0)
+        self.assertFalse(observer.has_credential_followup())
+        for index in range(6):
+            activity_id = f"network-{index}"
+            observer.started(activity_id, f"curl http://example.invalid/{index}")
+            observer.completed(activity_id, "HTTP 200", 0)
+        self.assertTrue(observer.has_credential_followup())
+
+    def test_second_credential_checkpoint_counts_trusted_wrapped_python_network_calls(self) -> None:
+        observer = SolveRepeatObserver()
+        observer.started("live", "curl http://example.invalid/role")
+        observer.completed("live", json.dumps({
+            "access_token": "example-access-token-123456",
+        }), 0)
+        for index in range(3):
+            observer.started(f"early-{index}", f"curl http://example.invalid/early/{index}")
+            observer.completed(f"early-{index}", "HTTP 200", 0)
+        self.assertTrue(observer.acknowledge_credential_steer())
+
+        def wrapped(script: str) -> str:
+            return "/usr/local/libexec/ctf-command/bash -lc " + shlex.quote(script)
+
+        for index in range(6):
+            activity_id = f"print-{index}"
+            observer.started(activity_id, wrapped(
+                f"printf 'http://example.invalid/{index}\\n'",
+            ))
+            observer.completed(activity_id, f"http://example.invalid/{index}", 0)
+        self.assertFalse(observer.has_credential_followup())
+
+        scripts = [
+            "curl http://example.invalid/known",
+            "python3 -c 'import requests; requests.get(\"http://example.invalid/known\")'",
+            "python3 -c 'import requests; requests.post(\"http://example.invalid/known\")'",
+            "python3 - <<'PY'\nimport httpx\nhttpx.request('GET', 'http://example.invalid/known')\nPY",
+            "python3 - <<'PY'\nimport urllib.request\nurllib.request.urlopen('http://example.invalid/known')\nPY",
+            "python3 -c 'import httpx\nhttpx.get(\"http://example.invalid/known\")'",
+        ]
+        for index, script in enumerate(scripts):
+            activity_id = f"network-{index}"
+            observer.started(activity_id, wrapped(script))
+            observer.completed(activity_id, "HTTP 200", 0)
+            self.assertEqual(observer.has_credential_followup(), index == 5)
+
+    def test_second_credential_classifier_never_fails_job_on_pathological_python(self) -> None:
+        observer = SolveRepeatObserver()
+        script = "python3 -c " + shlex.quote("+" * 10_000 + "1")
+        command = "/usr/local/libexec/ctf-command/bash -lc " + shlex.quote(script)
+        observer.started("pathological", command)
+        observer.completed("pathological", "HTTP 200", 0)
+        self.assertFalse(observer.has_credential_followup())
 
     def test_credential_opportunity_ignores_weak_text_and_auth_use(self) -> None:
         for response in (
@@ -502,6 +638,116 @@ class ProgressNudgeTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_second_credential_steer_is_bounded_and_preserves_busy_queue(self) -> None:
+        async def run(reject_second: bool, terminal_queued: bool) -> None:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+            driver._thread = AsyncMock(return_value="thread-1")
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            timing_rows: list[dict[str, object]] = []
+            driver.timing_reporter = lambda **details: timing_rows.append(details)
+            steers: list[str] = []
+
+            def finish() -> None:
+                driver.notifications.put_nowait({
+                    "method": "turn/completed",
+                    "params": {"threadId": "thread-1", "turn": {
+                        "id": "turn-1", "status": "completed",
+                    }},
+                })
+
+            async def network(activity_id: str, command: str, output: str) -> None:
+                await driver._report_activity(
+                    "started", "shell", "probe", command=command,
+                    agent_id="root", activity_id=activity_id,
+                )
+                await driver._report_activity(
+                    "completed", "shell", "probe", output=output,
+                    exit_code=0, agent_id="root", activity_id=activity_id,
+                )
+
+            async def first_probes() -> None:
+                await asyncio.sleep(0.01)
+                await network("live", "curl http://example.invalid/role", json.dumps({
+                    "api_key": "example-key-long-enough",
+                }))
+                for index in range(3):
+                    await network(
+                        f"early-{index}", f"curl http://example.invalid/early/{index}", "HTTP 200",
+                    )
+
+            async def later_probes() -> None:
+                for index in range(6):
+                    await network(
+                        f"later-{index}", f"curl http://example.invalid/later/{index}", "HTTP 200",
+                    )
+                # Pending provider notifications must still all be consumed.
+                for _ in range(20):
+                    driver.notifications.put_nowait({
+                        "method": "account/rateLimits/updated", "params": {},
+                    })
+                if terminal_queued:
+                    finish()
+
+            async def request(method: str, params: dict[str, object], **_kwargs):
+                if method == "turn/start":
+                    asyncio.create_task(first_probes())
+                    return {"turn": {"id": "turn-1"}}
+                self.assertEqual(method, "turn/steer")
+                message = params["input"][0]["text"]
+                steers.append(message)
+                if len(steers) == 1:
+                    self.assertEqual(message, worker.CREDENTIAL_OPPORTUNITY_ADVISORY)
+                    asyncio.create_task(later_probes())
+                    return {"turnId": "turn-1"}
+                self.assertEqual(message, worker.CREDENTIAL_FOLLOWUP_ADVISORY)
+                if not terminal_queued:
+                    finish()
+                if reject_second:
+                    raise worker.AppServerFailure({"code": "turn_not_active"})
+                return {"turnId": "turn-1"}
+
+            driver.request = request
+            manifest = SimpleNamespace(configuration=driver.configuration, network_enabled=True)
+            await asyncio.wait_for(
+                driver._turn(manifest, "solve", None, asyncio.Event(), self._progress), 2,
+            )
+            self.assertEqual(steers, [
+                worker.CREDENTIAL_OPPORTUNITY_ADVISORY,
+                worker.CREDENTIAL_FOLLOWUP_ADVISORY,
+            ])
+            self.assertEqual(driver.notifications.qsize(), 0)
+            self.assertNotIn("example-key-long-enough", steers[1])
+            row = timing_rows[0]
+            self.assertEqual(row["credential_followup_eligible"], 1)
+            self.assertEqual(row["credential_followup_steer_attempted"], 1)
+            self.assertEqual(row["credential_followup_steer_accepted"], int(not reject_second))
+            self.assertEqual(row["credential_followup_steer_rejected"], int(reject_second))
+            self.assertEqual(driver._solve_repeat_observer.has_credential_followup(), reject_second)
+
+            if reject_second:
+                # A terminal race rejects the steer, leaving a value-free
+                # advisory for the next provider turn in the same thread.
+                async def next_request(method: str, _params: dict[str, object], **_kwargs):
+                    self.assertEqual(method, "turn/start")
+                    finish()
+                    return {"turn": {"id": "turn-1"}}
+
+                driver.request = next_request
+                await driver._turn(
+                    manifest, worker.CREDENTIAL_FOLLOWUP_ADVISORY,
+                    None, asyncio.Event(), self._progress,
+                )
+                self.assertEqual(timing_rows[1]["credential_followup_next_turn_accepted"], 1)
+                self.assertFalse(driver._solve_repeat_observer.has_credential_followup())
+
+        for reject_second, terminal_queued in ((False, False), (True, True)):
+            with self.subTest(reject_second=reject_second, terminal_queued=terminal_queued):
+                asyncio.run(run(reject_second, terminal_queued))
+
     def test_operator_same_turn_guidance_precedes_automatic_credential_advice(self) -> None:
         async def run() -> None:
             driver = worker.CodexAppServer(
@@ -583,6 +829,104 @@ class ProgressNudgeTests(unittest.TestCase):
                 driver._turn(manifest, "solve", None, asyncio.Event(), self._progress), 2,
             )
             self.assertEqual(order, ["user", "auto"])
+
+        asyncio.run(run())
+
+    def test_operator_guidance_precedes_second_credential_checkpoint(self) -> None:
+        async def run() -> None:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+            driver._thread = AsyncMock(return_value="thread-1")
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            order: list[str] = []
+            record = SimpleNamespace(
+                guidance_id="b" * 32, message="USER_SECOND_PRIORITY_MARKER",
+                requested_delivery="same_turn",
+            )
+
+            class Mailbox:
+                pending = False
+                taken = False
+
+                def take_nowait_many(self):
+                    return []
+
+                def has_pending_same_turn(self, *, excluded=None):
+                    return self.pending
+
+                async def next(self, _cancelled, *, excluded=None):
+                    while not self.pending or self.taken:
+                        await asyncio.sleep(0)
+                    self.taken = True
+                    return record
+
+                def delivered(self, _record, _method):
+                    self.pending = False
+
+                def release(self, _record):
+                    self.taken = False
+
+            mailbox = Mailbox()
+            driver.guidance_mailbox = mailbox
+
+            async def network(activity_id: str, command: str, output: str) -> None:
+                await driver._report_activity(
+                    "started", "shell", "probe", command=command,
+                    agent_id="root", activity_id=activity_id,
+                )
+                await driver._report_activity(
+                    "completed", "shell", "probe", output=output,
+                    exit_code=0, agent_id="root", activity_id=activity_id,
+                )
+
+            async def initial() -> None:
+                await asyncio.sleep(0.01)
+                await network("live", "curl http://example.invalid/role", json.dumps({
+                    "api_key": "example-key-long-enough",
+                }))
+                for index in range(3):
+                    await network(
+                        f"early-{index}", f"curl http://example.invalid/early/{index}", "HTTP 200",
+                    )
+
+            async def later() -> None:
+                for index in range(6):
+                    await network(
+                        f"later-{index}", f"curl http://example.invalid/later/{index}", "HTTP 200",
+                    )
+                mailbox.pending = True
+
+            async def request(method: str, params: dict[str, object], **_kwargs):
+                if method == "turn/start":
+                    asyncio.create_task(initial())
+                    return {"turn": {"id": "turn-1"}}
+                self.assertEqual(method, "turn/steer")
+                message = params["input"][0]["text"]
+                if message == worker.CREDENTIAL_OPPORTUNITY_ADVISORY:
+                    order.append("first")
+                    asyncio.create_task(later())
+                elif "USER_SECOND_PRIORITY_MARKER" in message:
+                    order.append("user")
+                else:
+                    self.assertEqual(message, worker.CREDENTIAL_FOLLOWUP_ADVISORY)
+                    order.append("second")
+                    driver.notifications.put_nowait({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-1", "turn": {
+                            "id": "turn-1", "status": "completed",
+                        }},
+                    })
+                return {"turnId": "turn-1"}
+
+            driver.request = request
+            manifest = SimpleNamespace(configuration=driver.configuration, network_enabled=True)
+            await asyncio.wait_for(
+                driver._turn(manifest, "solve", None, asyncio.Event(), self._progress), 2,
+            )
+            self.assertEqual(order, ["first", "user", "second"])
 
         asyncio.run(run())
 

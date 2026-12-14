@@ -7294,6 +7294,9 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             "credential_detected", "credential_hint_eligible",
             "credential_steer_attempted", "credential_steer_accepted",
             "credential_steer_rejected", "credential_next_turn_accepted",
+            "credential_followup_eligible", "credential_followup_steer_attempted",
+            "credential_followup_steer_accepted", "credential_followup_steer_rejected",
+            "credential_followup_next_turn_accepted",
         },
         "agent": common | {"agent_id", "parent_id", "label", "status", "provider", "model"},
         "context_usage": common | {
@@ -7357,6 +7360,9 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             "credential_detected", "credential_hint_eligible",
             "credential_steer_attempted", "credential_steer_accepted",
             "credential_steer_rejected", "credential_next_turn_accepted",
+            "credential_followup_eligible", "credential_followup_steer_attempted",
+            "credential_followup_steer_accepted", "credential_followup_steer_rejected",
+            "credential_followup_next_turn_accepted",
         }
         present_new_fields = new_duration_fields & set(value)
         has_new_buckets = present_new_fields == new_duration_fields
@@ -7380,6 +7386,8 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
                    for key in credential_fields & set(value))
             or value.get("credential_steer_accepted", 0)
                + value.get("credential_steer_rejected", 0) > value.get("credential_steer_attempted", 0)
+            or value.get("credential_followup_steer_accepted", 0)
+               + value.get("credential_followup_steer_rejected", 0) > value.get("credential_followup_steer_attempted", 0)
             or value.get("provider") not in {"codex", "claude"}
             or value.get("outcome") not in {"completed", "cancelled", "provider_failed", "worker_failed"}
             or type(value.get("turn_index")) is not int
