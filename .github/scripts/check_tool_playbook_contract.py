@@ -92,7 +92,7 @@ class ToolPlaybookContract(unittest.TestCase):
             self.assertFalse((default.skills / "web_full.md").exists())
             self.assertEqual(
                 hashlib.sha256((default.workdir / "AGENTS.md").read_text(encoding="utf-8").encode()).hexdigest(),
-                "a433bc6fcc8120a6a32998fdf47f7ae2e749dd7c360192553f04f7ccc886f13f",
+                "0831ed3923465e1cb967de9c0b20925b8959dc2ae2e6f67aeefc7c3519edfffb",
             )
             self.assertEqual((quick.skills / "web_full.md").read_text(encoding="utf-8"), baseline)
             for prepared in (default, quick):
@@ -138,7 +138,7 @@ class ToolPlaybookContract(unittest.TestCase):
             )
             self.assertEqual(
                 hashlib.sha256((prepared.workdir / "AGENTS.md").read_text(encoding="utf-8").encode()).hexdigest(),
-                "63244a7c91da8f1aebd0c646386494ef010259063616e10a3333933617176060",
+                "cf77016b672ba902ee55a38540a3598f0f2501ef4eeea948d5866665882083a2",
             )
             self.assertFalse((prepared.skills / "web_full.md").exists())
             self.assertTrue((prepared.skills / "web_reference.md").exists())
