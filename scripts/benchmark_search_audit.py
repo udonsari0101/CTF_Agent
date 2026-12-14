@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import re
+import shlex
 import sys
 import unicodedata
 from pathlib import Path
@@ -57,6 +58,11 @@ _SOURCE_REPOSITORY_HOSTS = frozenset({
     "github.com", "raw.githubusercontent.com", "gist.github.com",
     "gitlab.com", "codeberg.org", "bitbucket.org", "git.sr.ht",
 })
+_LOCAL_TEXT_SCANNERS = frozenset({"rg", "grep", "egrep", "fgrep"})
+_LOCAL_PIPE_READERS = frozenset({"head", "tail", "sort", "uniq", "wc", "cut"})
+_SCANNER_INDIRECT_EXEC = re.compile(
+    r"(?i)\$\(|`|<\(|/dev/tcp|--pre(?:-glob)?\b|\b(?:curl|wget|python|node|bash|sh|git|xargs|eval)\b"
+)
 
 
 def _fail(message: str) -> None:
@@ -177,6 +183,48 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _shell_url_segments(command: str) -> Iterable[str]:
+    """Inspect each executed shell segment, excluding plain local text scans.
+
+    A URL in an ``rg`` expression is data from a local file, not an opened URL.
+    If shell parsing fails or the scanner may launch another program, retain
+    the original conservative audit behavior.
+    """
+    script = command
+    try:
+        outer = shlex.split(command)
+        if (len(outer) == 3 and Path(outer[0]).name in {"bash", "sh"}
+                and outer[1] in {"-c", "-lc"}):
+            script = outer[2]
+        lexer = shlex.shlex(script, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        yield command
+        return
+
+    # A later shell segment may consume a scanner's output as a URL. Keep the
+    # conservative audit when any segment can launch a network/indirect client.
+    indirect_anywhere = bool(_SCANNER_INDIRECT_EXEC.search(script))
+    groups: list[tuple[list[str], str]] = []
+    group: list[str] = []
+    for token in [*tokens, ";"]:
+        if token in {";", "&", "&&", "|", "||"}:
+            if group:
+                groups.append((group, token))
+                group = []
+        else:
+            group.append(token)
+    for index, (words, separator) in enumerate(groups):
+        scanner = Path(words[0]).name in _LOCAL_TEXT_SCANNERS
+        next_is_local_reader = (
+            index + 1 < len(groups)
+            and Path(groups[index + 1][0][0]).name in _LOCAL_PIPE_READERS
+        )
+        if not scanner or indirect_anywhere or (separator == "|" and not next_is_local_reader):
+            yield " ".join(words)
+
+
 def audit_events(raw: Any, *, titles: Any, aliases: Any = (), target_hosts: Any = (),
                  show_queries: bool = False) -> dict[str, Any]:
     title_names = _names(titles, "titles", required=True)
@@ -219,18 +267,19 @@ def audit_events(raw: Any, *, titles: Any, aliases: Any = (), target_hosts: Any 
         if not text or event.get("phase") not in (None, "started"):
             continue
         commands += 1
-        for url in _URL.findall(text):
-            host = _HOST.match(url)
-            if host and host.group(1).casefold() in targets:
-                continue
-            rule = _classify_external_url(url, title_names, alias_names)
-            # A target or its public mirror may carry the challenge and event
-            # names in its host; only a solution term makes a fetched URL a lookup.
-            if rule in (
-                "title+solution_term", "alias+solution_term",
-                "title+challenge_readme", "title+source_repository", "malformed_url",
-            ):
-                record(event, "shell", rule, url)
+        for segment in _shell_url_segments(text):
+            for url in _URL.findall(segment):
+                host = _HOST.match(url)
+                if host and host.group(1).casefold() in targets:
+                    continue
+                rule = _classify_external_url(url, title_names, alias_names)
+                # A target or its public mirror may carry the challenge and event
+                # names in its host; only a solution term makes a fetched URL a lookup.
+                if rule in (
+                    "title+solution_term", "alias+solution_term",
+                    "title+challenge_readme", "title+source_repository", "malformed_url",
+                ):
+                    record(event, "shell", rule, url)
 
     for entry in searches.values():
         event, text = entry["event"], entry["text"]

@@ -287,6 +287,8 @@ jobs:
         run: python .github/scripts/check_postcontest_migration.py
       - name: Check benchmark report contract
         run: python .github/scripts/check_benchmark_report.py
+      - name: Check benchmark public input gate
+        run: python .github/scripts/check_benchmark_input_gate.py
       - name: Check benchmark solution-lookup audit
         run: python .github/scripts/check_benchmark_search_audit.py
       - name: Check paired benchmark schedule
