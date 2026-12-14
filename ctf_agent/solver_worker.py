@@ -140,6 +140,17 @@ WEB_ROUTE_MISS_ADVISORY = (
     "response difference. Do not request a new remote solely because guessed "
     "routes are absent."
 )
+CREDENTIAL_OPPORTUNITY_ADVISORY = (
+    "The worker observed structured credential-like values in a live network "
+    "response, followed by several network requests without an observed "
+    "authenticated request. Do not dismiss the values merely because they "
+    "look like samples or one field is truncated. Check the first-party "
+    "protocol or response for their scope and required presentation format. "
+    "Then make at most one read-only authenticated request to an observed "
+    "in-scope endpoint and compare it with the unauthenticated control. "
+    "If no such endpoint is known, use a bounded first-party lookup. Never "
+    "send credentials to guessed or unrelated hosts."
+)
 CODEX_ULTRA_MAX_SUBAGENTS = _nonnegative_int_setting("CTF_CODEX_ULTRA_MAX_SUBAGENTS", 2)
 if not 1 <= CODEX_ULTRA_MAX_SUBAGENTS <= 16:
     raise RuntimeError("CTF_CODEX_ULTRA_MAX_SUBAGENTS must be between 1 and 16")
@@ -3347,6 +3358,8 @@ class CodexAppServer:
         self._solve_repeat_observer = SolveRepeatObserver()
         self._route_hint_ready = asyncio.Event()
         self._route_hint_steer_attempted = False
+        self._credential_hint_ready = asyncio.Event()
+        self._credential_hint_steer_attempted = False
         self.guidance_mailbox: GuidanceMailbox | None = None
         self.activity_reporter: Callable[..., Awaitable[None]] | None = None
         self.evidence_reporter: Callable[..., Awaitable[None]] | None = None
@@ -3482,6 +3495,13 @@ class CodexAppServer:
                         and repeat_observer.has_route_hint()
                     ):
                         route_hint_ready.set()
+                    credential_hint_ready = getattr(self, "_credential_hint_ready", None)
+                    if (
+                        credential_hint_ready is not None
+                        and not getattr(self, "_credential_hint_steer_attempted", False)
+                        and repeat_observer.has_credential_hint()
+                    ):
+                        credential_hint_ready.set()
         # This phase measures the first observable root tool result, not merely
         # a provider's completed marker. A silent command still has its exit
         # code; web/file completion markers without output do not qualify.
@@ -4822,6 +4842,8 @@ print(json.dumps(result,separators=(",",":")))
         self._deferred_guidance_ids.clear()
         self._route_hint_steer_attempted = False
         self._route_hint_ready.clear()
+        self._credential_hint_steer_attempted = False
+        self._credential_hint_ready.clear()
         self._turn_delegated_child_threads.clear()
         self._turn_delegated_tool_starts.clear()
         self._turn_root_dispatch_starts.clear()
@@ -4896,6 +4918,7 @@ print(json.dumps(result,separators=(",",":")))
             reader_stopped_task = asyncio.create_task(self.reader_stopped.wait())
             flag_interrupt_task = asyncio.create_task(self._flag_interrupt_ready.wait())
             route_hint_task = asyncio.create_task(self._route_hint_ready.wait())
+            credential_hint_task = asyncio.create_task(self._credential_hint_ready.wait())
             guidance_task = (
                 asyncio.create_task(
                     self.guidance_mailbox.next(
@@ -4912,6 +4935,7 @@ print(json.dumps(result,separators=(",",":")))
                 reader_stopped_task,
                 flag_interrupt_task,
                 route_hint_task,
+                credential_hint_task,
                 *((guidance_task,) if guidance_task is not None else ()),
             )
             done, pending = await asyncio.wait(
@@ -4984,6 +5008,36 @@ print(json.dumps(result,separators=(",",":")))
                         self.guidance_mailbox.release(guidance)
                         raise AppServerFailure({"code": "invalid_response"})
                     self.guidance_mailbox.delivered(guidance, "same_turn")
+                continue
+            if (
+                credential_hint_task in done
+                and notification_task not in done
+                and reader_stopped_task not in done
+                and flag_interrupt_task not in done
+                and self.notifications.empty()
+                and not cancelled.is_set()
+                and not self._flag_interrupt_ready.is_set()
+            ):
+                self._credential_hint_ready.clear()
+                self._credential_hint_steer_attempted = True
+                observer = self._solve_repeat_observer
+                if observer.has_credential_hint():
+                    try:
+                        steered = await self.request(
+                            "turn/steer",
+                            {
+                                "threadId": thread_id,
+                                "expectedTurnId": self.turn_id,
+                                "input": [{"type": "text", "text": CREDENTIAL_OPPORTUNITY_ADVISORY}],
+                                "clientUserMessageId": secrets.token_hex(16),
+                            },
+                            timeout=10,
+                        )
+                    except (AppServerFailure, TimeoutError):
+                        pass
+                    else:
+                        if steered.get("turnId") == self.turn_id:
+                            observer.take_credential_hint()
                 continue
             if (
                 route_hint_task in done
@@ -5692,6 +5746,8 @@ is a fresh isolated job; do not repeat completed work.
                 )
             if current_attempt > 0 and repeat_observer is not None and repeat_observer.take_route_hint():
                 prompt += "\n\n" + WEB_ROUTE_MISS_ADVISORY
+            if current_attempt > 0 and repeat_observer is not None and repeat_observer.take_credential_hint():
+                prompt += "\n\n" + CREDENTIAL_OPPORTUNITY_ADVISORY
             recovery_prompt = ""
             self._last_turn_max_requested = False
             try:

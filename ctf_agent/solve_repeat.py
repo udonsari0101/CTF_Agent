@@ -9,18 +9,84 @@ from __future__ import annotations
 
 from collections import Counter, deque
 import hashlib
+import json
 import re
 import secrets
+
+
+_NETWORK_COMMAND = re.compile(
+    r"https?://|\b(?:curl|wget|httpx|requests|urllib|fetch|ncat|nc)\b",
+    re.IGNORECASE,
+)
+_AUTH_COMMAND = re.compile(
+    r"\b(?:authorization|bearer|aws4-hmac|sigv4|x-api-key)\b|"
+    r"(?:--user|-u)\s+[^\s]+:",
+    re.IGNORECASE,
+)
+_CREDENTIAL_PAIRS = (
+    ({"accesskeyid", "accesskey"}, {"secretaccesskey", "secretkey"}),
+    ({"clientid"}, {"clientsecret"}),
+    ({"username", "user"}, {"password", "passwd"}),
+)
+_CREDENTIAL_SINGLES = {"apikey", "accesstoken", "sessiontoken", "refreshtoken"}
+
+
+def _credential_opportunity(output: str) -> bool:
+    """Recognize structured credential fields without retaining their values."""
+
+    if not 0 < len(output) <= 64 * 1024:
+        return False
+    start = output.find("{")
+    if start < 0:
+        return False
+    try:
+        document, _ = json.JSONDecoder().raw_decode(output[start:])
+    except (TypeError, ValueError):
+        return False
+
+    def inspect(value: object, depth: int) -> bool:
+        if depth > 4:
+            return False
+        if isinstance(value, dict):
+            fields = {
+                re.sub(r"[^a-z0-9]", "", name.casefold()): len(field.strip())
+                for name, field in value.items()
+                if isinstance(name, str) and isinstance(field, str) and len(field.strip()) >= 4
+            }
+            keys = set(fields)
+            if any(keys & first and keys & second for first, second in _CREDENTIAL_PAIRS):
+                return True
+            if any(
+                key in _CREDENTIAL_SINGLES and length >= 16
+                for key, length in fields.items()
+            ):
+                return True
+            return any(inspect(child, depth + 1) for child in value.values())
+        if isinstance(value, list):
+            return any(inspect(child, depth + 1) for child in value[:32])
+        if isinstance(value, str) and value.lstrip().startswith("{") and len(value) <= 64 * 1024:
+            try:
+                nested, _ = json.JSONDecoder().raw_decode(value.lstrip())
+            except (TypeError, ValueError):
+                return False
+            return inspect(nested, depth + 1)
+        return False
+
+    return inspect(document, 0)
 
 
 class SolveRepeatObserver:
     def __init__(self) -> None:
         self._key = secrets.token_bytes(32)
-        self._pending: dict[str, tuple[bytes, bool]] = {}
+        self._pending: dict[str, tuple[bytes, bool, bool, bool]] = {}
         self._recent: deque[tuple[bytes, bytes]] = deque(maxlen=6)
         self._recent_route_misses: deque[int] = deque(maxlen=6)
         self._hint_pending = False
         self._route_hint_pending = False
+        self._credential_seen = False
+        self._credential_unvalidated_calls = 0
+        self._credential_hint_pending = False
+        self._credential_hint_issued = False
 
     def started(self, activity_id: str | None, command: object) -> None:
         if not isinstance(activity_id, str) or not isinstance(command, str):
@@ -33,13 +99,26 @@ class SolveRepeatObserver:
         # Browser network logs can include automatic favicon and asset 404s.
         # Keep only a boolean so the observer never retains the command text.
         browser_observation = "ctf-browser-act" in command or "ctf-browser " in command
-        self._pending[activity_id] = (self._digest(data), browser_observation)
+        network_observation = bool(_NETWORK_COMMAND.search(command))
+        authenticated_request = bool(_AUTH_COMMAND.search(command))
+        self._pending[activity_id] = (
+            self._digest(data), browser_observation, network_observation,
+            authenticated_request,
+        )
 
     def completed(self, activity_id: str | None, output: object, exit_code: object) -> None:
         pending = self._pending.pop(activity_id, None) if isinstance(activity_id, str) else None
-        if pending is None or not isinstance(output, str):
+        if pending is None:
             return
-        command, browser_observation = pending
+        command, browser_observation, network_observation, authenticated_request = pending
+        # An apparent credential-use attempt can have no printable output or
+        # an oversized response. Clear the opportunity before output filtering
+        # so the next probes cannot produce a false advisory.
+        if self._credential_seen and network_observation and authenticated_request:
+            self._credential_seen = False
+            self._credential_hint_pending = False
+        if not isinstance(output, str):
+            return
         data = output.encode("utf-8", errors="replace")
         if not data or len(data) > 1024 * 1024:
             return
@@ -67,6 +146,19 @@ class SolveRepeatObserver:
         if prior_route_misses < 3 <= sum(self._recent_route_misses):
             self._route_hint_pending = True
 
+        if (
+            not self._credential_hint_issued
+            and network_observation
+            and _credential_opportunity(output)
+        ):
+            self._credential_seen = True
+            self._credential_unvalidated_calls = 0
+        elif self._credential_seen and network_observation:
+            if not self._credential_hint_pending:
+                self._credential_unvalidated_calls += 1
+                if self._credential_unvalidated_calls >= 3:
+                    self._credential_hint_pending = True
+
     def take_hint(self) -> bool:
         pending = self._hint_pending
         self._hint_pending = False
@@ -83,6 +175,16 @@ class SolveRepeatObserver:
         A failed or unsupported steer leaves the hint for the next turn.
         """
         return self._route_hint_pending
+
+    def take_credential_hint(self) -> bool:
+        pending = self._credential_hint_pending and not self._credential_hint_issued
+        if pending:
+            self._credential_hint_pending = False
+            self._credential_hint_issued = True
+        return pending
+
+    def has_credential_hint(self) -> bool:
+        return self._credential_hint_pending and not self._credential_hint_issued
 
     def _digest(self, value: bytes) -> bytes:
         return hashlib.blake2s(value, key=self._key, digest_size=16).digest()

@@ -183,6 +183,211 @@ class ProgressNudgeTests(unittest.TestCase):
             with self.subTest(reject_steer=reject_steer):
                 asyncio.run(run(reject_steer))
 
+    def test_credential_opportunity_requires_live_structure_and_bounded_calls(self) -> None:
+        observer = SolveRepeatObserver()
+        credential_response = "200 " + json.dumps({
+            "content": json.dumps({
+                "AccessKeyId": "ASIAEXAMPLE123456",
+                "SecretAccessKey": "example-secret-value",
+                "Token": "(truncated)",
+            }),
+            "status_code": 200,
+        })
+        observer.started("docs", "cat docs/example.json")
+        observer.completed("docs", credential_response, 0)
+        for index in range(3):
+            activity_id = f"before-{index}"
+            observer.started(activity_id, f"curl http://example.invalid/before/{index}")
+            observer.completed(activity_id, "HTTP 200 ordinary content", 0)
+        self.assertFalse(observer.has_credential_hint())
+
+        observer.started("live", "python -c 'import requests; requests.get(\"http://example.invalid/role\")'")
+        observer.completed("live", credential_response, 0)
+        for index in range(2):
+            activity_id = f"after-{index}"
+            observer.started(activity_id, f"curl http://example.invalid/guess/{index}")
+            observer.completed(activity_id, "HTTP 200 ordinary content", 0)
+        self.assertFalse(observer.has_credential_hint())
+        observer.started("after-2", "curl http://example.invalid/guess/2")
+        observer.completed("after-2", "HTTP 200 ordinary content", 0)
+        self.assertTrue(observer.has_credential_hint())
+        self.assertTrue(observer.take_credential_hint())
+        self.assertFalse(observer.take_credential_hint())
+
+    def test_credential_opportunity_ignores_weak_text_and_auth_use(self) -> None:
+        for response in (
+            "AccessKeyId=example SecretAccessKey=example",
+            json.dumps({"Token": "short"}),
+            "200 " + json.dumps({"content": json.dumps({
+                "client_id": "client-example", "client_secret": "secret-example",
+            })}) + (" " * 65536),
+        ):
+            observer = SolveRepeatObserver()
+            observer.started("live", "curl http://example.invalid/role")
+            observer.completed("live", response, 0)
+            for index in range(3):
+                observer.started(str(index), f"curl http://example.invalid/{index}")
+                observer.completed(str(index), "HTTP 200", 0)
+            self.assertFalse(observer.has_credential_hint())
+
+        observer = SolveRepeatObserver()
+        observer.started("live", "curl http://example.invalid/role")
+        observer.completed("live", json.dumps({
+            "client_id": "client-example", "client_secret": "secret-example",
+        }), 0)
+        observer.started("auth", "curl -H 'Authorization: Bearer example' http://example.invalid/known")
+        observer.completed("auth", "HTTP 200", 0)
+        for index in range(3):
+            observer.started(str(index), f"curl http://example.invalid/{index}")
+            observer.completed(str(index), "HTTP 200", 0)
+        self.assertFalse(observer.has_credential_hint())
+
+    def test_silent_or_large_authenticated_result_clears_credential_opportunity(self) -> None:
+        for auth_output in ("", "X" * (1024 * 1024 + 1)):
+            with self.subTest(output_length=len(auth_output)):
+                observer = SolveRepeatObserver()
+                observer.started("live", "curl http://example.invalid/role")
+                observer.completed("live", json.dumps({
+                    "client_id": "client-example",
+                    "client_secret": "secret-example",
+                }), 0)
+                observer.started(
+                    "auth",
+                    "curl -H 'Authorization: Bearer example' http://example.invalid/known",
+                )
+                observer.completed("auth", auth_output, 0)
+                for index in range(3):
+                    observer.started(str(index), f"curl http://example.invalid/{index}")
+                    observer.completed(str(index), "HTTP 200", 0)
+                self.assertFalse(observer.has_credential_hint())
+
+    def test_credential_opportunity_steers_once_without_secret_and_falls_back(self) -> None:
+        async def run(reject_steer: bool) -> None:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+            driver._thread = AsyncMock(return_value="thread-1")
+            driver._sandbox_parameters = lambda *_args, **_kwargs: {}
+            steers: list[dict[str, object]] = []
+
+            async def report_progress(_code: str) -> None:
+                pass
+
+            async def feed() -> None:
+                await asyncio.sleep(0.01)
+                events = [(
+                    "live",
+                    "curl http://example.invalid/role",
+                    json.dumps({"api_key": "example-key-long-enough"}),
+                )]
+                events.extend(
+                    (f"guess-{index}", f"curl http://example.invalid/guess/{index}", "HTTP 200")
+                    for index in range(3)
+                )
+                for activity_id, command, output in events:
+                    await driver._report_activity(
+                        "started", "shell", "probe", command=command,
+                        agent_id="root", activity_id=activity_id,
+                    )
+                    await driver._report_activity(
+                        "completed", "shell", "probe", output=output,
+                        exit_code=0, agent_id="root", activity_id=activity_id,
+                    )
+
+            async def request(method: str, params: dict[str, object], **_kwargs):
+                if method == "turn/start":
+                    asyncio.create_task(feed())
+                    return {"turn": {"id": "turn-1"}}
+                self.assertEqual(method, "turn/steer")
+                steers.append(params)
+                driver.notifications.put_nowait({
+                    "method": "turn/completed",
+                    "params": {"threadId": "thread-1", "turn": {
+                        "id": "turn-1", "status": "completed",
+                    }},
+                })
+                if reject_steer:
+                    raise worker.AppServerFailure({"code": "unsupported_method"})
+                return {"turnId": "turn-1"}
+
+            driver.request = request
+            manifest = SimpleNamespace(configuration=driver.configuration, network_enabled=True)
+            result = await asyncio.wait_for(
+                driver._turn(manifest, "solve", None, asyncio.Event(), report_progress), 2,
+            )
+            self.assertEqual(result, {})
+            self.assertEqual(len(steers), 1)
+            hint = steers[0]["input"][0]["text"]
+            self.assertIn("read-only authenticated request", hint)
+            self.assertNotIn("example-key-long-enough", hint)
+            self.assertEqual(driver._solve_repeat_observer.has_credential_hint(), reject_steer)
+
+        for reject_steer in (False, True):
+            with self.subTest(reject_steer=reject_steer):
+                asyncio.run(run(reject_steer))
+
+    def test_credential_opportunity_rejected_steer_reaches_next_turn(self) -> None:
+        observer = self.driver._solve_repeat_observer = SolveRepeatObserver()
+        observer.started("live", "curl http://example.invalid/role")
+        observer.completed("live", json.dumps({
+            "client_id": "client-example", "client_secret": "secret-example",
+        }), 0)
+        for index in range(3):
+            observer.started(str(index), f"curl http://example.invalid/guess/{index}")
+            observer.completed(str(index), "HTTP 200", 0)
+        self.assertTrue(observer.has_credential_hint())
+        prompts: list[str] = []
+
+        async def turn(_manifest, prompt, _schema, _cancelled, _progress):
+            prompts.append(prompt)
+            return {} if len(prompts) == 1 else {"flag": "CTF{verified}"}
+
+        result, error = self._run(turn)
+        self.assertIsNone(error)
+        self.assertEqual(result["flag"], "CTF{verified}")
+        self.assertNotIn("structured credential-like values", prompts[0])
+        self.assertIn("structured credential-like values", prompts[1])
+        self.assertFalse(observer.has_credential_hint())
+
+    def test_child_shell_credentials_do_not_trigger_root_advisory(self) -> None:
+        async def run() -> None:
+            driver = worker.CodexAppServer(
+                self.challenge, self.challenge,
+                ModelConfiguration("codex", "gpt-6-sol", "high"),
+                command_prefix=["codex"],
+            )
+            driver.agent_nodes["child"] = {}
+            await driver._report_activity(
+                "started", "shell", "child probe",
+                command="curl http://example.invalid/role",
+                agent_id="child", activity_id="child-live",
+            )
+            await driver._report_activity(
+                "completed", "shell", "child probe",
+                output=json.dumps({
+                    "client_id": "client-example",
+                    "client_secret": "secret-example",
+                }),
+                exit_code=0, agent_id="child", activity_id="child-live",
+            )
+            for index in range(3):
+                activity_id = f"root-{index}"
+                await driver._report_activity(
+                    "started", "shell", "root probe",
+                    command=f"curl http://example.invalid/guess/{index}",
+                    agent_id="root", activity_id=activity_id,
+                )
+                await driver._report_activity(
+                    "completed", "shell", "root probe",
+                    output="HTTP 200", exit_code=0,
+                    agent_id="root", activity_id=activity_id,
+                )
+            self.assertFalse(driver._solve_repeat_observer.has_credential_hint())
+
+        asyncio.run(run())
+
     def test_ultra_limits_concurrent_children_without_disabling_delegation(self) -> None:
         self.driver.command_prefix = ["codex"]
         self.driver.configuration = ModelConfiguration("codex", "gpt-6-sol", "ultra")
