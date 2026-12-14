@@ -287,6 +287,8 @@ jobs:
         run: python .github/scripts/check_postcontest_migration.py
       - name: Check benchmark report contract
         run: python .github/scripts/check_benchmark_report.py
+      - name: Check benchmark public input gate
+        run: python .github/scripts/check_benchmark_input_gate.py
       - name: Check benchmark solution-lookup audit
         run: python .github/scripts/check_benchmark_search_audit.py
       - name: Check paired benchmark schedule
@@ -301,6 +303,8 @@ jobs:
         run: python .github/scripts/check_solver_worker_status_recovery.py
       - name: Check solver failure diagnostics
         run: python .github/scripts/check_solver_failure_diagnostics.py
+      - name: Check provider retry recovery
+        run: python .github/scripts/check_provider_retry_recovery.py
       - name: Check Claude API limit classification
         run: python .github/scripts/check_claude_api_failure.py
       - name: Check solve workspace input copy integrity
@@ -329,6 +333,8 @@ jobs:
         run: python .github/scripts/check_submit_flag_source_candidate.py
       - name: Check solver timing milestones
         run: python .github/scripts/check_solver_timing.py
+      - name: Check private provider turn timing
+        run: python .github/scripts/check_provider_turn_timing.py
       - name: Check challenge solve-time sorting
         run: python .github/scripts/check_challenge_solve_sort.py
       - name: Check bulk challenge controls
@@ -361,14 +367,30 @@ jobs:
         run: python .github/scripts/check_cli_version_monitor.py
       - name: Check tool playbook contract
         run: python .github/scripts/check_tool_playbook_contract.py
+      - name: Check detached guest lifecycle
+        run: python .github/scripts/check_ctf_guest.py
+      - name: Check opt-in guest FIFO input
+        run: python .github/scripts/check_ctf_guest_fifo.py
+      - name: Check resumable guest file upload
+        run: python .github/scripts/check_ctf_guest_upload.py
+      - name: Check interactive pwn guest session
+        run: python .github/scripts/check_pwn_tmux_session.py
+      - name: Check opt-in web entry variant
+        run: python .github/scripts/check_web_entry_variant.py
       - name: Check job-local Chromium profile isolation
         run: python .github/scripts/check_ctf_browser_sessions.py
       - name: Check bounded browser API observations
         run: python .github/scripts/check_ctf_browser_api_capture.py
+      - name: Check browser popup page recovery
+        run: python .github/scripts/check_ctf_browser_popup.py
+      - name: Check bounded browser evaluation
+        run: python .github/scripts/check_ctf_browser_evaluate_timeout.py
+      - name: Check opt-in browser sessionStorage persistence
+        run: python .github/scripts/check_ctf_browser_session_storage.py
       - name: Check scripts and local stack
         run: |
           python -m compileall -q ctf_agent deploy/local-compose.py deploy/local_runtime.py scripts/package_local_release.py
-          python -m py_compile deploy/ctf-browser-act deploy/image-smoke.py
+          python -m py_compile deploy/ctf-browser-act deploy/ctf-guest deploy/image-smoke.py
           python -m py_compile installer/installer/uninstall.py installer/installer/storage_control.py
           for script in ctf_agent/web/*.js ctf_agent/web/i18n/*.js; do node --check "$script"; done
           bash -n installer/installer/install.sh

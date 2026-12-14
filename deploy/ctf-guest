@@ -1,0 +1,940 @@
+#!/usr/local/libexec/ctf-command/python
+"""Keep one job-local emulator process observable across solver tool calls.
+
+The worker's private PID namespace terminates every remaining process when the
+job ends. This helper only manages processes started in the current solve
+directory and never reads or writes provider credentials.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from contextlib import redirect_stdout
+import errno
+import fcntl
+import gzip
+import hashlib
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")
+LOG_NAME = re.compile(r"serial-[0-9]+\.log\Z")
+CURSOR = re.compile(r"(serial-[0-9]+):([0-9]+)\Z")
+MAX_MARKER = 256
+MAX_WAIT = 30.0
+MAX_LOG_SCAN = 64 * 1024 * 1024
+MAX_SEND = 4096
+MAX_CAPTURE = 65536
+MAX_UPLOAD_SOURCE = 16 * 1024 * 1024
+MAX_UPLOAD_ENCODED = 1024 * 1024
+UPLOAD_CHUNK = 2048
+MAX_UPLOAD_CALL = 25.0
+UPLOAD_DEST = re.compile(r"/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\Z")
+DEAD_PROCESS_STATES = {"Z", "X", "x"}
+
+
+def _directory(path: Path) -> None:
+    if path.exists() or path.is_symlink():
+        details = path.lstat()
+        if not stat.S_ISDIR(details.st_mode) or stat.S_ISLNK(details.st_mode):
+            raise ValueError(f"unsafe state directory: {path}")
+    else:
+        path.mkdir(mode=0o700)
+
+
+def _paths(name: str) -> tuple[Path, Path, Path]:
+    if not NAME.fullmatch(name):
+        raise ValueError("guest name must use 1-40 ASCII letters, digits, _ or -")
+    workdir = Path.cwd()
+    if not (workdir / "AGENTS.md").is_file() and not (workdir / "CLAUDE.md").is_file():
+        raise ValueError("run ctf-guest from the challenge workdir")
+    temporary = workdir / "tmp"
+    _directory(temporary)
+    guests = temporary / "guests"
+    _directory(guests)
+    directory = guests / name
+    _directory(directory)
+    return directory, directory / ".lock", directory / "state.json"
+
+
+def _lock(path: Path):
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    lock = os.fdopen(fd, "r+b", buffering=0)
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    return lock
+
+
+def _read_state(path: Path) -> dict[str, object] | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("unsafe guest state file")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(value, dict)
+        or type(value.get("pid")) is not int
+        or type(value.get("start_ticks")) is not int
+        or type(value.get("started_monotonic")) not in {int, float}
+        or not isinstance(value.get("log"), str)
+        or not LOG_NAME.fullmatch(value["log"])
+    ):
+        raise ValueError("invalid guest state file")
+    if value.get("stdin") == "fifo":
+        identity = value.get("stdin_id")
+        if (not isinstance(identity, list) or len(identity) != 2
+                or any(type(item) is not int or item < 0 for item in identity)):
+            raise ValueError("invalid guest FIFO identity")
+    elif "stdin" in value:
+        raise ValueError("invalid guest input mode")
+    return value
+
+
+def _upload_path(directory: Path) -> Path:
+    return directory / "upload.json"
+
+
+def _read_upload_state(path: Path) -> dict[str, object] | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("unsafe guest upload state file")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(value, dict)
+            or not isinstance(value.get("token"), str)
+            or not re.fullmatch(r"[0-9a-f]{16}", value["token"])
+            or not isinstance(value.get("guest_log"), str)
+            or not LOG_NAME.fullmatch(value["guest_log"])
+            or not isinstance(value.get("source"), str)
+            or not isinstance(value.get("dest"), str)
+            or not UPLOAD_DEST.fullmatch(value["dest"])
+            or not isinstance(value.get("source_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", value["source_sha256"])
+            or not isinstance(value.get("encoding"), str)
+            or value["encoding"] not in {"plain", "gzip"}
+            or type(value.get("source_size")) is not int
+            or not 0 <= value["source_size"] <= MAX_UPLOAD_SOURCE
+            or type(value.get("encoded_size")) is not int
+            or not 0 <= value["encoded_size"] <= MAX_UPLOAD_ENCODED
+            or type(value.get("next_chunk")) is not int
+            or not 0 <= value["next_chunk"] <= (value["encoded_size"] + UPLOAD_CHUNK - 1) // UPLOAD_CHUNK
+            or value.get("phase") not in {"preflight", "chunks", "finalize"}):
+        raise ValueError("invalid guest upload state file")
+    return value
+
+
+def _write_upload_state(path: Path, value: dict[str, object]) -> None:
+    temporary = path.with_name(f"upload-{secrets.token_hex(8)}.json")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(value, output, separators=(",", ":"))
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _remove_upload_state(path: Path) -> None:
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(details.st_mode):
+        raise ValueError("guest upload state path is a directory")
+    path.unlink()  # Never follows a malformed or substituted state-file link.
+
+
+def _upload_call_lock(path: Path):
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    lock = os.fdopen(fd, "r+b", buffering=0)
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        lock.close()
+        raise ValueError("another upload call is already running for this guest") from error
+    return lock
+
+
+def _write_state(path: Path, value: dict[str, object]) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(value, output, separators=(",", ":"))
+
+
+def _process_info(pid: int) -> tuple[int, str, int] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        fields = raw[raw.rfind(") ") + 2 :].split()
+        return int(fields[19]), fields[0], int(fields[3])  # start time, state, session ID.
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _process_start_ticks(pid: int) -> int | None:
+    info = _process_info(pid)
+    return info[0] if info is not None else None
+
+
+def _alive(state: dict[str, object]) -> bool:
+    expected = state["start_ticks"]
+    info = _process_info(state["pid"])
+    return (expected is not None and info is not None and info[0] == expected
+            and info[2] == state["pid"] and info[1] not in DEAD_PROCESS_STATES)
+
+
+def _group_exists(group_id: int) -> bool:
+    try:
+        os.killpg(group_id, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _same_guest_group(state: dict[str, object]) -> bool:
+    pid = state["pid"]
+    current = _process_info(pid)
+    if current is not None:
+        if current[0] != state["start_ticks"] or current[2] != pid:
+            return False
+        if current[1] not in DEAD_PROCESS_STATES:
+            return True
+    # A wrapper can create a new process group while retaining this session.
+    # Linux reserves the session ID while its children remain, even if the
+    # original leader has exited or become a zombie.
+    return bool(_session_live_groups(pid))
+
+
+def _log_path(directory: Path, state: dict[str, object]) -> Path:
+    path = directory / state["log"]
+    if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("unsafe guest serial log")
+    return path
+
+
+def _cursor(state: dict[str, object], offset: int) -> str:
+    return f"{str(state['log'])[:-4]}:{offset}"
+
+
+def _cursor_offset(directory: Path, state: dict[str, object], cursor: str) -> int:
+    match = CURSOR.fullmatch(cursor)
+    if match is None or match.group(1) + ".log" != state["log"]:
+        raise ValueError("guest cursor is invalid or belongs to another boot")
+    offset = int(match.group(2))
+    size = _log_path(directory, state).stat().st_size
+    if offset > size:
+        raise ValueError("guest cursor exceeds the current serial log")
+    return offset
+
+
+def _fifo_path(directory: Path) -> Path:
+    return directory / "stdin.fifo"
+
+
+def _fifo_info(path: Path) -> os.stat_result:
+    details = path.lstat()
+    if (not stat.S_ISFIFO(details.st_mode) or details.st_uid != os.geteuid()
+            or stat.S_IMODE(details.st_mode) & 0o077):
+        raise ValueError("unsafe guest input FIFO")
+    return details
+
+
+def _check_fifo_fd(path: Path, fd: int) -> None:
+    path_info = _fifo_info(path)
+    fd_info = os.fstat(fd)
+    if (not stat.S_ISFIFO(fd_info.st_mode) or fd_info.st_uid != os.geteuid()
+            or (fd_info.st_dev, fd_info.st_ino) != (path_info.st_dev, path_info.st_ino)):
+        raise ValueError("guest input FIFO changed during access")
+
+
+def _remove_fifo(directory: Path) -> None:
+    path = _fifo_path(directory)
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(details.st_mode):
+        raise ValueError("guest input path is a directory")
+    path.unlink()
+
+
+def _log_tail(
+    directory: Path, state: dict[str, object], limit: int = 4096,
+    after: int = 0,
+) -> bytes:
+    path = _log_path(directory, state)
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        stream.seek(max(after, stream.tell() - limit), os.SEEK_SET)
+        return stream.read(limit)
+
+
+def _scan_log(
+    directory: Path, state: dict[str, object], marker: bytes,
+    offset: int, overlap: bytes,
+) -> tuple[bool, int, bytes]:
+    path = _log_path(directory, state)
+    size = path.stat().st_size
+    if size < offset:
+        raise ValueError("guest serial log was truncated during wait")
+    if size - offset > MAX_LOG_SCAN:
+        raise ValueError(
+            f"guest serial log scan exceeds {MAX_LOG_SCAN} bytes; "
+            f"resume with --after cursor={_cursor(state, size)}"
+        )
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        while offset < size:
+            chunk = stream.read(min(65536, size - offset))
+            if not chunk:
+                break
+            chunk_start = offset
+            offset += len(chunk)
+            sample = overlap + chunk
+            position = sample.find(marker)
+            if position >= 0:
+                match_end = chunk_start - len(overlap) + position + len(marker)
+                return True, match_end, b""
+            overlap = sample[-(len(marker) - 1):] if len(marker) > 1 else b""
+    return False, offset, overlap
+
+
+def _session_live_groups(session_id: int) -> set[int]:
+    groups: set[int] = set()
+    for item in Path("/proc").iterdir():
+        if not item.name.isdigit():
+            continue
+        try:
+            raw = (item / "stat").read_text(encoding="ascii")
+            fields = raw[raw.rfind(") ") + 2 :].split()
+            if int(fields[3]) == session_id and fields[0] not in DEAD_PROCESS_STATES:
+                groups.add(int(fields[2]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return groups
+
+
+def _report_tail(directory: Path, state: dict[str, object], after: int = 0) -> None:
+    tail = _log_tail(directory, state, after=after)
+    if tail:
+        print("--- serial log tail ---")
+        print(tail.decode("utf-8", errors="replace"))
+
+
+def _launch_directory(value: str | None) -> Path:
+    root = Path.cwd().resolve(strict=True)
+    if value is None:
+        return root
+    if not value or Path(value).is_absolute() or ".." in Path(value).parts:
+        raise ValueError("guest cwd must be a relative directory inside the challenge workdir")
+    directory = root
+    for part in Path(value).parts:
+        if part == ".":
+            continue
+        directory = directory / part
+        try:
+            details = directory.lstat()
+        except FileNotFoundError as error:
+            raise ValueError("guest cwd directory does not exist") from error
+        if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
+            raise ValueError("guest cwd cannot contain a link or non-directory")
+    return directory
+
+
+def _start(name: str, command: list[str], stdin_mode: str = "null", cwd: str | None = None) -> int:
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        raise ValueError("start requires a command after --")
+    launch_directory = _launch_directory(cwd)
+    directory, lock_path, state_path = _paths(name)
+    with _upload_call_lock(directory / ".upload-call.lock"), _lock(lock_path):
+        previous = _read_state(state_path)
+        if previous is not None and _same_guest_group(previous):
+            raise ValueError(f"guest {name} is already running; stop it before relaunch")
+        if previous is not None:
+            state_path.unlink()  # stale PID; never signal it
+        _remove_upload_state(_upload_path(directory))
+        if stdin_mode == "fifo" or (previous is not None and previous.get("stdin") == "fifo"):
+            _remove_fifo(directory)
+        log_name = f"serial-{time.time_ns()}.log"
+        log_path = directory / log_name
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        stdin_fd = None
+        stdin_identity = None
+        fifo_created = False
+        try:
+            if stdin_mode == "fifo":
+                fifo = _fifo_path(directory)
+                os.mkfifo(fifo, 0o600)
+                fifo_created = True
+                stdin_fd = os.open(fifo, os.O_RDWR | os.O_NOFOLLOW)
+                _check_fifo_fd(fifo, stdin_fd)
+                os.fchmod(stdin_fd, 0o600)
+                fifo_info = os.fstat(stdin_fd)
+                stdin_identity = [fifo_info.st_dev, fifo_info.st_ino]
+            process = subprocess.Popen(
+                command, stdin=stdin_fd if stdin_fd is not None else subprocess.DEVNULL,
+                stdout=fd,
+                stderr=subprocess.STDOUT, cwd=launch_directory,
+                start_new_session=True, close_fds=True,
+            )
+        except BaseException:
+            try:
+                if fifo_created:
+                    _remove_fifo(directory)
+            finally:
+                log_path.unlink()
+            raise
+        finally:
+            os.close(fd)
+            if stdin_fd is not None:
+                os.close(stdin_fd)
+        start_ticks = _process_start_ticks(process.pid)
+        if start_ticks is None:
+            if _group_exists(process.pid):
+                os.killpg(process.pid, signal.SIGKILL)
+            if stdin_mode == "fifo":
+                _remove_fifo(directory)
+            raise ValueError("guest process identity could not be recorded")
+        state = {
+            "pid": process.pid,
+            "start_ticks": start_ticks,
+            "started_monotonic": time.monotonic(),
+            "log": log_name,
+        }
+        if stdin_mode == "fifo":
+            state["stdin"] = "fifo"
+            state["stdin_id"] = stdin_identity
+        try:
+            _write_state(state_path, state)
+        except BaseException:
+            if _group_exists(process.pid):
+                os.killpg(process.pid, signal.SIGKILL)
+            if stdin_mode == "fifo":
+                _remove_fifo(directory)
+            raise
+    suffix = " stdin=fifo" if stdin_mode == "fifo" else ""
+    print(f"guest={name} pid={process.pid} log={log_path}{suffix}")
+    return 0
+
+
+def _status(name: str) -> int:
+    directory, _, state_path = _paths(name)
+    state = _read_state(state_path)
+    if state is None:
+        print(f"guest={name} state=absent")
+        return 4
+    running = _same_guest_group(state)
+    print(f"guest={name} state={'running' if running else 'dead'} pid={state['pid']} log={directory / state['log']}")
+    return 0 if running else 4
+
+
+def _wait(name: str, marker: str, deadline: float, after: str | None = None) -> int:
+    if not marker or len(marker.encode("utf-8")) > MAX_MARKER:
+        raise ValueError("marker must be 1-256 UTF-8 bytes")
+    if not 0 <= deadline <= MAX_WAIT:
+        raise ValueError(f"deadline must be between 0 and {MAX_WAIT:g} seconds")
+    directory, _, state_path = _paths(name)
+    state = _read_state(state_path)
+    if state is None:
+        print(f"guest={name} state=absent")
+        return 4
+    marker_bytes = marker.encode("utf-8")
+    until = time.monotonic() + deadline
+    initial_offset = _cursor_offset(directory, state, after) if after is not None else 0
+    offset = initial_offset
+    overlap = b""
+    while True:
+        running = _same_guest_group(state)
+        expired = time.monotonic() >= until
+        found, offset, overlap = _scan_log(directory, state, marker_bytes, offset, overlap)
+        if found:
+            elapsed = max(0, time.monotonic() - state["started_monotonic"])
+            suffix = f" match_end={offset} cursor={_cursor(state, offset)}" if after is not None else ""
+            print(f"guest={name} marker=observed elapsed_s={elapsed:.2f}{suffix}; verify target behavior separately")
+            return 0
+        if not running:
+            retry_offset = max(initial_offset, offset - (MAX_MARKER - 1))
+            suffix = f" cursor={_cursor(state, retry_offset)}" if after is not None else ""
+            print(f"guest={name} state=dead before marker{suffix}")
+            _report_tail(directory, state, after=initial_offset)
+            return 4
+        if expired:
+            retry_offset = max(initial_offset, offset - (MAX_MARKER - 1))
+            suffix = f" cursor={_cursor(state, retry_offset)}" if after is not None else ""
+            print(f"guest={name} state=running marker=absent deadline_s={deadline:g}{suffix}")
+            _report_tail(directory, state, after=initial_offset)
+            return 3
+        time.sleep(max(0.0, min(0.2, until - time.monotonic())))
+
+
+def _send(name: str, text: str | None, encoded: str | None, no_newline: bool,
+          upload_token: str | None = None) -> int:
+    if text is not None:
+        if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in text):
+            raise ValueError("text input contains a control character; use --hex for raw bytes")
+        payload = text.encode("utf-8") + (b"" if no_newline else b"\n")
+    else:
+        if no_newline:
+            raise ValueError("--no-newline applies only to --text")
+        if not encoded or len(encoded) % 2 or not re.fullmatch(r"[0-9a-fA-F]+", encoded):
+            raise ValueError("--hex requires nonempty even-length hexadecimal bytes")
+        payload = bytes.fromhex(encoded)
+    if not payload or len(payload) > MAX_SEND:
+        raise ValueError(f"input must contain 1-{MAX_SEND} bytes")
+
+    directory, lock_path, state_path = _paths(name)
+    with _lock(lock_path):
+        state = _read_state(state_path)
+        if state is None:
+            print(f"guest={name} state=absent")
+            return 4
+        if state.get("stdin") != "fifo":
+            raise ValueError("guest was not started with --stdin fifo")
+        if not _same_guest_group(state):
+            print(f"guest={name} state=dead input=unavailable")
+            return 4
+        upload = _read_upload_state(_upload_path(directory))
+        stale_upload = upload is not None and upload["guest_log"] != state["log"]
+        if upload_token is None and upload is not None and not stale_upload:
+            raise ValueError("guest upload is active; finish or reset it before sending other input")
+        if upload_token is not None and (
+                upload is None or stale_upload or upload["token"] != upload_token):
+            raise ValueError("guest upload state or boot changed during transfer")
+        fifo = _fifo_path(directory)
+        expected_identity = tuple(state["stdin_id"])
+        fifo_info = _fifo_info(fifo)
+        if (fifo_info.st_dev, fifo_info.st_ino) != expected_identity:
+            raise ValueError("guest input FIFO was replaced")
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        except OSError as error:
+            if error.errno in {errno.ENXIO, errno.EPIPE}:
+                if _same_guest_group(state):
+                    print(f"guest={name} state=running input=closed")
+                    return 5
+                print(f"guest={name} state=dead input=unavailable")
+                return 4
+            raise
+        try:
+            _check_fifo_fd(fifo, fd)
+            fifo_info = os.fstat(fd)
+            if (fifo_info.st_dev, fifo_info.st_ino) != expected_identity:
+                raise ValueError("guest input FIFO was replaced")
+            if len(payload) > os.fpathconf(fd, "PC_PIPE_BUF"):
+                raise ValueError("input exceeds this FIFO's atomic write limit")
+            log = _log_path(directory, state)
+            offset = log.stat().st_size
+            cursor = _cursor(state, offset)
+            try:
+                sent = os.write(fd, payload)
+            except BlockingIOError:
+                print(f"guest={name} sent=0 cursor={cursor} input=backpressure")
+                return 5
+            except BrokenPipeError:
+                if _same_guest_group(state):
+                    print(f"guest={name} state=running input=closed")
+                    return 5
+                print(f"guest={name} state=dead input=unavailable")
+                return 4
+            print(f"guest={name} sent={sent} cursor={cursor}")
+            return 0 if sent == len(payload) else 5
+        finally:
+            os.close(fd)
+
+
+def _upload_source(value: str) -> bytes:
+    relative = Path(value)
+    if not value or relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("upload source must be a relative file inside the challenge workdir")
+    parts = [part for part in relative.parts if part != "."]
+    if not parts:
+        raise ValueError("upload source must be a regular file")
+    # Anchor each component to an already-open directory. Checking lstat()
+    # and reopening a pathname would let a concurrent rename replace a parent
+    # with a symlink after the check but before the final open.
+    directory_fd = os.open(Path.cwd(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                  dir_fd=directory_fd)
+            except OSError as error:
+                if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                    raise ValueError("upload source cannot contain a link or non-directory") from error
+                raise
+            os.close(directory_fd)
+            directory_fd = next_fd
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=directory_fd)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise ValueError("upload source cannot contain a link") from error
+            raise
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_UPLOAD_SOURCE:
+                raise ValueError(f"upload source must be a file of at most {MAX_UPLOAD_SOURCE} bytes")
+            chunks = []
+            remaining = before.st_size
+            while remaining:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
+            after = os.fstat(fd)
+            if (len(data) > MAX_UPLOAD_SOURCE or before.st_size != len(data)
+                    or (before.st_dev, before.st_ino, before.st_mtime_ns)
+                    != (after.st_dev, after.st_ino, after.st_mtime_ns)):
+                raise ValueError("upload source changed during reading")
+            return data
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _upload_wait_ack(directory: Path, state: dict[str, object], cursor: str,
+                     marker: str, deadline: float) -> int:
+    offset = _cursor_offset(directory, state, cursor)
+    overlap = b""
+    ack_offset = None
+    marker_bytes = marker.encode("ascii")
+    until = time.monotonic() + deadline
+    while True:
+        if ack_offset is None:
+            found, offset, overlap = _scan_log(directory, state, marker_bytes, offset, overlap)
+            if found:
+                ack_offset = offset
+        if ack_offset is not None:
+            with _log_path(directory, state).open("rb") as stream:
+                stream.seek(ack_offset)
+                tail = stream.read(8)
+            if re.match(rb"OK\r?\n", tail):
+                return 0
+            if re.match(rb"FAIL\r?\n", tail):
+                return 5
+            if tail and not (b"OK\r\n".startswith(tail) or b"FAIL\r\n".startswith(tail)
+                             or b"OK\n".startswith(tail) or b"FAIL\n".startswith(tail)):
+                raise ValueError("guest upload acknowledgment is malformed")
+        if not _same_guest_group(state):
+            return 4
+        if time.monotonic() >= until:
+            return 3
+        time.sleep(max(0.0, min(0.1, until - time.monotonic())))
+
+
+def _upload_step(name: str, directory: Path, state: dict[str, object],
+                 token: str, step: str, body: str, deadline: float) -> int:
+    # The complete marker is absent from the echoed command, so an echoing
+    # serial terminal cannot acknowledge a command before it has run.
+    marker = f"__CTFUPLOAD_{token}_{step}_"
+    command = (
+        f"({body}); _ctf_gu_rc=$?; "
+        "if test \"$_ctf_gu_rc\" -eq 0; then _ctf_gu_result=OK; "
+        "else _ctf_gu_result=FAIL; fi; "
+        f"printf '%s%s%s\\n' '__CTFUPLOAD_' '{token}_{step}_' \"$_ctf_gu_result\""
+    )
+    if len(command.encode("utf-8")) + 1 > MAX_SEND:
+        raise ValueError("guest upload command exceeds FIFO input limit")
+    until = time.monotonic() + deadline
+    while True:
+        output = StringIO()
+        with redirect_stdout(output):
+            sent = _send(name, command, None, False, upload_token=token)
+        if sent == 0:
+            match = re.search(r"cursor=(serial-[0-9]+:[0-9]+)", output.getvalue())
+            if match is None:
+                raise ValueError("guest upload send produced no serial cursor")
+            return _upload_wait_ack(directory, state, match.group(1), marker,
+                                    max(0.0, until - time.monotonic()))
+        if sent == 4 or "input=closed" in output.getvalue():
+            return 4 if sent == 4 else 5
+        if time.monotonic() >= until:
+            return 3
+        time.sleep(max(0.0, min(0.1, until - time.monotonic())))
+
+
+def _upload(name: str, source: str, dest: str, deadline: float,
+            compress: str, reset: bool) -> int:
+    if not 0 < deadline <= MAX_UPLOAD_CALL:
+        raise ValueError(f"upload deadline must be between 0 and {MAX_UPLOAD_CALL:g} seconds")
+    if (len(dest) > 180 or not UPLOAD_DEST.fullmatch(dest)
+            or any(part in {".", ".."} for part in dest.split("/"))):
+        raise ValueError("upload destination must be a simple absolute guest path")
+    data = _upload_source(source)
+    raw_digest = hashlib.sha256(data).hexdigest()
+    packed = gzip.compress(data, compresslevel=9, mtime=0)
+    use_gzip = compress == "gzip" or (compress == "auto" and len(packed) * 10 < len(data) * 9)
+    encoded = base64.b64encode(packed if use_gzip else data)
+    if len(encoded) > MAX_UPLOAD_ENCODED:
+        raise ValueError(f"encoded upload exceeds {MAX_UPLOAD_ENCODED} bytes; use a smaller file")
+    encoding = "gzip" if use_gzip else "plain"
+    chunks = [encoded[i:i + UPLOAD_CHUNK].decode("ascii")
+              for i in range(0, len(encoded), UPLOAD_CHUNK)]
+    directory, lock_path, state_path = _paths(name)
+    upload_path = _upload_path(directory)
+    with _upload_call_lock(directory / ".upload-call.lock"):
+        with _lock(lock_path):
+            state = _read_state(state_path)
+            if state is None:
+                print(f"guest={name} state=absent")
+                return 4
+            if state.get("stdin") != "fifo":
+                raise ValueError("guest was not started with --stdin fifo")
+            if not _same_guest_group(state):
+                print(f"guest={name} state=dead upload=unavailable")
+                return 4
+            prior = _read_upload_state(upload_path)
+            if prior is not None and reset:
+                _remove_upload_state(upload_path)
+                prior = None
+            if prior is None:
+                prior = {
+                    "token": secrets.token_hex(8), "guest_log": state["log"],
+                    "source": source, "dest": dest, "source_sha256": raw_digest,
+                    "source_size": len(data), "encoded_size": len(encoded),
+                    "encoding": encoding, "next_chunk": 0, "phase": "preflight",
+                }
+                _write_upload_state(upload_path, prior)
+            elif any((prior[key] != value) for key, value in (
+                    ("guest_log", state["log"]), ("source", source), ("dest", dest),
+                    ("source_sha256", raw_digest), ("source_size", len(data)),
+                    ("encoded_size", len(encoded)), ("encoding", encoding))):
+                raise ValueError("upload inputs or guest boot changed; use --reset to start again")
+        token = str(prior["token"])
+        stage = f"{dest}.ctf-guest-{token}"
+        until = time.monotonic() + deadline
+        while time.monotonic() < until:
+            phase = str(prior["phase"])
+            number = int(prior["next_chunk"])
+            if phase == "preflight":
+                parent = dest.rpartition("/")[0] or "/"
+                required = "base64 sha256sum cat rm ln"
+                if use_gzip:
+                    required += " gzip"
+                body = (f"test -d {parent} && test -w {parent} && test ! -e {dest} && "
+                        f"for _ctf_gu_tool in {required}; do command -v \"$_ctf_gu_tool\" "
+                        ">/dev/null 2>&1 || exit 1; done && "
+                        f"rm -f {stage}.part.* {stage}.tmp")
+                step = "preflight"
+                next_phase, next_chunk = "chunks", 0
+            elif phase == "chunks" and number < len(chunks):
+                body = f"printf '%s' '{chunks[number]}' > {stage}.part.{number:06d}"
+                step = f"chunk{number:06d}"
+                next_phase, next_chunk = "chunks", number + 1
+                if next_chunk == len(chunks):
+                    next_phase = "finalize"
+            else:
+                decode = f"cat {stage}.part.* | base64 -d"
+                if use_gzip:
+                    decode += " | gzip -dc"
+                body = (
+                    f"if test -e {dest}; then "
+                    f"_ctf_gu_existing=$(sha256sum {dest}) && "
+                    f"test \"${{_ctf_gu_existing%% *}}\" = {raw_digest} && "
+                    f"rm -f {stage}.part.* {stage}.tmp; else "
+                    f"({decode}) > {stage}.tmp && "
+                    f"_ctf_gu_sum=$(sha256sum {stage}.tmp) && "
+                    f"test \"${{_ctf_gu_sum%% *}}\" = {raw_digest} && "
+                    f"ln {stage}.tmp {dest} && "
+                    f"rm -f {stage}.part.* {stage}.tmp; fi"
+                )
+                step = "finalize"
+                next_phase, next_chunk = "finalize", number
+            result = _upload_step(name, directory, state, token, step, body,
+                                  max(0.0, until - time.monotonic()))
+            if result != 0:
+                status = "pending" if result == 3 else "failed"
+                advice = ("rerun the same command to resume" if result == 3
+                          else "inspect the guest log; use upload-abort or --reset if needed")
+                print(f"guest={name} upload={status} phase={phase} chunk={number}/{len(chunks)} "
+                      f"guest_verified=0; {advice}")
+                return result
+            with _lock(lock_path):
+                current = _read_upload_state(upload_path)
+                if current is None or current["token"] != token:
+                    raise ValueError("guest upload state changed during transfer")
+                if step == "finalize":
+                    _remove_upload_state(upload_path)
+                    print(f"guest={name} upload=verified bytes={len(data)} sha256={raw_digest} dest={dest}")
+                    return 0
+                prior["phase"] = next_phase
+                prior["next_chunk"] = next_chunk
+                _write_upload_state(upload_path, prior)
+        print(f"guest={name} upload=pending phase={prior['phase']} "
+              f"chunk={prior['next_chunk']}/{len(chunks)} guest_verified=0; rerun the same command to resume")
+        return 3
+
+
+def _upload_abort(name: str) -> int:
+    directory, lock_path, _ = _paths(name)
+    with _upload_call_lock(directory / ".upload-call.lock"):
+        with _lock(lock_path):
+            upload = _read_upload_state(_upload_path(directory))
+            if upload is None:
+                print(f"guest={name} upload=absent")
+            else:
+                _remove_upload_state(_upload_path(directory))
+                print(f"guest={name} upload=aborted guest_verified=unknown; "
+                      "an in-flight guest step may still finish")
+    return 0
+
+
+def _capture(name: str, after: str, max_bytes: int) -> int:
+    if not 1 <= max_bytes <= MAX_CAPTURE:
+        raise ValueError(f"max-bytes must be between 1 and {MAX_CAPTURE}")
+    directory, _, state_path = _paths(name)
+    state = _read_state(state_path)
+    if state is None:
+        print(f"guest={name} state=absent")
+        return 4
+    offset = _cursor_offset(directory, state, after)
+    log = _log_path(directory, state)
+    with log.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        size = stream.tell()
+        if size < offset:
+            raise ValueError("guest serial log was truncated during capture")
+        stream.seek(offset)
+        data = stream.read(min(max_bytes, size - offset))
+    end = offset + len(data)
+    print(f"start={after} end={_cursor(state, end)} more={int(end < size)}")
+    sys.stdout.write(data.decode("utf-8", errors="replace"))
+    return 0
+
+
+def _stop(name: str) -> int:
+    directory, lock_path, state_path = _paths(name)
+    with _lock(lock_path):
+        state = _read_state(state_path)
+        if state is None:
+            print(f"guest={name} state=absent")
+            return 0
+        if _same_guest_group(state):
+            pid = state["pid"]
+            if _alive(state):
+                try:
+                    session_id = os.getsid(pid)
+                except ProcessLookupError:
+                    # The leader exited after the identity check; descendants
+                    # still in its session must be stopped below.
+                    session_id = None
+                if session_id is not None and session_id != pid:
+                    raise ValueError("guest process is not its own session leader")
+            for group in _session_live_groups(pid):
+                try:
+                    os.killpg(group, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            until = time.monotonic() + 2
+            while _session_live_groups(pid) and time.monotonic() < until:
+                time.sleep(0.05)
+            current_start = _process_start_ticks(pid)
+            if current_start is not None and current_start != state["start_ticks"]:
+                raise ValueError("guest PID changed during shutdown")
+            if _session_live_groups(pid):
+                for group in _session_live_groups(pid):
+                    try:
+                        os.killpg(group, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                until = time.monotonic() + 1
+                while _session_live_groups(pid) and time.monotonic() < until:
+                    time.sleep(0.05)
+                if _session_live_groups(pid):
+                    raise ValueError("guest session did not stop")
+        # A stale PID must never be signalled: it may belong to another process.
+        try:
+            if state.get("stdin") == "fifo":
+                _remove_fifo(directory)
+        finally:
+            try:
+                _remove_upload_state(_upload_path(directory))
+            finally:
+                state_path.unlink()
+    print(f"guest={name} state=stopped log={directory / state['log']}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    start = commands.add_parser("start", help="launch a detached job-local command")
+    start.add_argument("--stdin", choices=("null", "fifo"), default="null",
+                       help="opt-in FIFO input for an interactive serial guest")
+    start.add_argument("--cwd", help="relative launch directory within the challenge workdir")
+    start.add_argument("name")
+    start.add_argument("command", nargs=argparse.REMAINDER)
+    status = commands.add_parser("status", help="check the recorded guest PID")
+    status.add_argument("name")
+    wait = commands.add_parser("wait", help="wait for a literal serial-log marker")
+    wait.add_argument("name")
+    wait.add_argument("--contains", required=True)
+    wait.add_argument("--deadline", type=float, default=15)
+    wait.add_argument("--after", help="scan only after this boot-specific serial cursor")
+    send = commands.add_parser("send", help="write bounded input to a FIFO guest")
+    send.add_argument("name")
+    input_type = send.add_mutually_exclusive_group(required=True)
+    input_type.add_argument("--text", help="UTF-8 text; a newline is appended by default")
+    input_type.add_argument("--hex", help="raw bytes as an even-length hex string")
+    send.add_argument("--no-newline", action="store_true")
+    upload = commands.add_parser("upload", help="resume a bounded, verified file upload through a FIFO guest shell")
+    upload.add_argument("name")
+    upload.add_argument("--source", required=True, help="relative local file inside the challenge workdir")
+    upload.add_argument("--dest", required=True, help="simple absolute guest file path; existing files are preserved")
+    upload.add_argument("--deadline", type=float, default=20,
+                        help="seconds per call, at most 25; repeat the same command to resume")
+    upload.add_argument("--compress", choices=("auto", "gzip", "never"), default="auto")
+    upload.add_argument("--reset", action="store_true", help="abandon the previous upload state and start again")
+    upload_abort = commands.add_parser("upload-abort", help="discard a pending upload without stopping the guest")
+    upload_abort.add_argument("name")
+    capture = commands.add_parser("capture", help="read a bounded serial-log slice")
+    capture.add_argument("name")
+    capture.add_argument("--after", required=True)
+    capture.add_argument("--max-bytes", type=int, default=4096)
+    stop = commands.add_parser("stop", help="stop the recorded guest process group")
+    stop.add_argument("name")
+    arguments = parser.parse_args()
+    try:
+        if arguments.action == "start":
+            return _start(arguments.name, arguments.command, arguments.stdin, arguments.cwd)
+        if arguments.action == "status":
+            return _status(arguments.name)
+        if arguments.action == "wait":
+            return _wait(arguments.name, arguments.contains, arguments.deadline, arguments.after)
+        if arguments.action == "send":
+            return _send(arguments.name, arguments.text, arguments.hex, arguments.no_newline)
+        if arguments.action == "upload":
+            return _upload(arguments.name, arguments.source, arguments.dest,
+                           arguments.deadline, arguments.compress, arguments.reset)
+        if arguments.action == "upload-abort":
+            return _upload_abort(arguments.name)
+        if arguments.action == "capture":
+            return _capture(arguments.name, arguments.after, arguments.max_bytes)
+        return _stop(arguments.name)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"ctf-guest: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

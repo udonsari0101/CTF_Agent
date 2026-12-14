@@ -22,10 +22,12 @@ import json
 import os
 import re
 import secrets
+import stat
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, sync_playwright
@@ -43,6 +45,12 @@ MAX_API_JSON_EVENTS = 8
 INITIAL_API_JSON_EVENTS = 2
 MAX_API_JSON_BYTES = 4096
 MAX_API_PENDING_REQUESTS = 128
+DEFAULT_API_DRAIN_MS = 1000
+MAX_API_DRAIN_MS = 5000
+MAX_SESSION_STORAGE_FILE_BYTES = 1024 * 1024
+MAX_SESSION_STORAGE_ORIGIN_BYTES = 256 * 1024
+MAX_SESSION_STORAGE_ORIGINS = 1
+MAX_SESSION_STORAGE_KEYS = 256
 MIN_FIREFOX_INSTALL_FREE = 768 * 1024 * 1024
 FIREFOX_INSTALL_HEADROOM = 400 * 1024 * 1024
 _URL_ID_KEY = secrets.token_bytes(32)
@@ -161,7 +169,11 @@ def _steps(path: Path | None, *, stdin: bool = False) -> list[dict]:
     elif path is None:
         return []
     else:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("rb") as stream:
+            data = stream.read(MAX_STEPS_INPUT_BYTES + 1)
+        if len(data) > MAX_STEPS_INPUT_BYTES:
+            raise ValueError("browser steps file exceeds 128 KiB")
+        document = json.loads(data.decode("utf-8"))
     if not isinstance(document, list) or len(document) > MAX_STEPS:
         raise ValueError(f"steps must be a JSON list of at most {MAX_STEPS} actions")
     for index, step in enumerate(document):
@@ -172,6 +184,27 @@ def _steps(path: Path | None, *, stdin: bool = False) -> list[dict]:
 
 def _text(value: object, length: int = MAX_EVENT_TEXT) -> str:
     return str(value)[:length]
+
+
+def _action_error_code(error: Exception) -> str:
+    """Report a stable failure class without echoing a URL or step value."""
+
+    if isinstance(error, PlaywrightTimeoutError):
+        return "action_timeout"
+    if isinstance(error, PlaywrightError):
+        return "action_failed"
+    if isinstance(error, OSError):
+        return "action_io_error"
+    return "invalid_action"
+
+
+def _emit_result(result: dict, output: Path | None) -> None:
+    """Keep observations on stdout even if the optional output file fails."""
+
+    encoded = json.dumps(result, ensure_ascii=False)
+    print(encoded)
+    if output is not None:
+        output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _url(value: str) -> str:
@@ -212,6 +245,36 @@ def _required(step: dict, key: str) -> str:
     return value
 
 
+def _evaluate_with_timeout(page, expression: str, timeout: int) -> object:
+    # Playwright's evaluate has no timeout and awaits returned Promises. Keep
+    # its string evaluation semantics, including calling a function result,
+    # while bounding an asynchronous expression that never settles.
+    marker = "ctf-browser-evaluate-timeout-" + secrets.token_hex(16)
+    try:
+        return page.evaluate(r"""({ expression, timeout, marker }) => {
+            let timer;
+            const deadline = new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(marker)), timeout);
+            });
+            let result;
+            try {
+                let source = expression.trim();
+                if (/^(async)?\s*function(\s|\()/.test(source))
+                    source = '(' + source + ')';
+                result = globalThis.eval(source);
+                if (typeof result === 'function') result = result();
+            } catch (error) {
+                clearTimeout(timer);
+                throw error;
+            }
+            return Promise.race([result, deadline]).finally(() => clearTimeout(timer));
+        }""", {"expression": expression, "timeout": timeout, "marker": marker})
+    except PlaywrightError as error:
+        if marker in str(error):
+            raise PlaywrightTimeoutError("browser evaluate timed out") from None
+        raise
+
+
 def _execute(page, step: dict, job_root: Path, timeout: int) -> object:
     action = step["action"]
     if action == "goto":
@@ -250,11 +313,12 @@ def _execute(page, step: dict, job_root: Path, timeout: int) -> object:
         page.locator(_required(step, "selector")).wait_for(timeout=timeout)
     elif action == "wait":
         milliseconds = step.get("milliseconds", step.get("ms"))
-        if not isinstance(milliseconds, int) or not 0 <= milliseconds <= MAX_WAIT_MS:
+        if (isinstance(milliseconds, bool) or not isinstance(milliseconds, int)
+                or not 0 <= milliseconds <= MAX_WAIT_MS):
             raise ValueError(f"wait requires milliseconds (or ms) from 0-{MAX_WAIT_MS}")
         page.wait_for_timeout(milliseconds)
     elif action == "evaluate":
-        return page.evaluate(_required(step, "expression"))
+        return _evaluate_with_timeout(page, _required(step, "expression"), timeout)
     elif action == "screenshot":
         path = _job_path(_required(step, "path"), job_root)
         page.screenshot(path=str(path), full_page=True, timeout=timeout)
@@ -288,6 +352,12 @@ def _summary(page, observations: dict, actions: list[dict]) -> dict:
     if "api_json" in observations:
         result["api_json"] = observations["api_json"]
         result["api_json_dropped_events"] = observations["api_json_dropped_events"]
+        if "api_capture_wait" in observations:
+            result["api_capture_wait"] = observations["api_capture_wait"]
+    if "session_state" in observations:
+        result["session_state"] = observations["session_state"]
+    if observations.get("page_fallbacks"):
+        result["page_fallbacks"] = observations["page_fallbacks"]
     return result
 
 
@@ -312,6 +382,23 @@ def _select_page(context, step: dict):
     if index >= len(pages):
         raise ValueError(f"page index {index} is unavailable; open pages: {len(pages)}")
     return pages[index]
+
+
+def _live_page(context, active: list, history: list, *, allow_fallback: bool = True):
+    """Use the selected tab while open, or return to the last live tab."""
+    selected = active[0]
+    if not selected.is_closed():
+        return selected, False
+    if not allow_fallback:
+        raise ValueError("selected browser page closed; use select_page")
+    for page in list(reversed(history)) + list(reversed(context.pages)):
+        if not page.is_closed():
+            active[0] = page
+            if page in history:
+                history.remove(page)
+            history.append(page)
+            return page, True
+    raise ValueError("no browser page remains open")
 
 
 def _response_event(response) -> dict:
@@ -366,6 +453,155 @@ def _origin(value: str) -> tuple[str, str, int] | None:
         return None
 
 
+def _origin_key(value: str) -> str | None:
+    """Return a canonical HTTP(S) origin, never a URL path or query."""
+
+    origin = _origin(value)
+    if origin is None:
+        return None
+    scheme, host, port = origin
+    if ":" in host:
+        host = f"[{host}]"
+    else:
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            return None
+    default_port = 443 if scheme == "https" else 80
+    return f"{scheme}://{host}{':' + str(port) if port != default_port else ''}"
+
+
+def _valid_session_storage(data: object) -> dict[str, dict[str, str]] | None:
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return None
+    origins = data.get("origins")
+    if not isinstance(origins, dict) or len(origins) > MAX_SESSION_STORAGE_ORIGINS:
+        return None
+    for origin, values in origins.items():
+        if not isinstance(origin, str) or _origin_key(origin) != origin:
+            return None
+        if not isinstance(values, dict) or len(values) > MAX_SESSION_STORAGE_KEYS:
+            return None
+        if not all(isinstance(key, str) and isinstance(value, str)
+                   for key, value in values.items()):
+            return None
+        if len(json.dumps(values, ensure_ascii=True).encode("utf-8")) > MAX_SESSION_STORAGE_ORIGIN_BYTES:
+            return None
+    return origins
+
+
+def _load_session_storage(path: Path) -> tuple[dict[str, dict[str, str]], str | None]:
+    """Read only a private, regular file; never follow a replacement link."""
+
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        return {}, None
+    except OSError:
+        return {}, "unreadable_state"
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        return {}, "unsafe_state"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                    or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+                    or (os.name == "posix" and (
+                        opened.st_uid != os.geteuid() or opened.st_mode & 0o077
+                    ))):
+                return {}, "unsafe_state"
+            raw = stream.read(MAX_SESSION_STORAGE_FILE_BYTES + 1)
+    except OSError:
+        return {}, "unreadable_state"
+    if len(raw) > MAX_SESSION_STORAGE_FILE_BYTES:
+        return {}, "oversized_state"
+    try:
+        origins = _valid_session_storage(json.loads(raw.decode("utf-8")))
+    except (UnicodeError, ValueError, TypeError):
+        origins = None
+    return (origins, None) if origins is not None else ({}, "corrupt_state")
+
+
+def _capture_session_storage(page) -> tuple[str, dict[str, str]] | None:
+    """Capture only bounded top-level storage; a browser failure is nonfatal."""
+
+    try:
+        result = page.evaluate("""() => {
+          try {
+            if (window.top !== window || !/^https?:\\/\\//.test(location.origin)) return null;
+            const storage = window.sessionStorage;
+            if (storage.length > 256) return null;
+            const entries = Object.create(null);
+            let units = 0;
+            for (let i = 0; i < storage.length; i++) {
+              const key = storage.key(i);
+              const value = storage.getItem(key);
+              if (key === null || value === null) continue;
+              units += key.length + value.length;
+              if (units > 131072) return null;
+              entries[key] = value;
+            }
+            return {origin: location.origin, entries};
+          } catch (_) { return null; }
+        }""")
+    except (OSError, PlaywrightError):
+        return None
+    if not isinstance(result, dict):
+        return None
+    origin = result.get("origin")
+    values = result.get("entries")
+    if not isinstance(origin, str) or _origin_key(origin) != origin:
+        return None
+    if not isinstance(values, dict) or len(values) > MAX_SESSION_STORAGE_KEYS:
+        return None
+    if not all(isinstance(key, str) and isinstance(value, str)
+               for key, value in values.items()):
+        return None
+    if len(json.dumps(values, ensure_ascii=True).encode("utf-8")) > MAX_SESSION_STORAGE_ORIGIN_BYTES:
+        return None
+    return origin, values
+
+
+def _save_session_storage(path: Path, origins: dict[str, dict[str, str]], page) -> None:
+    captured = _capture_session_storage(page)
+    if captured is None:
+        return
+    origin, values = captured
+    # A later visit to an older origin must not resurrect a value that the
+    # page cleared before navigating elsewhere. The snapshot describes only
+    # the final active page, never a history of prior origins.
+    origins.clear()
+    origins[origin] = values
+    encoded = json.dumps({"version": 1, "origins": origins}, ensure_ascii=True).encode("utf-8")
+    if len(encoded) > MAX_SESSION_STORAGE_FILE_BYTES:
+        return
+    # The existing session lock serializes normal calls. Replacing a destination
+    # never follows it, but reject a suspicious file instead of touching it.
+    try:
+        existing = path.lstat()
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and (not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1):
+        return
+    temp = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(temp, flags, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            os.chmod(temp, 0o600)
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _record_api_json(observations: dict, request, initiator_url: str) -> None:
     """Observe only completed, small, same-origin XHR/fetch JSON responses."""
     request_origin = _origin(request.url)
@@ -402,7 +638,7 @@ def _record_api_json(observations: dict, request, initiator_url: str) -> None:
                    "url": _url(response.url), "body": value})
 
 
-def _attach_api_capture(context, observations: dict) -> None:
+def _attach_api_capture(context, observations: dict) -> dict[object, str]:
     """Bind each response to the page that initiated it, even after a popup opens."""
     initiators: dict[object, str] = {}
 
@@ -413,20 +649,77 @@ def _attach_api_capture(context, observations: dict) -> None:
             initiator_url = request.frame.url
         except PlaywrightError:  # Service-worker requests do not have a frame.
             return
-        if _origin(initiator_url) is None:
+        if _origin(initiator_url) is None or _origin(request.url) != _origin(initiator_url):
             return
         if len(initiators) >= MAX_API_PENDING_REQUESTS:
             del initiators[next(iter(initiators))]
         initiators[request] = initiator_url
 
     def on_finished(request) -> None:
-        initiator_url = initiators.pop(request, None)
+        initiator_url = initiators.get(request)
         if initiator_url is not None:
-            _record_api_json(observations, request, initiator_url)
+            # Keep the request pending until its body has been read. A sync
+            # Playwright body() call can dispatch nested events before it returns.
+            try:
+                _record_api_json(observations, request, initiator_url)
+            finally:
+                initiators.pop(request, None)
 
     context.on("request", on_request)
     context.on("requestfinished", on_finished)
     context.on("requestfailed", lambda request: initiators.pop(request, None))
+    return initiators
+
+
+def _redirect_root(request):
+    """Identify the first request in a redirect chain without following polls."""
+    for _ in range(32):
+        try:
+            previous = getattr(request, "redirected_from", None)
+        except PlaywrightError:
+            break
+        if previous is None or previous is request:
+            break
+        request = previous
+    return request
+
+
+def _drain_pending_api_requests(page, pending: dict[object, str],
+                                observations: dict, limit_ms: int) -> None:
+    """Give already-started same-origin API calls a bounded chance to finish.
+
+    Playwright click can return before a background fetch finishes. Waiting for
+    DOMContentLoaded does not drain it. Never use network-idle here: polling
+    applications may keep an API request open indefinitely.
+    """
+
+    initial = set(pending)
+    watched = {_redirect_root(request) for request in initial}
+
+    def watched_remaining() -> int:
+        return sum(_redirect_root(request) in watched for request in pending)
+
+    started = time.monotonic()
+    interrupted = False
+    while watched_remaining():
+        remaining = limit_ms - (time.monotonic() - started) * 1000
+        if remaining <= 0:
+            break
+        try:
+            page.wait_for_timeout(min(50, max(1, int(remaining))))
+        except PlaywrightError:
+            interrupted = True
+            break
+    elapsed_ms = max(0, (time.monotonic() - started) * 1000)
+    unfinished = watched_remaining()
+    observations["api_capture_wait"] = {
+        "waited_ms": int(elapsed_ms),
+        "initial_pending_requests": len(initial),
+        "watched_requests_remaining": unfinished,
+        "pending_requests": len(pending),
+        "deadline_reached": bool(unfinished) and not interrupted and elapsed_ms >= limit_ms,
+        "interrupted": interrupted,
+    }
 
 
 def _record_event(observations: dict, kind: str, event: dict) -> None:
@@ -452,6 +745,18 @@ def _run_browser(arguments: argparse.Namespace) -> int:
         raise ValueError("provide a URL or a goto step")
     if not 1000 <= arguments.timeout <= 120000:
         raise ValueError("timeout must be between 1000 and 120000 milliseconds")
+    if arguments.keep_session_storage and not arguments.session:
+        raise ValueError("--keep-session-storage requires --session NAME")
+    if arguments.keep_session_storage and arguments.engine != "chromium":
+        raise ValueError("--keep-session-storage currently requires Chromium")
+    if arguments.api_drain_ms is not None and not arguments.capture_api_json:
+        raise ValueError("--api-drain-ms requires --capture-api-json")
+    if (arguments.api_drain_ms is not None
+            and not 0 <= arguments.api_drain_ms <= MAX_API_DRAIN_MS):
+        raise ValueError(f"--api-drain-ms must be from 0-{MAX_API_DRAIN_MS}")
+    if (arguments.keep_session_storage and not arguments.url
+            and (not steps or steps[0]["action"] != "goto")):
+        raise ValueError("--keep-session-storage requires a URL or a first goto step")
     output = _job_path(arguments.output, job_root) if arguments.output else None
     html = _job_path(arguments.html, job_root) if arguments.html else None
     screenshot = _job_path(arguments.screenshot, job_root) if arguments.screenshot else None
@@ -459,6 +764,9 @@ def _run_browser(arguments: argparse.Namespace) -> int:
     runtime = None
     session_lock = None
     ephemeral = arguments.session is None
+    storage_origins: dict[str, dict[str, str]] = {}
+    storage_path: Path | None = None
+    storage_unsafe = False
     try:
         if ephemeral:
             runtime = guard._make_runtime(workdir)
@@ -470,16 +778,40 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                 session = "firefox-" + guard._session_key(session)
             runtime = guard._persistent_runtime(workdir, session)
             session_lock = guard._lock_session(runtime)
+            if arguments.keep_session_storage:
+                storage_path = runtime / "session-storage.json"
+                storage_origins, skipped = _load_session_storage(storage_path)
+                storage_unsafe = skipped == "unsafe_state"
+                if not storage_unsafe:
+                    # Consume before launching. An uncapturable final page or
+                    # abrupt exit must not leave a stale snapshot to replay.
+                    guard._invalidate_session_storage(runtime)
+            else:
+                guard._invalidate_session_storage(runtime)
         guard._ensure_private_directory(runtime / "downloads")
         observations = {
             "console": [], "network": [], "dropped_events": 0,
             "network_dropped_events": 0, "console_dropped_events": 0,
+            "page_fallbacks": [],
         }
         if arguments.capture_api_json:
             observations["api_json"] = []
             observations["api_json_dropped_events"] = 0
+        if arguments.keep_session_storage:
+            target_url = arguments.url or next(
+                (step.get("url", "") for step in steps if step["action"] == "goto"), "",
+            )
+            target_origin = _origin_key(target_url)
+            observations["session_state"] = {
+                "restored_origin": None,
+                "skipped": skipped,
+            }
+
+        synthetic_urls: set[str] = set()
 
         def add(kind: str, event: dict) -> None:
+            if kind == "network" and event.get("url") in synthetic_urls:
+                return
             _record_event(observations, kind, event)
 
         browser_env = guard.browser_environment(runtime)
@@ -525,6 +857,131 @@ def _run_browser(arguments: argparse.Namespace) -> int:
             context = browser_type.launch_persistent_context(**launch_options)
             try:
                 active = [context.pages[0] if context.pages else context.new_page()]
+                active_history = [active[0]]
+                explicit_selection = [False]
+
+                def remember_page(page, *, explicit: bool = False) -> None:
+                    if page in active_history:
+                        active_history.remove(page)
+                    active_history.append(page)
+                    if len(active_history) > MAX_EVENTS:
+                        del active_history[:-MAX_EVENTS]
+                    active[0] = page
+                    explicit_selection[0] = explicit
+
+                def selected_live_page(step_index: int):
+                    page, switched = _live_page(
+                        context, active, active_history,
+                        allow_fallback=not explicit_selection[0],
+                    )
+                    if switched:
+                        pages = [item for item in context.pages if not item.is_closed()]
+                        observations["page_fallbacks"].append({
+                            "step_index": step_index, "reason": "selected_page_closed",
+                            "to_page": pages.index(page) if page in pages else None,
+                        })
+                    return page
+
+                restore_values = (
+                    storage_origins.get(target_origin)
+                    if storage_path is not None and target_origin is not None else None
+                )
+
+                def prepare_session_storage(page) -> None:
+                    nonlocal storage_unsafe
+                    if not restore_values:
+                        return
+                    # Seed the target origin in this tab before visiting the
+                    # challenge. A temporary init script can replay secrets on
+                    # a fast client redirect even when removed at first commit.
+                    seed_url = target_origin + "/.ctf-browser-seed-" + secrets.token_hex(16)
+                    seed_marker = secrets.token_hex(16)
+                    synthetic_urls.add(seed_url)
+                    routed = [False]
+
+                    def seed_route(route) -> None:
+                        routed[0] = True
+                        route.fulfill(
+                            status=200, content_type="text/html",
+                            body=("<!doctype html><meta name='ctf-browser-seed' content='"
+                                  + seed_marker + "'>"),
+                            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                        )
+
+                    cleanup_failed = False
+                    setup_failed = False
+                    cdp = None
+                    network_enabled = False
+                    bypass_enabled = False
+                    route_installed = False
+                    try:
+                        cdp = context.new_cdp_session(page)
+                        cdp.send("Network.enable")
+                        network_enabled = True
+                        cdp.send("Network.setBypassServiceWorker", {"bypass": True})
+                        bypass_enabled = True
+                        page.route(seed_url, seed_route)
+                        route_installed = True
+                        response = page.goto(
+                            seed_url, wait_until="domcontentloaded", timeout=arguments.timeout,
+                        )
+                        if not routed[0] or response is None or response.status != 200:
+                            raise ValueError("seed navigation failed")
+                        restored = page.evaluate("""({values, origin, marker}) => {
+                          try {
+                            if (window.top !== window || location.origin !== origin ||
+                                document.querySelector("meta[name='ctf-browser-seed']")?.content !== marker)
+                              return 'invalid_seed';
+                            if (sessionStorage.length !== 0) return 'already_present';
+                            for (const [key, value] of Object.entries(values))
+                              sessionStorage.setItem(key, value);
+                            return 'restored';
+                          } catch (_) { return 'failed'; }
+                        }""", {"values": restore_values, "origin": target_origin,
+                                "marker": seed_marker})
+                        if restored not in ("restored", "already_present"):
+                            raise ValueError("seed storage failed")
+                        page.evaluate("location.replace('about:blank')")
+                        page.wait_for_url("about:blank", timeout=arguments.timeout)
+                    except (OSError, ValueError, PlaywrightError):
+                        setup_failed = True
+                    finally:
+                        if route_installed:
+                            try:
+                                page.unroute(seed_url, seed_route)
+                            except (OSError, PlaywrightError):
+                                cleanup_failed = True
+                        if bypass_enabled:
+                            try:
+                                cdp.send("Network.setBypassServiceWorker", {"bypass": False})
+                            except (OSError, PlaywrightError):
+                                cleanup_failed = True
+                        if network_enabled:
+                            try:
+                                cdp.send("Network.disable")
+                            except (OSError, PlaywrightError):
+                                cleanup_failed = True
+                        if cdp is not None:
+                            try:
+                                cdp.detach()
+                            except (OSError, PlaywrightError):
+                                cleanup_failed = True
+                    if setup_failed or cleanup_failed:
+                        storage_unsafe = True
+                        raise ValueError(
+                            "browser session restore cleanup failed" if cleanup_failed
+                            else "browser session restore setup failed"
+                        ) from None
+                    if restored == "restored":
+                        observations["session_state"]["restored_origin"] = target_origin
+                    else:
+                        observations["session_state"]["skipped"] = "already_present"
+
+                def initial_goto(page, url: str):
+                    prepare_session_storage(page)
+                    return page.goto(
+                        url, wait_until="domcontentloaded", timeout=arguments.timeout,
+                    )
 
                 def attach(page) -> None:
                     page.on("console", lambda message: add("console", {
@@ -539,13 +996,15 @@ def _run_browser(arguments: argparse.Namespace) -> int:
 
                 def on_page(page) -> None:
                     attach(page)
-                    active[0] = page
+                    remember_page(page)
 
                 context.on("page", on_page)
                 context.on("request", lambda request: add("network", _request_event(request)))
                 context.on("response", lambda response: add("network", _response_event(response)))
-                if arguments.capture_api_json:
+                api_pending = (
                     _attach_api_capture(context, observations)
+                    if arguments.capture_api_json else None
+                )
                 context.on("requestfailed", lambda request: add("network", {
                     "event": "failure", "method": request.method,
                     "url": _url(request.url), "reason": _text(request.failure),
@@ -554,9 +1013,7 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                 actions = []
                 if arguments.url:
                     try:
-                        navigation = active[0].goto(
-                            arguments.url, wait_until="domcontentloaded", timeout=arguments.timeout
-                        )
+                        navigation = initial_goto(active[0], arguments.url)
                     except PlaywrightError as error:
                         # Playwright's message can contain the unredacted input URL.
                         # Emit the observations, then return a generic CLI error.
@@ -570,50 +1027,113 @@ def _run_browser(arguments: argparse.Namespace) -> int:
                         })
                         partial = _summary(active[0], observations, actions)
                         partial.update(_page_catalog(context, active[0]))
-                        if output is not None:
-                            output.write_text(
-                                json.dumps(partial, ensure_ascii=False, indent=2), encoding="utf-8"
-                            )
-                        print(json.dumps(partial, ensure_ascii=False))
+                        _emit_result(partial, output)
                         raise ValueError("initial navigation failed; partial observations emitted") from None
                     actions.append({
                         "index": 0, "action": "goto", "stage": "initial_navigation",
                         "result": navigation.status if navigation is not None else None,
                     })
                 for index, step in enumerate(steps, start=1):
+                    page = None
                     try:
                         if step["action"] == "select_page":
-                            active[0] = _select_page(context, step)
+                            remember_page(_select_page(context, step), explicit=True)
                             value = _page_catalog(context, active[0])
                         else:
-                            value = _execute(active[0], step, job_root, arguments.timeout)
-                    except (OSError, ValueError, PlaywrightError) as error:
+                            page = selected_live_page(index)
+                            try:
+                                if (index == 1 and not arguments.url
+                                        and step["action"] == "goto"):
+                                    response = initial_goto(page, _required(step, "url"))
+                                    value = response.status if response is not None else None
+                                else:
+                                    value = _execute(page, step, job_root, arguments.timeout)
+                            except PlaywrightError:
+                                # A close can arrive while a passive wait is
+                                # running. Only this action can be repeated
+                                # safely on the fallback tab.
+                                if step["action"] != "wait" or not page.is_closed():
+                                    raise
+                                replacement = selected_live_page(index)
+                                if replacement is page:
+                                    raise
+                                value = _execute(replacement, step, job_root, arguments.timeout)
+                        # A browser evaluation may return a value that is not
+                        # directly JSON serializable. Store the normalized
+                        # value so a late result write cannot lose all steps.
+                        encoded = json.dumps(value, ensure_ascii=False, default=str)
+                        stored = json.loads(encoded) if len(encoded) <= MAX_ACTION_RESULT else {
+                            "truncated": True, "text": encoded[:MAX_ACTION_RESULT]
+                        }
+                    except (OSError, TypeError, ValueError, PlaywrightError) as error:
+                        closed_during_action = (
+                            isinstance(error, PlaywrightError)
+                            and page is not None and page.is_closed()
+                            and step["action"] != "wait"
+                        )
+                        try:
+                            selected_live_page(index)
+                        except (OSError, ValueError, PlaywrightError):
+                            pass
                         actions.append({"index": index, "action": step["action"],
-                                        "error": _text(error, MAX_ACTION_RESULT)})
+                                        "error": (
+                                            "page_closed_during_action"
+                                            if closed_during_action else _action_error_code(error)
+                                        ), **({"effect": "unknown"} if closed_during_action else {})})
                         partial = _summary(active[0], observations, actions)
                         partial.update(_page_catalog(context, active[0]))
-                        if output is not None:
-                            output.write_text(json.dumps(partial, ensure_ascii=False, indent=2), encoding="utf-8")
-                        print(json.dumps(partial, ensure_ascii=False))
-                        raise
-                    encoded = json.dumps(value, ensure_ascii=False, default=str)
+                        _emit_result(partial, output)
+                        raise ValueError("browser step failed; partial observations emitted") from None
                     actions.append({"index": index, "action": step["action"],
-                                    "result": value if len(encoded) <= MAX_ACTION_RESULT else {
-                                        "truncated": True, "text": encoded[:MAX_ACTION_RESULT]
-                                    }})
-                page = active[0]
-                if not page.is_closed():
-                    page.wait_for_load_state("domcontentloaded", timeout=arguments.timeout)
-                if html is not None:
-                    html.write_text(page.content(), encoding="utf-8")
-                if screenshot is not None:
-                    page.screenshot(path=str(screenshot), full_page=True, timeout=arguments.timeout)
+                                    "result": stored})
+                try:
+                    page = selected_live_page(len(steps) + 1)
+                except ValueError:
+                    actions.append({
+                        "index": len(steps) + 1, "action": "final_observation",
+                        "error": "no_open_page",
+                    })
+                    partial = _summary(active[0], observations, actions)
+                    partial.update(_page_catalog(context, active[0]))
+                    _emit_result(partial, output)
+                    raise ValueError("all browser pages closed; partial observations emitted") from None
+                try:
+                    if not page.is_closed():
+                        page.wait_for_load_state("domcontentloaded", timeout=arguments.timeout)
+                    if api_pending is not None:
+                        _drain_pending_api_requests(
+                            page, api_pending, observations,
+                            DEFAULT_API_DRAIN_MS if arguments.api_drain_ms is None
+                            else arguments.api_drain_ms,
+                        )
+                    if html is not None:
+                        html.write_text(page.content(), encoding="utf-8")
+                    if screenshot is not None:
+                        page.screenshot(path=str(screenshot), full_page=True, timeout=arguments.timeout)
+                except (OSError, ValueError, PlaywrightError) as error:
+                    actions.append({
+                        "index": len(steps) + 1, "action": "final_observation",
+                        "error": _action_error_code(error),
+                    })
+                    partial = _summary(page, observations, actions)
+                    partial.update(_page_catalog(context, page))
+                    _emit_result(partial, output)
+                    raise ValueError("final browser observation failed; partial observations emitted") from None
                 result = _summary(page, observations, actions)
                 result.update(_page_catalog(context, page))
-                if output is not None:
-                    output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-                print(json.dumps(result, ensure_ascii=False))
+                _emit_result(result, output)
             finally:
+                if storage_path is not None and not storage_unsafe:
+                    try:
+                        page, _ = _live_page(
+                            context, active, active_history,
+                            allow_fallback=not explicit_selection[0],
+                        )
+                        _save_session_storage(storage_path, storage_origins, page)
+                    except Exception:
+                        # State preservation is best effort and must never hide
+                        # the original browser error or print stored values.
+                        pass
                 context.close()
     finally:
         if session_lock is not None:
@@ -637,7 +1157,8 @@ def main(argv: list[str]) -> int:
             "  click / fill / press / check / uncheck / select / upload\n"
             "  wait_for / wait / evaluate / screenshot\n"
             "A popup becomes active. The JSON result lists open pages and indices;\n"
-            "select_page 0 returns to the original page. Separate invocations\n"
+            "select_page 0 returns to the original page. A closed popup falls\n"
+            "back to the last open page. Separate invocations\n"
             "do not preserve open tabs even with --session.\n"
         ),
     )
@@ -651,6 +1172,10 @@ def main(argv: list[str]) -> int:
         help="download Firefox into this solve job if needed (requires --engine firefox)",
     )
     parser.add_argument("--session", help="reuse the named job-local browser profile")
+    parser.add_argument(
+        "--keep-session-storage", action="store_true",
+        help="with --session, restore bounded top-level sessionStorage for the initial HTTP(S) origin",
+    )
     parser.add_argument("--steps", help="job-local JSON action list, or - to read JSON from stdin")
     parser.add_argument("--output", help="write bounded JSON observations to a job-local file")
     parser.add_argument("--html", help="save final DOM to a job-local file")
@@ -659,6 +1184,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--capture-api-json", action="store_true",
         help="include up to 8 completed same-origin XHR/fetch JSON bodies (4 KiB each)",
+    )
+    parser.add_argument(
+        "--api-drain-ms", type=int,
+        help="with --capture-api-json, wait up to 0-5000 ms for already in-flight same-origin API calls (default 1000)",
     )
     arguments = parser.parse_args(argv)
     try:

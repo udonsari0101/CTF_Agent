@@ -19,7 +19,8 @@ from ctf_agent.solver_retry import encode_checkpoint, merge_continuation  # noqa
 
 
 def check_rotation(*, change_brief: bool, saved_session: bool = False,
-                   description_endpoint: bool = False) -> None:
+                   description_endpoint: bool = False, followup: bool = False,
+                   append_unrelated: bool = False) -> None:
     with tempfile.TemporaryDirectory() as name:
         root = Path(name)
         settings = Settings(
@@ -70,10 +71,11 @@ def check_rotation(*, change_brief: bool, saved_session: bool = False,
             settings.data_dir / "solver-exchange", enforce_host_ownership=False,
         )
 
-        def enqueue():
+        def enqueue(**extra):
             return coordinator.enqueue(
                 owner, workspace, challenge, provider="codex", expected_account_id=account,
                 configuration_override=ModelConfiguration("codex", "gpt-6-sol", "xhigh"),
+                **extra,
             )
 
         first = enqueue()
@@ -87,8 +89,10 @@ def check_rotation(*, change_brief: bool, saved_session: bool = False,
                 "turn_limit",
             ))
             db.execute(
-                "UPDATE solver_jobs SET status='refused',released_ingested=1,error_json=? WHERE id=?",
-                (json.dumps({"code": "flag_not_submitted"}), first["id"]),
+                "UPDATE solver_jobs SET status='refused',released_ingested=1,error_json=?,private_notes=? WHERE id=?",
+                (json.dumps({"code": "flag_not_submitted"}),
+                 "Observed one route and a failed readback; inspect the next consumer.",
+                 first["id"]),
             )
             db.execute("UPDATE challenges SET status='failed',remote=? WHERE id=?",
                        ("http://vm.example:2002/", challenge))
@@ -96,6 +100,12 @@ def check_rotation(*, change_brief: bool, saved_session: bool = False,
                 db.execute(
                     "UPDATE challenges SET description='Find the flag at http://vm.example:2002/' WHERE id=?",
                     (challenge,),
+                )
+            if append_unrelated:
+                db.execute(
+                    """UPDATE challenges SET description=? WHERE id=?""",
+                    ("Find the flag at http://vm.example:1001/\n"
+                     "Different artifact. Connect http://vm.example:2002/", challenge),
                 )
             if change_brief:
                 db.execute("UPDATE challenges SET description='Different source material' WHERE id=?",
@@ -118,7 +128,19 @@ def check_rotation(*, change_brief: bool, saved_session: bool = False,
                      source["challenge_input_sha256"], "a" * 64, 1,
                      uuid.uuid4().hex, 1),
                 )
-        resumed = enqueue()
+        followup_args = {
+            "followup_source_job_id": first["id"],
+            "followup_prompt": "Continue with the renewed endpoint",
+        } if followup else {}
+        if (change_brief or append_unrelated) and followup:
+            try:
+                enqueue(**followup_args)
+            except Exception as exc:
+                assert getattr(exc, "code", None) == "followup_input_changed", exc
+            else:
+                raise AssertionError("changed source material accepted as a follow-up")
+            return
+        resumed = enqueue(**followup_args)
         if change_brief:
             assert resumed["continuation_mode"] == "fresh"
             assert resumed["continuation_source_job_id"] is None
@@ -132,6 +154,10 @@ if __name__ == "__main__":
     check_rotation(change_brief=False)
     check_rotation(change_brief=False, saved_session=True)
     check_rotation(change_brief=False, description_endpoint=True)
+    check_rotation(change_brief=False, description_endpoint=True, followup=True)
+    check_rotation(change_brief=False, description_endpoint=True, saved_session=True, followup=True)
     check_rotation(change_brief=True)
     check_rotation(change_brief=True, saved_session=True)
+    check_rotation(change_brief=True, description_endpoint=True, saved_session=True, followup=True)
+    check_rotation(change_brief=False, saved_session=True, followup=True, append_unrelated=True)
     print("Endpoint rotation preserves same-challenge history and rejects changed source: passed")

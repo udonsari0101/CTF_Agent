@@ -46,6 +46,7 @@ _PWN_REFERENCE_SECTIONS = (
     ("ROP quick", "pwn_stack_rop.md"),
     ("seccomp:", "pwn_stack_rop.md"),
     ("Turn a compare", "pwn_debug.md"),
+    ("Full-system emulation", "pwn_kernel_arch.md"),
     ("Kernel pwn", "pwn_kernel_arch.md"),
     ("Apple-Silicon", "pwn_kernel_arch.md"),
     ("pwntools solver", "pwn_remote.md"),
@@ -66,6 +67,7 @@ CATEGORY_ALIASES = {
     "ai-ml": ("ai/ml", "machine learning"),
 }
 SCAFFOLDS = ("ANALYSIS.md", "VULN.md", "NEXT.md")
+WEB_ENTRY_VARIANTS = frozenset({"full", "quick"})
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _RESERVED_TOP_LEVEL = {
     ".flag-candidate",
@@ -98,8 +100,9 @@ INITIAL_GOAL = (
     "in tmp/. Verify the genuine flag from the brief, supplied artifacts, and "
     "observed target behavior; a local value may be genuine or a placeholder. "
     "When a remote endpoint exists, a flag literal in the supplied files is "
-    "only a candidate. The automated handoff will hold such a candidate for "
-    "independent verification instead of declaring the challenge solved. "
+    "only a candidate. The automatic handoff rejects a source-literal candidate "
+    "without an independent judge; record its evidence for operator review "
+    "instead of declaring the challenge solved. "
     "Solve any PoW if required. Submit with submit-flag \"<flag>\"."
 )
 
@@ -284,6 +287,7 @@ def assemble_manual(
     remote_only: bool = False,
     no_server: bool = False,
     remote_access: bool = False,
+    web_entry: str = "full",
 ) -> str:
     """Return the original base manual plus its compact challenge footer."""
 
@@ -294,6 +298,13 @@ def assemble_manual(
         raise ValueError("invalid remote mode")
     if (mode == "endpoint") != bool(remote):
         raise ValueError("remote mode and endpoint do not match")
+    if web_entry not in WEB_ENTRY_VARIANTS:
+        raise ValueError("invalid web entry variant")
+
+    browser_example = (
+        "see `../../skills/web_reference.md` for a working step example"
+        if web_entry == "quick" else "see the web skill for step examples"
+    )
 
     base = _asset_text("prompts", "base.md").strip()
     tags = ", ".join(f"`{category}`" for category in categories)
@@ -346,7 +357,7 @@ def assemble_manual(
     if remote_access:
         if mode == "endpoint":
             lines.append(
-                "- A flag printed in an attachment or extracted source is not proof of the remote instance's flag. The automated handoff holds a source-literal candidate for independent verification, even if you also see it in a remote response. Record the remote evidence; do not claim a solved challenge or write a final write-up solely from the local literal."
+                "- A flag printed in an attachment or extracted source is not proof of the remote instance's flag. The automatic handoff rejects a source-literal candidate because this worker cannot independently judge it, even if you also see it in a remote response. Record the remote evidence for operator review; do not claim a solved challenge or write a final write-up solely from the local literal."
             )
         lines.append(
             "- Network: direct Internet sockets and DNS are available for challenge solving, dependency retrieval, and public research."
@@ -360,7 +371,7 @@ def assemble_manual(
             "- Select tools from evidence: `apktool` for APK resources and bytecode, `r2`/angr for native binaries, `gdbserver`/pwntools for live pwn debugging, `testdisk`/`photorec` for disk images, `sqlmap` for an observed SQL injection path, and `nmap` for an in-scope network service. Check the category playbook before a large scan or extraction.",
             "- Installed specialist tools when the input warrants them: `ghidra_headless` for native decompilation, `jadx` for APK/DEX/Java source, `pwndbg` for native exploit debugging, `websocat` for interactive WebSockets, `gp` for number theory, `stegseek` for steghide-compatible files, and `multimon-ng` for recorded DTMF/POCSAG signals. Keep project/output files under `tmp/`; Ghidra starts with a 4G Java heap, adjustable via `GHIDRA_HEADLESS_MAXMEM` for a large target.",
             "- If an observed product/version or supplied source points to a public CVE, compare the advisory's preconditions with this target and adapt a public proof of concept only after checking the match. Keep unverified exploit ideas separate from reproduced behavior.",
-            "- Browser and emulation: use `ctf-browser --dump-dom <URL>` or `ctf-browser --screenshot=tmp/page.png <URL>` for headless Chromium. Use `ctf-browser-act --steps tmp/browser-steps.json <URL>` for Playwright click/fill/upload and bounded console/network observations; see the web skill for step examples. For a Firefox-specific browser hypothesis, add `--engine firefox --install-missing` on the first call to download the optional browser into this solve job; later calls need only `--engine firefox`. Calls normally use a fresh profile; add `--session NAME` to either command to reuse persistent cookies and localStorage across calls in this job, one process at a time. Session-only cookies, sessionStorage, and open tabs do not survive separate calls; group dependent steps in one `ctf-browser-act` call. A requested DevTools port is bound to container loopback. Use QEMU TCG (`qemu-system-x86_64 -accel tcg -nographic -snapshot ...`) when full-system emulation is needed.",
+            f"- Browser and emulation: use `ctf-browser --dump-dom <URL>` or `ctf-browser --screenshot=tmp/page.png <URL>` for headless Chromium. Use `ctf-browser-act --steps tmp/browser-steps.json <URL>` for Playwright click/fill/upload and bounded console/network observations; {browser_example}. For a Firefox-specific browser hypothesis, add `--engine firefox --install-missing` on the first call to download the optional browser into this solve job; later calls need only `--engine firefox`. Calls normally use a fresh profile; add `--session NAME` to either command to reuse persistent cookies and localStorage across calls in this job, one process at a time. Session-only cookies, sessionStorage, and open tabs do not survive separate calls; group dependent steps in one `ctf-browser-act` call. A requested DevTools port is bound to container loopback. Use QEMU TCG (`qemu-system-x86_64 -accel tcg -nographic -snapshot ...`) when full-system emulation is needed.",
             "- Interactive tools: keep a debugger, REPL, or network session alive across probes when state matters. Use the CLI's persistent terminal if available; otherwise use a job-local tmux socket under `tmp/`, then capture only the relevant pane lines. Do not reconnect and lose state between every step.",
             "- Before an exploratory command that may run for minutes (large scans, emulation, search, cracking, or bulk extraction), define what result would change the next step and how progress will be checked. Run it so output and partial results survive interruption; if it makes no observable progress, inspect or stop that attempt and try a distinct hypothesis. Do not interrupt a necessary long operation solely because it is slow.",
             "- Raw uploads remain unchanged under `attachments/`; safely prepared archive contents are under `extracted/` and listed in `../chal_desc.md`.",
@@ -388,6 +399,7 @@ def prepare_agent_workspace(
     remote: str = "",
     remote_mode: str | None = None,
     remote_access: bool = False,
+    web_entry: str = "full",
     readonly_source_view: Path | None = None,
     archive_policy: ArchivePolicy | None = None,
 ) -> PreparedAgentWorkspace:
@@ -398,6 +410,8 @@ def prepare_agent_workspace(
     remote_mode = remote_mode or ("endpoint" if remote else "unknown")
     if remote_mode not in {"unknown", "none", "endpoint"} or ((remote_mode == "endpoint") != bool(remote)):
         raise ValueError("remote mode and endpoint do not match")
+    if not isinstance(web_entry, str) or web_entry not in WEB_ENTRY_VARIANTS:
+        raise ValueError("invalid web entry variant")
     competition = job_root / "competition"
     challenge_dir = competition / "challenge"
     workdir = challenge_dir / "codex-workdir"
@@ -406,8 +420,14 @@ def prepare_agent_workspace(
     skills.mkdir(mode=0o700)
     categories = normalize_categories(category)
     for item in CATEGORIES:
-        asset = "skill_pwn_quick.md" if item == "pwn" else f"skill_{item}.md"
+        asset = (
+            "skill_pwn_quick.md" if item == "pwn" else
+            "skill_web_quick.md" if item == "web" and web_entry == "quick" else
+            f"skill_{item}.md"
+        )
         _write_readonly(skills / f"{item}.md", _asset_text("prompts", asset))
+    if web_entry == "quick":
+        _write_readonly(skills / "web_full.md", _asset_text("prompts", "skill_web.md"))
     pwn_reference = _asset_text("prompts", "skill_pwn.md")
     _write_readonly(skills / "pwn_full.md", pwn_reference)
     for name, text in _pwn_reference_modules(pwn_reference).items():
@@ -427,6 +447,7 @@ def prepare_agent_workspace(
         remote_mode=remote_mode,
         remote_only=remote_only,
         remote_access=remote_access,
+        web_entry=web_entry,
     )
     # Preserve both providers' native project-manual discovery.  The content is
     # identical so Codex and Claude solve under the same original methodology.

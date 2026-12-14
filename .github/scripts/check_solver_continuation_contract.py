@@ -13,7 +13,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
+import uuid
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from ctf_agent.solver_continuation import (  # noqa: E402
+    SNAPSHOT_FREE_RESERVE,
     WORKDIR_REL,
     capture_snapshot,
     read_input,
@@ -29,15 +33,19 @@ from ctf_agent.solver_continuation import (  # noqa: E402
     stage_workspace_only,
     workspace_baseline,
 )
+import ctf_agent.solver_continuation as continuation_module  # noqa: E402
 from ctf_agent.solver import ModelConfiguration  # noqa: E402
-from ctf_agent.solver_retry import RetryCheckpoint, encode_checkpoint  # noqa: E402
+from ctf_agent.db import Settings, connect, initialize  # noqa: E402
+from ctf_agent.solver_retry import RetryCheckpoint, decode_checkpoint, encode_checkpoint  # noqa: E402
 from ctf_agent.db import SCHEMA as DATABASE_SCHEMA  # noqa: E402
 from ctf_agent.solver_exchange import (  # noqa: E402
+    EXCHANGE_PROTOCOL,
     SCHEMA as SOLVER_SCHEMA,
     SolverExchangeCoordinator,
     _activity_checkpoint_summary,
     _additional_remote_details_appended,
     _json_bytes,
+    _only_remote_endpoint_changed,
     _remote_description_resume,
     _related_evidence_context,
 )
@@ -46,6 +54,7 @@ from ctf_agent.solver_worker import (  # noqa: E402
     ClaudePrintDriver,
     CodexAppServer,
     _bounded_soft_turn_outcome,
+    _snapshot_session_id,
 )
 
 INPUT_SHA256 = "a" * 64
@@ -53,6 +62,80 @@ SESSION_ID = "12345678-1234-1234-1234-123456789abc"
 
 
 class ContinuationContractTests(unittest.TestCase):
+    def test_small_snapshot_uses_actual_size_for_space_guard(self) -> None:
+        available = SNAPSHOT_FREE_RESERVE + 64 * 1024 * 1024
+        with patch(
+            "ctf_agent.solver_continuation.shutil.disk_usage",
+            return_value=SimpleNamespace(free=available),
+        ):
+            metadata = self._capture("codex")
+        self.assertLess(metadata["archive_size"], 1024 * 1024)
+
+    def test_snapshot_does_not_consume_free_space_reserve(self) -> None:
+        with patch(
+            "ctf_agent.solver_continuation.shutil.disk_usage",
+            return_value=SimpleNamespace(free=SNAPSHOT_FREE_RESERVE - 1),
+        ):
+            self.assertFalse(capture_snapshot(
+                self.active, self.old, "codex", SESSION_ID, INPUT_SHA256,
+                self.baseline,
+            ))
+        self.assertFalse((self.active / "continuation").exists())
+
+    def test_large_snapshot_still_needs_proportional_space(self) -> None:
+        with (self.workdir / "large.bin").open("wb") as stream:
+            stream.truncate(32 * 1024 * 1024)
+        with patch(
+            "ctf_agent.solver_continuation.shutil.disk_usage",
+            return_value=SimpleNamespace(free=SNAPSHOT_FREE_RESERVE + 2 * 1024 * 1024),
+        ):
+            self.assertFalse(capture_snapshot(
+                self.active, self.old, "codex", SESSION_ID, INPUT_SHA256,
+                self.baseline,
+            ))
+        self.assertFalse((self.active / "continuation").exists())
+
+    def test_snapshot_rechecks_space_after_archive_creation(self) -> None:
+        with patch(
+            "ctf_agent.solver_continuation.shutil.disk_usage",
+            side_effect=[
+                SimpleNamespace(free=SNAPSHOT_FREE_RESERVE + 64 * 1024 * 1024),
+                SimpleNamespace(free=SNAPSHOT_FREE_RESERVE - 1),
+            ],
+        ):
+            self.assertFalse(capture_snapshot(
+                self.active, self.old, "codex", SESSION_ID, INPUT_SHA256,
+                self.baseline,
+            ))
+        self.assertFalse((self.active / "continuation").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ctime is needed for this check")
+    def test_snapshot_rejects_same_size_mtime_restored_change(self) -> None:
+        target = self.workdir / "notes" / "ANALYSIS.md"
+        original_source_files = continuation_module._source_files
+
+        def change_after_inventory(*args):
+            yield from original_source_files(*args)
+            before = target.stat()
+            time.sleep(0.01)
+            original = target.read_bytes()
+            target.write_bytes(b"X" + original[1:])
+            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = target.stat()
+            self.assertEqual(after.st_size, before.st_size)
+            self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+            self.assertNotEqual(after.st_ctime_ns, before.st_ctime_ns)
+
+        with patch(
+            "ctf_agent.solver_continuation._source_files",
+            side_effect=change_after_inventory,
+        ):
+            self.assertFalse(capture_snapshot(
+                self.active, self.old, "codex", SESSION_ID, INPUT_SHA256,
+                self.baseline,
+            ))
+        self.assertFalse((self.active / "continuation").exists())
+
     def test_added_companion_service_port_preserves_remote_session(self) -> None:
         original = "Find a way through DreamFlow and read the flag."
         added = (
@@ -80,6 +163,58 @@ class ContinuationContractTests(unittest.TestCase):
                 None, source, "owner", "workspace", "challenge",
                 hashlib.sha256(_json_bytes(current_base)).hexdigest(),
             ))
+
+    def test_three_service_endpoint_rotation_requires_each_new_destination(self) -> None:
+        old = (
+            "Services:\n"
+            "Desk: http://vm.example:22001/\n"
+            "Gate: http://vm.example:22002/\n"
+            "Weave: http://vm.example:22003/\n"
+            "Recover the protected record."
+        )
+        new = old.replace(":22001/", ":23001/").replace(":22002/", ":23002/").replace(":22003/", ":23003/")
+        remote = "http://vm.example:23001/ ; http://vm.example:23002/ ; http://vm.example:23003/"
+        self.assertTrue(_only_remote_endpoint_changed(old, new, remote))
+        one_changed = old.replace(":22002/", ":23002/")
+        one_changed_remote = "http://vm.example:22001/ ; http://vm.example:23002/ ; http://vm.example:22003/"
+        self.assertTrue(_only_remote_endpoint_changed(old, one_changed, one_changed_remote))
+        swapped = new.replace(":23001/", ":TEMP/").replace(":23002/", ":23001/").replace(":TEMP/", ":23002/")
+        self.assertFalse(_only_remote_endpoint_changed(old, swapped, remote))
+        self.assertFalse(_only_remote_endpoint_changed(old, new, "http://vm.example:23002/ ; http://vm.example:23001/ ; http://vm.example:23003/"))
+        self.assertFalse(_only_remote_endpoint_changed(old, new.replace(":23002/", ":23999/"), remote))
+        self.assertFalse(_only_remote_endpoint_changed(old, new.replace("Recover", "Erase"), remote))
+        self.assertFalse(_only_remote_endpoint_changed(old, new.replace("vm.example:23003", "other.example:23003"), remote))
+
+        payload = {
+            "name": "Multi-service", "category": "web", "description": new,
+            "flag_format": "CTF{...}", "attachments": [],
+            "remote": remote, "remote_mode": "endpoint",
+        }
+        current_base = {key: value for key, value in payload.items() if key not in {"remote", "remote_mode"}}
+        old_base = {**current_base, "description": old}
+        source = {
+            "challenge_description": old,
+            "challenge_base_sha256": hashlib.sha256(_json_bytes(old_base)).hexdigest(),
+        }
+        with patch("ctf_agent.solver_exchange._challenge_input_payload", return_value=payload):
+            self.assertTrue(_remote_description_resume(
+                None, source, "owner", "workspace", "challenge",
+                hashlib.sha256(_json_bytes(current_base)).hexdigest(),
+            ))
+
+    def test_single_service_rotation_and_host_port_pairing_remain_strict(self) -> None:
+        self.assertTrue(_only_remote_endpoint_changed(
+            "Connect: http://vm.example:22001/", "Connect: http://vm.example:23001/",
+            "http://vm.example:23001/",
+        ))
+        self.assertTrue(_only_remote_endpoint_changed(
+            "Host: old.example Port: 22001", "Host: new.example Port: 23001",
+            "http://new.example:23001/",
+        ))
+        self.assertFalse(_only_remote_endpoint_changed(
+            "Host: old.example Port: 22001", "Host: first.example Port: 23002",
+            "http://first.example:23001/ ; http://second.example:23002/",
+        ))
 
     def test_progress_only_detection_preserves_observed_facts(self) -> None:
         # Claude's structured private_notes pass through this detector.  A
@@ -346,6 +481,150 @@ class ContinuationContractTests(unittest.TestCase):
         job["challenge_base_sha256"] = "e" * 64
         self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
 
+    def test_progress_refusal_retains_session_for_retry(self) -> None:
+        settings = Settings(
+            self.root / "data", self.root / "db", self.root / "config", self.root / "logs",
+            storage_min_free_bytes=0, auth_mode="nologin",
+        )
+        initialize(settings)
+        workspace, challenge, codex_account, claude_account = (uuid.uuid4().hex for _ in range(4))
+        with closing(connect(settings)) as db, db:
+            owner = db.execute("SELECT id FROM users LIMIT 1").fetchone()[0]
+            db.execute(
+                """INSERT INTO workspaces
+                   (id,name,description,flag_format,open_challenge_after_create,
+                    created_at,updated_at,owner_user_id)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (workspace, "Progress retry", "", None, 0, "2026-01-01", "2026-01-01", owner),
+            )
+            db.execute(
+                """INSERT INTO challenges
+                   (id,workspace_id,name,category,description,status,previous_status,
+                    completion_source,flag,notes,remote,remote_mode,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (challenge, workspace, "Example", "rev", "Inspect the artifact", "pending",
+                 None, None, None, "", "", "none", "2026-01-01", "2026-01-01"),
+            )
+            db.execute(
+                """CREATE TABLE provider_accounts (
+                   id TEXT PRIMARY KEY,provider TEXT NOT NULL,label TEXT NOT NULL,
+                   selected INTEGER NOT NULL,model TEXT,reasoning_effort TEXT,
+                   snapshot TEXT,checked_at REAL,created_at REAL NOT NULL,
+                   owner_user_id TEXT NOT NULL,service_tier TEXT,ultracode INTEGER NOT NULL DEFAULT 0,
+                   auth_kind TEXT NOT NULL DEFAULT 'oauth')"""
+            )
+            db.execute(
+                """CREATE TABLE account_lifecycle_blocks (
+                   owner_user_id TEXT PRIMARY KEY,account_id TEXT NOT NULL,started_at REAL NOT NULL)"""
+            )
+            for account_id, provider, model in (
+                (codex_account, "codex", "gpt-6-sol"),
+                (claude_account, "claude", "opus"),
+            ):
+                db.execute(
+                    """INSERT INTO provider_accounts
+                       (id,provider,label,selected,model,reasoning_effort,snapshot,created_at,owner_user_id)
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (account_id, provider, "test", 1, model, "high",
+                     json.dumps({"status": "authenticated"}), 1, owner),
+                )
+        coordinator = SolverExchangeCoordinator(
+            settings.database_path, settings.data_dir, settings.data_dir / "accounts",
+            settings.data_dir / "solver-exchange", enforce_host_ownership=False,
+        )
+
+        def enqueue(provider: str, account_id: str, model: str):
+            return coordinator.enqueue(
+                owner, workspace, challenge, provider=provider, expected_account_id=account_id,
+                configuration_override=ModelConfiguration(provider, model, "high"),
+            )
+
+        first = enqueue("codex", codex_account, "gpt-6-sol")
+        with closing(connect(settings)) as db:
+            source = dict(db.execute("SELECT * FROM solver_jobs WHERE id=?", (first["id"],)).fetchone())
+        history = self.old / "home" / "sessions" / "2026" / "11" / "04" / f"rollout-{SESSION_ID}.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text('{"type":"message","content":"prior observation"}\n', encoding="utf-8")
+        self.assertTrue(capture_snapshot(
+            self.active, self.old, "codex", SESSION_ID,
+            source["challenge_input_sha256"], self.baseline,
+        ))
+        (self.active / "state.json").write_text(json.dumps({
+            "protocol": EXCHANGE_PROTOCOL,
+            "job_id": first["id"],
+            "private_notes": "Observed an input boundary and recorded the next check.",
+        }), encoding="utf-8")
+        events = self.active / "events"
+        events.mkdir()
+        (events / "00000001.json").write_text(json.dumps({
+            "protocol": EXCHANGE_PROTOCOL,
+            "job_id": first["id"],
+            "sequence": 1,
+            "kind": "released",
+            "created_at": 1.0,
+            "status": "refused",
+            "terminal": True,
+            "error": {
+                "code": "premature_progress_response",
+                "message": "The turn ended before a verified result.",
+                "stage": "solve",
+                "category": "provider",
+                "retryable": True,
+            },
+        }), encoding="utf-8")
+        self.assertTrue(coordinator._ingest_events(source, self.active))
+        with closing(connect(settings)) as db, db:
+            checkpoint = db.execute(
+                "SELECT checkpoint_json FROM solver_retry_checkpoints WHERE challenge_id=?",
+                (challenge,),
+            ).fetchone()
+            saved = db.execute(
+                "SELECT session_id FROM solver_continuations WHERE challenge_id=?",
+                (challenge,),
+            ).fetchone()
+            self.assertIsNotNone(checkpoint)
+            self.assertEqual(saved["session_id"], SESSION_ID)
+            self.assertEqual(decode_checkpoint(checkpoint["checkpoint_json"]).reason, "turn_limit")
+            self.assertIn(
+                "input boundary", decode_checkpoint(checkpoint["checkpoint_json"]).private_notes,
+            )
+            stored_job = db.execute(
+                "SELECT status,released_ingested FROM solver_jobs WHERE id=?",
+                (first["id"],),
+            ).fetchone()
+            self.assertEqual((stored_job["status"], stored_job["released_ingested"]), ("refused", 1))
+        resumed = enqueue("codex", codex_account, "gpt-6-sol")
+        self.assertEqual(resumed["continuation_mode"], "session")
+        self.assertEqual(resumed["continuation_source_job_id"], first["id"])
+
+        with closing(connect(settings)) as db, db:
+            db.execute("UPDATE solver_jobs SET status='cancelled' WHERE id=?", (resumed["id"],))
+            db.execute("UPDATE challenges SET status='failed' WHERE id=?", (challenge,))
+        switched = enqueue("claude", claude_account, "opus")
+        self.assertEqual(switched["continuation_mode"], "workspace")
+        self.assertEqual(switched["continuation_source_job_id"], first["id"])
+
+        # The new refusal reason must not relabel a failed job or a job that
+        # already carries a candidate flag as an ordinary turn limit.
+        for outcome in (
+            {"status": "failed", "error": {"code": "premature_progress_response"}},
+            {"status": "refused", "flag": "CTF{candidate}",
+             "error": {"code": "premature_progress_response"}},
+        ):
+            with self.subTest(outcome=outcome):
+                with closing(connect(settings)) as db, db:
+                    db.execute(
+                        "DELETE FROM solver_retry_checkpoints WHERE challenge_id=?",
+                        (challenge,),
+                    )
+                coordinator._capture_private_notes(source, self.active, outcome)
+                with closing(connect(settings)) as db:
+                    checkpoint = db.execute(
+                        "SELECT checkpoint_json FROM solver_retry_checkpoints WHERE challenge_id=?",
+                        (challenge,),
+                    ).fetchone()
+                self.assertEqual(decode_checkpoint(checkpoint["checkpoint_json"]).reason, "provider_failure")
+
     def test_endpoint_rotation_after_unfinished_run_keeps_session(self) -> None:
         meta = self._capture("codex")
         source_id = "d" * 32
@@ -390,11 +669,93 @@ class ContinuationContractTests(unittest.TestCase):
                 self.assertIsNotNone(continuation)
                 self.assertEqual(continuation[3], "session")
                 self.assertEqual(continuation[1]["input_sha256"], "c" * 64)
+        # A follow-up has a completed checkpoint even when its source was an
+        # unfinished solve. Its explicit source binding may still resume the
+        # same native session after an endpoint-only rotation.
+        job["followup_source_job_id"] = source_id
+        job["retry_checkpoint_json"] = encode_checkpoint(RetryCheckpoint(
+            revision=1, rejected_flags=(), private_notes="", prior_writeup="",
+            reason="completed",
+        ))
+        continuation = SolverExchangeCoordinator._continuation_for_stage(coordinator, job)
+        self.assertIsNotNone(continuation)
+        self.assertEqual(continuation[3], "session")
+        self.assertEqual(continuation[1]["input_sha256"], "c" * 64)
+        del job["followup_source_job_id"]
+        self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
+        job["retry_checkpoint_json"] = encode_checkpoint(RetryCheckpoint(
+            revision=1, rejected_flags=(), private_notes="", prior_writeup="",
+            reason="cancelled",
+        ))
         job["challenge_base_sha256"] = "e" * 64
         self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
         job["challenge_base_sha256"] = "b" * 64
         job["remote_mode"] = "none"
         self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
+
+    def test_followup_description_port_rotation_restores_real_bundle(self) -> None:
+        meta = self._capture("codex")
+        source_id = "e" * 32
+        store = self.root / "continuations"
+        store.mkdir()
+        shutil.copytree(self.active / "continuation", store / source_id)
+        old_description = "Find the flag at http://vm.example:1001/"
+        new_description = "Find the flag at http://vm.example:2002/"
+        current = {
+            "name": "DreamFlow", "category": "web", "description": new_description,
+            "flag_format": "CTF{...}", "attachments": [],
+            "remote": "http://vm.example:2002/", "remote_mode": "endpoint",
+        }
+        current_base = {k: v for k, v in current.items() if k not in {"remote", "remote_mode"}}
+        source_base = {**current_base, "description": old_description}
+        old_base_sha = hashlib.sha256(_json_bytes(source_base)).hexdigest()
+        new_base_sha = hashlib.sha256(_json_bytes(current_base)).hexdigest()
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE solver_continuations(
+              source_job_id TEXT, owner_user_id TEXT, workspace_id TEXT,
+              challenge_id TEXT, input_sha256 TEXT, archive_sha256 TEXT,
+              archive_size INTEGER, session_id TEXT);
+            CREATE TABLE solver_jobs(
+              id TEXT, owner_user_id TEXT, workspace_id TEXT, challenge_id TEXT,
+              released_ingested INTEGER, challenge_input_sha256 TEXT,
+              challenge_base_sha256 TEXT, remote_mode TEXT, provider TEXT,
+              challenge_description TEXT);
+        """)
+        db.execute("INSERT INTO solver_jobs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (source_id, "owner", "workspace", "challenge", 1,
+                    INPUT_SHA256, old_base_sha, "endpoint", "codex", old_description))
+        db.execute("INSERT INTO solver_continuations VALUES(?,?,?,?,?,?,?,?)",
+                   (source_id, "owner", "workspace", "challenge", INPUT_SHA256,
+                    meta["archive_sha256"], meta["archive_size"], SESSION_ID))
+        coordinator = SimpleNamespace(_connect=lambda: db, continuations_dir=store)
+        job = {
+            "continuation_source_job_id": source_id, "followup_source_job_id": source_id,
+            "job_mode": "solve", "owner_user_id": "owner", "workspace_id": "workspace",
+            "challenge_id": "challenge", "challenge_base_sha256": new_base_sha,
+            "challenge_input_sha256": "c" * 64, "remote_mode": "endpoint",
+            "continuation_mode": "session",
+            "retry_checkpoint_json": encode_checkpoint(RetryCheckpoint(
+                revision=1, rejected_flags=(), private_notes="", prior_writeup="",
+                reason="completed",
+            )),
+        }
+        with patch("ctf_agent.solver_exchange._challenge_input_payload", return_value=current):
+            continuation = SolverExchangeCoordinator._continuation_for_stage(coordinator, job)
+        self.assertIsNotNone(continuation)
+        self.assertEqual(continuation[3], "session")
+        self.assertEqual(continuation[1]["input_sha256"], "c" * 64)
+
+        # A new endpoint in a suffix cannot carry unrelated changed material.
+        current["description"] = (
+            old_description + "\nDifferent artifact. Connect http://vm.example:2002/"
+        )
+        current_base["description"] = current["description"]
+        job["challenge_base_sha256"] = hashlib.sha256(_json_bytes(current_base)).hexdigest()
+        with patch("ctf_agent.solver_exchange._challenge_input_payload", return_value=current):
+            self.assertIsNone(SolverExchangeCoordinator._continuation_for_stage(coordinator, job))
 
     def test_cross_provider_handoff_carries_work_but_not_session_history(self) -> None:
         meta = self._capture("codex")
@@ -497,7 +858,10 @@ class ContinuationContractTests(unittest.TestCase):
         async def request(method, params):
             seen.append(method)
             if method == "thread/resume":
-                raise AppServerFailure({"code": "provider_session_not_found"})
+                raise AppServerFailure({
+                    "code": -32600,
+                    "message": f"no rollout found for thread id {SESSION_ID}",
+                })
             return {"thread": {"id": "new-thread"}, "model": "gpt-6-sol"}
 
         driver.request = request
@@ -509,6 +873,73 @@ class ContinuationContractTests(unittest.TestCase):
         self.assertEqual(seen, ["thread/resume", "thread/start"])
         self.assertEqual(events, ["workspace_restored"])
         self.assertIsNone(driver.resume_thread_id)
+
+    def test_codex_other_invalid_request_preserves_session(self) -> None:
+        for message in (
+            "invalid config",
+            "no rollout found for thread id 00000000-0000-0000-0000-000000000000",
+        ):
+            with self.subTest(message=message):
+                driver = object.__new__(CodexAppServer)
+                driver.thread_id = None
+                driver.resume_thread_id = SESSION_ID
+                driver.challenge = self.workdir
+                events = []
+                driver.continuation_event = events.append
+                driver._sandbox_parameters = lambda *args, **kwargs: {"sandbox": "workspace-write"}
+                seen = []
+
+                async def request(method, params):
+                    seen.append(method)
+                    raise AppServerFailure({"code": -32600, "message": message})
+
+                driver.request = request
+                manifest = SimpleNamespace(
+                    configuration=ModelConfiguration("codex", "gpt-6-sol", "high"),
+                    network_enabled=True,
+                )
+                with self.assertRaises(AppServerFailure) as raised:
+                    asyncio.run(driver._thread(manifest))
+                self.assertEqual(raised.exception.payload["message"], message)
+                self.assertEqual(seen, ["thread/resume"])
+                self.assertEqual(events, [])
+                self.assertEqual(driver.resume_thread_id, SESSION_ID)
+
+    def test_codex_transient_resume_failure_preserves_session(self) -> None:
+        driver = object.__new__(CodexAppServer)
+        driver.thread_id = None
+        driver.resume_thread_id = SESSION_ID
+        driver.challenge = self.workdir
+        events = []
+        driver.continuation_event = events.append
+        driver._sandbox_parameters = lambda *args, **kwargs: {"sandbox": "workspace-write"}
+        seen = []
+
+        async def request(method, params):
+            seen.append(method)
+            raise AppServerFailure({"code": "provider_unavailable", "retryable": True})
+
+        driver.request = request
+        manifest = SimpleNamespace(
+            configuration=ModelConfiguration("codex", "gpt-6-sol", "high"),
+            network_enabled=True,
+        )
+        with self.assertRaises(AppServerFailure) as raised:
+            asyncio.run(driver._thread(manifest))
+        self.assertEqual(raised.exception.payload["code"], "provider_unavailable")
+        self.assertEqual(seen, ["thread/resume"])
+        self.assertEqual(events, [])
+        self.assertEqual(driver.resume_thread_id, SESSION_ID)
+        self.assertEqual(_snapshot_session_id(driver), SESSION_ID)
+        history = self.old / "home" / "sessions" / "2026" / "11" / "04" / f"rollout-{SESSION_ID}.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text('{"type":"message"}\n', encoding="utf-8")
+        self.assertTrue(capture_snapshot(
+            self.active, self.old, "codex", _snapshot_session_id(driver),
+            INPUT_SHA256, self.baseline,
+        ))
+        meta = json.loads((self.active / "continuation" / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["session_id"], SESSION_ID)
 
     def test_claude_resume_rejection_retries_once_as_fresh_session(self) -> None:
         driver = ClaudePrintDriver(

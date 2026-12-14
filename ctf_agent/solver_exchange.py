@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from .remote_relay import RemoteAccessError, parse_connection_info
+from .ctfd import CTFdError, normalize_url
+from .agent_workspace import normalize_categories
 from .solver_continuation import ContinuationInvalid, stage_workspace_only
 from .solver import ModelConfiguration, SelectedAccount, normalize_provider_diagnostic, normalize_rate_limit_context
 from .solver_worker import (
@@ -196,6 +198,7 @@ CREATE TABLE IF NOT EXISTS solver_jobs (
     continuation_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(continuation_confirmed IN (0,1)),
     writeup_instruction TEXT NOT NULL DEFAULT '',
     writeup_locale TEXT NOT NULL DEFAULT 'ko' CHECK(writeup_locale IN ('ko','en')),
+    web_entry TEXT NOT NULL DEFAULT 'full' CHECK(web_entry IN ('full','quick')),
     source_writeup_sha256 TEXT,
     source_solver_job_id TEXT,
     followup_source_job_id TEXT,
@@ -206,6 +209,8 @@ CREATE TABLE IF NOT EXISTS solver_jobs (
     remote_mode TEXT NOT NULL DEFAULT 'unknown',
     remote_absence_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(remote_absence_confirmed IN (0,1)),
     flag_rejected_at REAL,
+    writeup_ctfd_hold INTEGER NOT NULL DEFAULT 0 CHECK(writeup_ctfd_hold IN (0,1)),
+    writeup_ctfd_flag_digest TEXT,
     error_json TEXT,
     flag_hooked INTEGER NOT NULL DEFAULT 0 CHECK(flag_hooked IN (0,1)),
     writeup_hooked INTEGER NOT NULL DEFAULT 0 CHECK(writeup_hooked IN (0,1)),
@@ -964,6 +969,17 @@ class SolverExchangeCoordinator:
                 )
             if "flag_rejected_at" not in columns:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN flag_rejected_at REAL")
+            if "writeup_ctfd_hold" not in columns:
+                db.execute(
+                    "ALTER TABLE solver_jobs ADD COLUMN writeup_ctfd_hold "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK(writeup_ctfd_hold IN (0,1))"
+                )
+            if "writeup_ctfd_flag_digest" not in columns:
+                db.execute("ALTER TABLE solver_jobs ADD COLUMN writeup_ctfd_flag_digest TEXT")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_solver_ctfd_held_writeup "
+                "ON solver_jobs(updated_at,id) WHERE writeup_ctfd_hold=1"
+            )
             if "account_label" not in columns:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN account_label TEXT NOT NULL DEFAULT ''")
             if "job_mode" not in columns:
@@ -972,6 +988,8 @@ class SolverExchangeCoordinator:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN writeup_instruction TEXT NOT NULL DEFAULT ''")
             if "writeup_locale" not in columns:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN writeup_locale TEXT NOT NULL DEFAULT 'ko' CHECK(writeup_locale IN ('ko','en'))")
+            if "web_entry" not in columns:
+                db.execute("ALTER TABLE solver_jobs ADD COLUMN web_entry TEXT NOT NULL DEFAULT 'full' CHECK(web_entry IN ('full','quick'))")
             if "source_writeup_sha256" not in columns:
                 db.execute("ALTER TABLE solver_jobs ADD COLUMN source_writeup_sha256 TEXT")
             if "source_solver_job_id" not in columns:
@@ -1188,6 +1206,7 @@ class SolverExchangeCoordinator:
         job_mode: str = "solve",
         writeup_instruction: str | None = None,
         writeup_locale: str = "ko",
+        web_entry: str | None = None,
         confirm_no_remote: bool = False,
         followup_source_job_id: str | None = None,
         followup_prompt: str | None = None,
@@ -1210,6 +1229,10 @@ class SolverExchangeCoordinator:
                 raise ExchangeError("invalid_followup", "후속 질문 설정이 다른 실행 설정과 충돌합니다.", category="input")
         if writeup_locale not in {"ko", "en"}:
             raise ExchangeError("invalid_writeup_locale", "지원하지 않는 write-up 언어입니다.", category="output")
+        if web_entry is not None and (type(web_entry) is not str or web_entry not in {"full", "quick"}):
+            raise ExchangeError("invalid_web_entry", "Unsupported web entry variant.", category="input")
+        if web_entry == "quick" and job_mode != "solve":
+            raise ExchangeError("invalid_web_entry", "Quick web entry is only available for solve jobs.", category="input")
         if type(confirm_no_remote) is not bool or (confirm_no_remote and job_mode != "solve"):
             raise ExchangeError("invalid_remote_confirmation", "원격 정보 없음 확인 요청을 확인할 수 없습니다.", category="input")
         instruction = normalize_writeup_refinement_instruction(writeup_instruction)
@@ -1306,7 +1329,7 @@ class SolverExchangeCoordinator:
                         db.commit()
                         return self.get(existing_ultra["id"], owner_user_id)
                 challenge = db.execute(
-                    """SELECT c.status,c.remote_mode,c.description,c.flag,c.completion_source,w.owner_user_id
+                    """SELECT c.status,c.category,c.remote_mode,c.description,c.flag,c.completion_source,w.owner_user_id
                               FROM challenges c
                        JOIN workspaces w ON w.id=c.workspace_id
                        JOIN users u ON u.id=w.owner_user_id
@@ -1316,6 +1339,10 @@ class SolverExchangeCoordinator:
                 ).fetchone()
                 if not challenge:
                     raise ExchangeError("challenge_not_found", "문제를 찾을 수 없습니다.")
+                if web_entry == "quick":
+                    categories = normalize_categories(challenge["category"] or "")
+                    if categories != ("unknown",) and "web" not in categories:
+                        raise ExchangeError("invalid_web_entry", "Quick web entry requires a web challenge.", category="input")
                 if job_mode == "solve" and followup_source_job_id is None and challenge["status"] == "solved":
                     raise ExchangeError("challenge_completed", "완료를 취소한 뒤 다시 풀이를 시작해 주세요.")
                 followup_source = None
@@ -1401,7 +1428,27 @@ class SolverExchangeCoordinator:
                 challenge_base_sha256 = _challenge_base_sha256(
                     db, owner_user_id, workspace_id, challenge_id
                 )
+                followup_remote_resume = False
                 if followup_source is not None and followup_source["challenge_input_sha256"] != challenge_input_sha256:
+                    # Follow-up text is still useful when only an expiring VM
+                    # endpoint rotated. Prove the immutable material is the
+                    # same before binding the old session to the new input.
+                    followup_remote_resume = bool(
+                        followup_source["remote_mode"] == "endpoint"
+                        and challenge["remote_mode"] == "endpoint"
+                        and (
+                            followup_source["challenge_base_sha256"] == challenge_base_sha256
+                            or _remote_description_resume(
+                                db, followup_source, owner_user_id, workspace_id,
+                                challenge_id, challenge_base_sha256,
+                                allow_appended_details=False,
+                            )
+                        )
+                    )
+                if followup_source is not None and (
+                    followup_source["challenge_input_sha256"] != challenge_input_sha256
+                    and not followup_remote_resume
+                ):
                     raise ExchangeError(
                         "followup_input_changed",
                         "이 세션 이후 문제 입력이 변경됐습니다. 변경된 입력으로 새 풀이를 시작해 주세요.",
@@ -1575,6 +1622,8 @@ class SolverExchangeCoordinator:
                         category="input",
                     )
                 retry_checkpoint_json = None
+                remote_resume = False
+                description_resume = False
                 if checkpoint_row and job_mode == "solve" and followup_source is None:
                     try:
                         checkpoint = decode_checkpoint(checkpoint_row["checkpoint_json"])
@@ -1816,7 +1865,14 @@ class SolverExchangeCoordinator:
                             and source["remote_mode"] in {"unknown", "none", "endpoint"}
                             and remote_mode in {"none", "endpoint"}
                         )
-                        if saved_exact or saved_remote:
+                        saved_followup_remote = bool(
+                            source and followup_source and followup_remote_resume
+                            and source["id"] == followup_source["id"]
+                            and saved["input_sha256"] == source["challenge_input_sha256"]
+                            and source["remote_mode"] == "endpoint"
+                            and remote_mode == "endpoint"
+                        )
+                        if saved_exact or saved_remote or saved_followup_remote:
                             continuation_source_job_id = saved["source_job_id"]
                             runtime_match = _matching_provider_runtime(
                                 source, configuration.provider,
@@ -1836,7 +1892,7 @@ class SolverExchangeCoordinator:
                                 and bool(source["subagents_enabled"]) == effective_subagents_enabled
                                 and runtime_match
                             )
-                            continuation_mode = "session" if (saved_exact or saved_remote) and exact_configuration and saved["session_id"] else "workspace"
+                            continuation_mode = "session" if (saved_exact or saved_remote or saved_followup_remote) and exact_configuration and saved["session_id"] else "workspace"
                 if ultra_source_job_id is not None:
                     source = db.execute(
                         "SELECT * FROM solver_jobs WHERE id=? AND owner_user_id=? AND workspace_id=? AND challenge_id=?",
@@ -1868,17 +1924,52 @@ class SolverExchangeCoordinator:
                             "Ultra 전환 원본, 풀이 기록 또는 현재 문제 입력이 일치하지 않습니다.",
                             category="input",
                         )
+                variant_source_id = (
+                    followup_source_job_id or ultra_source_job_id or continuation_source_job_id
+                )
+                variant_source = db.execute(
+                    """SELECT web_entry FROM solver_jobs WHERE id=? AND owner_user_id=?
+                       AND workspace_id=? AND challenge_id=?""",
+                    (variant_source_id, owner_user_id, workspace_id, challenge_id),
+                ).fetchone() if variant_source_id else None
+                stateful_variant = bool(
+                    followup_source_job_id or ultra_source_job_id
+                    or continuation_mode != "fresh"
+                )
+                inherited_web_entry = variant_source["web_entry"] if variant_source and stateful_variant else None
+                if stateful_variant and inherited_web_entry is None:
+                    # A missing continuation source cannot establish the quick arm.
+                    if web_entry == "quick":
+                        raise ExchangeError(
+                            "web_entry_mismatch",
+                            "The source web entry variant is unavailable.",
+                            category="input",
+                        )
+                    inherited_web_entry = "full"
+                if (
+                    inherited_web_entry is not None
+                    and web_entry is not None
+                    and web_entry != inherited_web_entry
+                ):
+                    raise ExchangeError(
+                        "web_entry_mismatch",
+                        "A continued solve must keep its source web entry variant.",
+                        category="input",
+                    )
+                effective_web_entry = (
+                    inherited_web_entry or web_entry or "full"
+                )
                 db.execute(
                     """INSERT INTO solver_jobs
                        (id,job_mode,owner_user_id,workspace_id,challenge_id,account_id,account_label,provider,auth_kind,model,
                          reasoning_effort,subagents_enabled,ultra_escalation_mode,ultra_source_job_id,ultracode,max_reasoning_available,service_tier,codex_version,codex_runtime_sha256,claude_version,claude_runtime_sha256,
-                         retry_checkpoint_json,continuation_mode,continuation_source_job_id,writeup_instruction,writeup_locale,source_writeup_sha256,source_solver_job_id,followup_source_job_id,followup_prompt,
+                         retry_checkpoint_json,continuation_mode,continuation_source_job_id,writeup_instruction,writeup_locale,web_entry,source_writeup_sha256,source_solver_job_id,followup_source_job_id,followup_prompt,
                         challenge_input_sha256,challenge_base_sha256,challenge_description,remote_mode,remote_absence_confirmed,status,previous_challenge_status,flag,private_notes,
                         solver_artifact_json,flag_hooked,created_at,updated_at)
                        VALUES(:id,:job_mode,:owner_user_id,:workspace_id,:challenge_id,:account_id,
                                 :account_label,:provider,:auth_kind,:model,:reasoning_effort,:subagents_enabled,:ultra_escalation_mode,:ultra_source_job_id,:ultracode,:max_reasoning_available,:service_tier,:codex_version,
                                :codex_runtime_sha256,:claude_version,:claude_runtime_sha256,:retry_checkpoint_json,:continuation_mode,:continuation_source_job_id,
-                               :writeup_instruction,:writeup_locale,:source_writeup_sha256,:source_solver_job_id,:followup_source_job_id,:followup_prompt,
+                               :writeup_instruction,:writeup_locale,:web_entry,:source_writeup_sha256,:source_solver_job_id,:followup_source_job_id,:followup_prompt,
                               :challenge_input_sha256,:challenge_base_sha256,:challenge_description,:remote_mode,:remote_absence_confirmed,'queued',:previous_challenge_status,:flag,
                               :private_notes,:solver_artifact_json,:flag_hooked,:created_at,:updated_at)""",
                     {
@@ -1911,6 +2002,7 @@ class SolverExchangeCoordinator:
                         "continuation_source_job_id": continuation_source_job_id,
                         "writeup_instruction": instruction,
                         "writeup_locale": writeup_locale,
+                        "web_entry": effective_web_entry,
                         "source_writeup_sha256": source_writeup_sha256,
                         "source_solver_job_id": source_solver_job_id,
                         "followup_source_job_id": followup_source_job_id,
@@ -2019,7 +2111,7 @@ class SolverExchangeCoordinator:
             # limit on hidden rows or make the UI poll through empty pages.
             event_rows = db.execute(
                 """SELECT sequence,event_json FROM solver_job_events
-                   WHERE job_id=? AND sequence>? AND kind!='activity_evidence'
+                   WHERE job_id=? AND sequence>? AND kind NOT IN ('activity_evidence','provider_timing')
                    ORDER BY sequence LIMIT ?""",
                 (job_id, after, limit),
             ).fetchall()
@@ -2110,7 +2202,7 @@ class SolverExchangeCoordinator:
             )
         with self._connect() as db:
             row = db.execute(
-                "SELECT account_id,model,service_tier,workspace_id,challenge_id,writeup_locale,subagents_enabled FROM solver_jobs WHERE id=? AND owner_user_id=?",
+                "SELECT account_id,model,service_tier,workspace_id,challenge_id,writeup_locale,web_entry,subagents_enabled FROM solver_jobs WHERE id=? AND owner_user_id=?",
                 (job_id, owner_user_id),
             ).fetchone()
         if not row:
@@ -2380,7 +2472,8 @@ class SolverExchangeCoordinator:
                 "observation": observation, "requested_delivery": requested_delivery,
                 "delivery_status": "queued"}
 
-    def reject_candidate(self, job_id: str, owner_user_id: str) -> dict[str, Any]:
+    def reject_candidate(self, job_id: str, owner_user_id: str, *,
+                         expected_flag_digest: str | None = None) -> dict[str, Any]:
         """Record one agent candidate as wrong for the next isolated job.
 
         An active result can be excluded immediately. Its worker is asked to
@@ -2415,6 +2508,18 @@ class SolverExchangeCoordinator:
                     "candidate_not_rejectable",
                     "write-up 보완 작업에서는 검증된 Flag를 오답으로 처리할 수 없습니다.",
                 )
+            # A CTFd verdict belongs to the submitted Flag, not to every
+            # later candidate produced by this solver job. Compare inside the
+            # same write transaction that rejects the candidate.
+            if expected_flag_digest is not None:
+                if (not isinstance(expected_flag_digest, str) or
+                        not re.fullmatch(r"[0-9a-f]{64}", expected_flag_digest)):
+                    raise ExchangeError("candidate_digest_invalid", "Invalid candidate digest.", category="safety")
+                if (not isinstance(row["flag"], str) or
+                        not secrets.compare_digest(
+                            _flag_hook_digest(row["flag"]), expected_flag_digest
+                        )):
+                    raise ExchangeError("candidate_changed", "The judged Flag is no longer current.")
             if row["flag_rejected_at"] is not None:
                 raise ExchangeError("candidate_already_rejected", "이미 오답으로 처리한 Flag입니다.")
             active_candidate = row["status"] in _OPEN_STATUSES and not row["released_ingested"]
@@ -2547,7 +2652,8 @@ class SolverExchangeCoordinator:
                 ),
             )
             db.execute(
-                """UPDATE solver_jobs SET flag_rejected_at=?,flag_hooked=1,
+                """UPDATE solver_jobs SET flag_rejected_at=?,flag_hooked=1,writeup_ctfd_hold=0,
+                     writeup_ctfd_flag_digest=NULL,
                      writeup_hooked=1,cancel_requested=CASE WHEN ? THEN 1 ELSE cancel_requested END,
                      updated_at=? WHERE id=?""",
                 (timestamp, int(active_candidate), timestamp, job_id),
@@ -2575,6 +2681,136 @@ class SolverExchangeCoordinator:
                     "문제 상태가 변경되어 Flag를 오답으로 처리하지 않았습니다.",
                 )
         return self.get(job_id, owner_user_id)
+
+    def finalize_ctfd_held_writeup(
+        self, job_id: str, owner_user_id: str, expected_flag_digest: str,
+    ) -> str:
+        """Publish a held solver write-up only after its CTFd verdict settles.
+
+        Returns pending, incorrect, published, or dropped. The verdict and
+        ownership are checked in the same write transaction as publication.
+        """
+
+        if not _JOB_ID.fullmatch(job_id) or not re.fullmatch(r"[0-9a-f]{64}", expected_flag_digest):
+            raise ExchangeError("invalid_held_writeup", "Invalid held write-up identity.", category="safety")
+        timestamp = self.clock()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT j.*,c.flag AS challenge_flag,c.status AS challenge_status,
+                          c.completion_source AS challenge_completion_source,
+                          c.notes AS challenge_notes,c.ctfd_id AS challenge_ctfd_id,
+                          w.owner_user_id AS workspace_owner
+                   FROM solver_jobs j
+                   LEFT JOIN challenges c ON c.id=j.challenge_id AND c.workspace_id=j.workspace_id
+                   LEFT JOIN workspaces w ON w.id=j.workspace_id
+                   WHERE j.id=? AND j.owner_user_id=?""",
+                (job_id, owner_user_id),
+            ).fetchone()
+            if row is None or not row["writeup_ctfd_hold"]:
+                return "dropped"
+            eligible, submission = _ctfd_verdict_context(db, row, expected_flag_digest)
+            if submission and submission["ctfd_id"] == row["challenge_ctfd_id"]:
+                judges_candidate = bool(
+                    submission["source_solver_job_id"] == job_id
+                    or submission["active_generation"] == submission["connection_generation"]
+                )
+                if judges_candidate and (
+                    submission["status"] == "incorrect"
+                    or (submission["status"] == "network_error" and
+                        submission["result_code"] == "remote_submission_incorrect")
+                ) and (
+                    isinstance(row["flag"], str)
+                    and row["writeup_ctfd_flag_digest"] == expected_flag_digest
+                    and secrets.compare_digest(_flag_hook_digest(row["flag"]), expected_flag_digest)
+                    and row["challenge_flag"] == row["flag"]
+                ):
+                    return "incorrect"
+                confirmed_correct = (
+                    submission["status"] in {"correct", "already_solved"}
+                    or (submission["status"] == "network_error" and
+                        submission["result_code"] == "remote_submission_correct")
+                )
+                if eligible and not (judges_candidate and confirmed_correct):
+                    return "pending"
+            elif eligible and (submission is not None or not row["flag_hooked"]):
+                # A flag hook can still be pending after a storage or process
+                # failure. A stale generation or changed challenge mapping also
+                # cannot verify the current Flag. Do not publish either draft.
+                return "pending"
+            if row["status"] in _OPEN_STATUSES or not row["released_ingested"]:
+                return "pending"
+            valid = bool(
+                row["workspace_owner"] == owner_user_id
+                and row["job_mode"] == "solve"
+                and row["status"] == "completed"
+                and row["flag_rejected_at"] is None
+                and isinstance(row["flag"], str)
+                and row["writeup_ctfd_flag_digest"] == expected_flag_digest
+                and secrets.compare_digest(_flag_hook_digest(row["flag"]), expected_flag_digest)
+                and row["challenge_flag"] == row["flag"]
+                and row["challenge_completion_source"] != "manual"
+                and row["writeup_markdown"]
+                and not contains_internal_operation(row["writeup_markdown"])
+            )
+            latest = db.execute(
+                """SELECT id FROM solver_jobs WHERE owner_user_id=? AND workspace_id=?
+                     AND challenge_id=? AND job_mode='solve' AND flag IS NOT NULL
+                     AND flag_rejected_at IS NULL ORDER BY created_at DESC,id DESC LIMIT 1""",
+                (owner_user_id, row["workspace_id"], row["challenge_id"]),
+            ).fetchone()
+            existing = db.execute(
+                "SELECT markdown FROM challenge_writeups WHERE challenge_id=?",
+                (row["challenge_id"],),
+            ).fetchone()
+            if not valid or not latest or latest["id"] != job_id or existing is not None:
+                # A newer result, manual edit, or failed job owns the view.
+                # Retain the private event log but never enqueue its file hook.
+                db.execute(
+                    """UPDATE solver_jobs SET writeup_ctfd_hold=0,writeup_ctfd_flag_digest=NULL,
+                           writeup_hooked=1,
+                           updated_at=? WHERE id=? AND writeup_ctfd_hold=1""",
+                    (timestamp, job_id),
+                )
+                return "dropped"
+            merged_notes = merge_generated_writeup(row["challenge_notes"], row["writeup_markdown"])
+            stamp = _utc_stamp(timestamp)
+            db.execute(
+                """INSERT INTO challenge_writeups(challenge_id,markdown,created_at,updated_at)
+                   VALUES(?,?,?,?)""",
+                (row["challenge_id"], row["writeup_markdown"], stamp, stamp),
+            )
+            changed = db.execute(
+                """UPDATE challenges SET status='solved',previous_status='flag_found',
+                     completion_source='agent',notes=?,updated_at=?
+                   WHERE id=? AND workspace_id=? AND flag=?
+                     AND (completion_source IS NULL OR completion_source!='manual')""",
+                (merged_notes, stamp, row["challenge_id"], row["workspace_id"], row["flag"]),
+            ).rowcount
+            if changed != 1:
+                raise ExchangeError("held_writeup_superseded", "Held write-up source changed.")
+            db.execute(
+                """UPDATE solver_jobs SET writeup_ctfd_hold=0,writeup_ctfd_flag_digest=NULL,
+                     writeup_hooked=0,
+                     updated_at=? WHERE id=? AND writeup_ctfd_hold=1""",
+                (timestamp, job_id),
+            )
+        return "published"
+
+    def discard_ctfd_held_writeup(
+        self, job_id: str, owner_user_id: str, expected_flag_digest: str,
+    ) -> None:
+        """Acknowledge a skipped wrong candidate without touching newer data."""
+
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """UPDATE solver_jobs SET writeup_ctfd_hold=0,
+                     writeup_ctfd_flag_digest=NULL,writeup_hooked=1,updated_at=?
+                   WHERE id=? AND owner_user_id=? AND writeup_ctfd_hold=1
+                     AND writeup_ctfd_flag_digest=?""",
+                (self.clock(), job_id, owner_user_id, expected_flag_digest),
+            )
 
     def has_open_challenge(
         self,
@@ -2707,7 +2943,7 @@ class SolverExchangeCoordinator:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 """SELECT id,status,job_mode,workspace_id,challenge_id,
-                          previous_challenge_status
+                          previous_challenge_status,followup_source_job_id
                    FROM solver_jobs WHERE owner_user_id=? AND status IN (%s)"""
                 % ",".join("?" for _ in _OPEN_STATUSES),
                 (owner_user_id, *_OPEN_STATUSES),
@@ -2724,7 +2960,7 @@ class SolverExchangeCoordinator:
                            WHERE job_id=? AND status IN ('queued','staged')""",
                         (timestamp, row["id"]),
                     )
-                    if row["job_mode"] == "solve":
+                    if row["job_mode"] == "solve" and not row["followup_source_job_id"]:
                         previous = row["previous_challenge_status"]
                         if previous not in _RESTORABLE_CHALLENGE_STATUSES:
                             previous = "pending"
@@ -3264,7 +3500,7 @@ class SolverExchangeCoordinator:
                     or not secrets.compare_digest(digest, row["source_writeup_sha256"])
                 )
             elif not unavailable:
-                unavailable = challenge["status"] == "solved"
+                unavailable = challenge["status"] == "solved" and not row["followup_source_job_id"]
             if unavailable:
                 error = (
                     ExchangeError(
@@ -3299,7 +3535,7 @@ class SolverExchangeCoordinator:
                    WHERE id=?""",
                 (timestamp, challenge["status"], worker_instance_id, timestamp, row["id"]),
             )
-            if row["job_mode"] == "solve":
+            if row["job_mode"] == "solve" and not row["followup_source_job_id"]:
                 db.execute(
                     """UPDATE challenges
                        SET previous_status=CASE WHEN status='running' THEN previous_status ELSE status END,
@@ -3665,7 +3901,9 @@ class SolverExchangeCoordinator:
                 }
                 reason = (
                     "timeout" if code == "timeout"
-                    else "turn_limit" if code == "flag_not_submitted"
+                    else "turn_limit" if code == "flag_not_submitted" or (
+                        status == "refused" and not flag and code == "premature_progress_response"
+                    )
                     else "provider_failure" if status == "failed"
                     else "provider_failure" if flag or code in resumable_refusals
                     else None
@@ -3933,13 +4171,20 @@ class SolverExchangeCoordinator:
                 (source_id, job["owner_user_id"], job["workspace_id"], job["challenge_id"]),
             ).fetchone()
             description_resume = bool(
-                source and checkpoint and checkpoint.reason in {
+                source and checkpoint and (
+                    checkpoint.reason in {
                     "needs_remote", "cancelled", "timeout", "provider_failure", "turn_limit",
-                }
+                    }
+                    or (checkpoint.reason == "completed" and job.get("followup_source_job_id") == source_id)
+                )
                 and source["challenge_base_sha256"] != job["challenge_base_sha256"]
                 and _remote_description_resume(
                     db, source, job["owner_user_id"], job["workspace_id"],
                     job["challenge_id"], job["challenge_base_sha256"],
+                    allow_appended_details=not (
+                        checkpoint.reason == "completed"
+                        and job.get("followup_source_job_id") == source_id
+                    ),
                 )
             )
         if not saved or not source or source["challenge_input_sha256"] != saved["input_sha256"]:
@@ -3952,9 +4197,12 @@ class SolverExchangeCoordinator:
                 and job["remote_mode"] in {"none", "endpoint"}
             )
             endpoint_rotation = bool(
-                checkpoint and checkpoint.reason in {
-                    "cancelled", "timeout", "provider_failure", "turn_limit",
-                }
+                checkpoint and (
+                    checkpoint.reason in {
+                        "cancelled", "timeout", "provider_failure", "turn_limit",
+                    }
+                    or (checkpoint.reason == "completed" and job.get("followup_source_job_id") == source_id)
+                )
                 and source["remote_mode"] == "endpoint"
                 and job["remote_mode"] == "endpoint"
             )
@@ -4160,6 +4408,7 @@ class SolverExchangeCoordinator:
                     "job_id": job["id"],
                     "job_mode": job["job_mode"],
                     "writeup_locale": job["writeup_locale"],
+                    **({"web_entry": job["web_entry"]} if job["web_entry"] != "full" else {}),
                     "challenge_name": record.get("canonical_name") or record["name"],
                     "challenge_text": record["description"],
                     "related_context": related_context,
@@ -4659,12 +4908,15 @@ class SolverExchangeCoordinator:
                 and challenge["status"] == "solved"
                 and challenge["completion_source"] == "manual"
             )
+            late_terminal_writeup = bool(
+                event["kind"] == "writeup" and current["released_ingested"]
+            )
             stored_event = event
             refinement_error = None
             prior_writeup_error = _optional_json(current["error_json"])
             publication_error = (
                 _unsafe_writeup_error()
-                if event["kind"] == "writeup"
+                if event["kind"] == "writeup" and not late_terminal_writeup
                 and (
                     contains_internal_operation(event["writeup_markdown"])
                     or isinstance(prior_writeup_error, dict)
@@ -4699,7 +4951,7 @@ class SolverExchangeCoordinator:
                     "error": release_publication_error,
                 }
                 stored_event.pop("writeup_markdown", None)
-            if is_refinement and publication_error is None and event["kind"] in {"flag", "writeup"}:
+            if is_refinement and publication_error is None and not late_terminal_writeup and event["kind"] in {"flag", "writeup"}:
                 if event["kind"] == "flag":
                     refinement_error = ExchangeError(
                         "writeup_refinement_flag_event",
@@ -4759,7 +5011,9 @@ class SolverExchangeCoordinator:
                         "terminal": False,
                         "created_at": event["created_at"],
                     }
-            if manual_override and event["kind"] == "writeup" and refinement_error is None and publication_error is None:
+            if late_terminal_writeup or (manual_override and event["kind"] == "writeup" and refinement_error is None and publication_error is None):
+                # A higher-sequence event can arrive after release during a
+                # worker/file race. A terminal job cannot publish a write-up.
                 stored_event = {
                     "protocol": event["protocol"],
                     "job_id": event["job_id"],
@@ -4777,7 +5031,9 @@ class SolverExchangeCoordinator:
             if not inserted:
                 return
             updates: dict[str, Any] = {"last_event_sequence": event["sequence"], "updated_at": timestamp}
-            kind = event["kind"]
+            kind = "late_writeup_ignored" if late_terminal_writeup else event["kind"]
+            if late_terminal_writeup and current["writeup_markdown"] is None:
+                updates["writeup_hooked"] = 1
             # Only provider-originated activity is a defensible first-output
             # proxy. Progress heartbeats and worker preparation are not model
             # responses; the public metric is deliberately named first activity.
@@ -4853,31 +5109,42 @@ class SolverExchangeCoordinator:
             elif kind == "flag":
                 if current["flag_rejected_at"] is not None:
                     # A late worker event must not re-publish a candidate that
-                    # the operator or CTFd has already ruled out.
-                    manual_override = True
-                    updates.update(cancel_requested=1, flag_hooked=1, writeup_hooked=1)
-                candidate_changed = current["flag"] != event["flag"]
-                already_delivered = False
-                if candidate_changed:
-                    already_delivered = db.execute(
-                        "SELECT 1 FROM solver_flag_hook_deliveries WHERE job_id=? AND flag_sha256=?",
-                        (job["id"], _flag_hook_digest(event["flag"])),
-                    ).fetchone() is not None
-                updates.update(
-                    status="flag_found",
-                    flag=event["flag"],
-                    flag_hooked=(int(already_delivered) if candidate_changed else current["flag_hooked"]),
-                )
-                if manual_override:
+                    # the operator or CTFd has already ruled out. Keep the
+                    # original canonical Flag so a pending CTFd cleanup stays
+                    # bound to the rejected candidate's digest.
                     updates.update(cancel_requested=1, flag_hooked=1, writeup_hooked=1)
                 else:
-                    if current["flag_at"] is None:
-                        updates["flag_at"] = timestamp
-                    db.execute(
-                        """UPDATE challenges SET flag=?,status='flag_found',completion_source=NULL,updated_at=?
-                           WHERE id=? AND workspace_id=?""",
-                        (event["flag"], _utc_stamp(timestamp), job["challenge_id"], job["workspace_id"]),
+                    candidate_changed = current["flag"] != event["flag"]
+                    already_delivered = False
+                    if candidate_changed:
+                        already_delivered = db.execute(
+                            "SELECT 1 FROM solver_flag_hook_deliveries WHERE job_id=? AND flag_sha256=?",
+                            (job["id"], _flag_hook_digest(event["flag"])),
+                        ).fetchone() is not None
+                    updates.update(
+                        status="flag_found",
+                        flag=event["flag"],
+                        flag_hooked=(int(already_delivered) if candidate_changed else current["flag_hooked"]),
                     )
+                    if candidate_changed and current["writeup_ctfd_hold"]:
+                        # The private draft belongs to the previous Flag.
+                        # Clear it before it can monopolize held reconciliation
+                        # or be delivered as the new candidate's file hook.
+                        updates.update(
+                            writeup_markdown=None, writeup_at=None,
+                            writeup_hooked=0, writeup_ctfd_hold=0,
+                            writeup_ctfd_flag_digest=None,
+                        )
+                    if manual_override:
+                        updates.update(cancel_requested=1, flag_hooked=1, writeup_hooked=1)
+                    else:
+                        if current["flag_at"] is None:
+                            updates["flag_at"] = timestamp
+                        db.execute(
+                            """UPDATE challenges SET flag=?,status='flag_found',completion_source=NULL,updated_at=?
+                               WHERE id=? AND workspace_id=?""",
+                            (event["flag"], _utc_stamp(timestamp), job["challenge_id"], job["workspace_id"]),
+                        )
             elif kind == "writeup":
                 if current["flag"] != event["flag"]:
                     raise ExchangeError("worker_result_mismatch", "write-up의 flag가 먼저 저장된 결과와 일치하지 않습니다.", category="safety")
@@ -4893,8 +5160,26 @@ class SolverExchangeCoordinator:
                     updates.update(status="writing", writeup_markdown=event["writeup_markdown"])
                 elif manual_override:
                     updates.update(status="writing", cancel_requested=1, flag_hooked=1, writeup_hooked=1)
+                elif (
+                    (current["writeup_ctfd_hold"] and
+                     current["writeup_ctfd_flag_digest"] == _flag_hook_digest(event["flag"]))
+                    or _pending_ctfd_verdict(db, current, event["flag"])
+                ):
+                    # A first solver or a duplicate can finish before CTFd
+                    # judges the same Flag. Keep its draft private until the
+                    # verdict is durable; a failed enqueue hook is also held.
+                    updates.update(
+                        status="writing", writeup_markdown=event["writeup_markdown"],
+                        writeup_ctfd_hold=1,
+                        writeup_ctfd_flag_digest=_flag_hook_digest(event["flag"]),
+                    )
+                    if current["writeup_at"] is None:
+                        updates["writeup_at"] = timestamp
                 else:
-                    updates.update(status="writing", writeup_markdown=event["writeup_markdown"])
+                    updates.update(
+                        status="writing", writeup_markdown=event["writeup_markdown"],
+                        writeup_ctfd_hold=0, writeup_ctfd_flag_digest=None,
+                    )
                     if current["writeup_at"] is None:
                         updates["writeup_at"] = timestamp
                     writeup_timestamp = _utc_stamp(timestamp)
@@ -5205,6 +5490,7 @@ class SolverExchangeCoordinator:
                 """SELECT id FROM solver_jobs
                    WHERE (flag IS NOT NULL AND flag_hooked=0)
                       OR (writeup_markdown IS NOT NULL AND writeup_hooked=0
+                          AND writeup_ctfd_hold=0
                           AND (job_mode<>'writeup_refine'
                                OR (status='completed' AND released_ingested=1)))
                    ORDER BY updated_at,id LIMIT ?""",
@@ -5267,6 +5553,7 @@ class SolverExchangeCoordinator:
             and row["writeup_markdown"]
             and row["flag_hooked"]
             and not row["writeup_hooked"]
+            and not row["writeup_ctfd_hold"]
             and (row["job_mode"] != "writeup_refine" or refinement_released)
         ):
             if contains_internal_operation(row["writeup_markdown"]):
@@ -6445,13 +6732,42 @@ def _only_remote_endpoint_changed(old: str, new: str, remote: str) -> bool:
     if old == new or len(old) > 100_000 or len(new) > 100_000:
         return False
     try:
-        endpoint = parse_connection_info(remote)
-    except (RemoteAccessError, TypeError, ValueError):
+        endpoints = [parse_connection_info(remote)]
+    except RemoteAccessError as exc:
+        if exc.code != "remote_endpoint_ambiguous" or ";" not in remote:
+            return False
+        try:
+            # Multiple services are stored as a normalized semicolon list.
+            # Parse each entry independently: accepting arbitrary addresses
+            # found anywhere in the text could authorize a different URL.
+            endpoints = [parse_connection_info(part.strip()) for part in remote.split(";")]
+        except (RemoteAccessError, TypeError, ValueError):
+            return False
+        if len(endpoints) < 2 or len({(item.host, item.port) for item in endpoints}) != len(endpoints):
+            return False
+    except (TypeError, ValueError):
         return False
     old_literals, old_tokens = _description_endpoint_tokens(old)
     new_literals, new_tokens = _description_endpoint_tokens(new)
     if old_literals != new_literals or len(old_tokens) != len(new_tokens):
         return False
+    if len(endpoints) > 1:
+        # Position is part of a multi-service brief: a reordered port can
+        # silently point Desk at Gate even when both ports are in Remote.
+        # Partial Host:/Port: labels cannot be paired unambiguously here.
+        if len(new_tokens) != len(endpoints) or any(
+            token[0] not in {"url", "nc", "host_port"} for token in new_tokens
+        ):
+            return False
+        changed = False
+        for previous, current, endpoint in zip(old_tokens, new_tokens, endpoints):
+            if previous[0] != current[0] or previous[1] != current[1]:
+                return False
+            if (current[2], current[3]) != (endpoint.host, endpoint.port):
+                return False
+            changed |= previous[4] != current[4]
+        return changed
+    endpoint = endpoints[0]
     changed = False
     for previous, current in zip(old_tokens, new_tokens):
         old_kind, old_stable, _, _, old_text = previous
@@ -6492,6 +6808,8 @@ def _remote_description_resume(
     workspace_id: str,
     challenge_id: str,
     current_base_sha256: str,
+    *,
+    allow_appended_details: bool = True,
 ) -> bool:
     """Prove that only connection details in the brief changed since source."""
 
@@ -6515,7 +6833,9 @@ def _remote_description_resume(
         secrets.compare_digest(hashlib.sha256(_json_bytes(old_base_payload)).hexdigest(), old_base)
         and (
             _only_remote_endpoint_changed(old_description, current_description, payload["remote"])
-            or _additional_remote_details_appended(old_description, current_description)
+            or (allow_appended_details and _additional_remote_details_appended(
+                old_description, current_description,
+            ))
         )
     )
 
@@ -6571,6 +6891,84 @@ def _flag_hook_digest(flag: str) -> str:
     """Identify one candidate without adding another plaintext flag copy."""
 
     return hashlib.sha256(flag.encode("utf-8")).hexdigest()
+
+
+def _ctfd_verdict_context(
+    db: sqlite3.Connection, job: Mapping[str, Any], flag_digest: str,
+) -> tuple[bool, sqlite3.Row | None]:
+    """Return whether auto-submit can judge this Flag and its durable attempt.
+
+    Both reads run inside the caller's transaction. The attempt may be absent
+    while the flag hook is awaiting retry; that is still an unverified result
+    when an active, matching auto-submit connection exists.
+    """
+
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ctfd_submit_jobs'"
+    ).fetchone():
+        return False, None
+    target = db.execute(
+        """SELECT c.flag AS challenge_flag,c.ctfd_id,c.ctfd_url,
+                  x.url,x.generation,x.auto_submit,x.max_attempts,
+                  u.active AS owner_active,b.challenge_id AS blocked
+           FROM challenges c
+           JOIN workspaces w ON w.id=c.workspace_id AND w.owner_user_id=?
+           JOIN users u ON u.id=w.owner_user_id
+           LEFT JOIN ctfd_submit_connections x
+             ON x.workspace_id=c.workspace_id AND x.owner_user_id=?
+           LEFT JOIN ctfd_submit_blocks b
+             ON b.workspace_id=c.workspace_id AND b.challenge_id=c.id
+            AND b.owner_user_id=?
+           WHERE c.id=? AND c.workspace_id=?""",
+        (job["owner_user_id"], job["owner_user_id"], job["owner_user_id"],
+         job["challenge_id"], job["workspace_id"]),
+    ).fetchone()
+    eligible = False
+    if (target and target["owner_active"] == 1 and target["auto_submit"] == 1
+            and target["blocked"] is None and target["challenge_flag"] == job["flag"]
+            and type(target["ctfd_id"]) is int and target["ctfd_url"] and target["url"]
+            and type(target["max_attempts"]) is int
+            and 1 <= target["max_attempts"] <= 3):
+        try:
+            eligible = normalize_url(target["ctfd_url"], site=True) == target["url"]
+        except CTFdError:
+            pass
+    submission = db.execute(
+        """SELECT s.status,s.result_code,s.ctfd_id,s.connection_generation,
+                  s.source_solver_job_id,
+                  x.generation AS active_generation
+           FROM ctfd_submit_jobs s
+           LEFT JOIN ctfd_submit_connections x
+             ON x.workspace_id=s.workspace_id AND x.owner_user_id=s.owner_user_id
+           WHERE s.workspace_id=? AND s.challenge_id=? AND s.owner_user_id=?
+             AND s.flag_digest=?""",
+        (job["workspace_id"], job["challenge_id"], job["owner_user_id"], flag_digest),
+    ).fetchone()
+    return eligible, submission
+
+
+def _pending_ctfd_verdict(db: sqlite3.Connection, job: Mapping[str, Any], flag: str) -> bool:
+    """Hold an unverified own or duplicate Flag only when auto-submit applies."""
+
+    eligible, submission = _ctfd_verdict_context(db, job, _flag_hook_digest(flag))
+    if not eligible:
+        return False
+    if submission is None:
+        # A delivered flag hook with no row was a deliberate no-op while
+        # auto-submit was off (or otherwise ineligible). It will not rerun.
+        return not bool(job["flag_hooked"])
+    challenge = db.execute(
+        "SELECT ctfd_id FROM challenges WHERE id=? AND workspace_id=?",
+        (job["challenge_id"], job["workspace_id"]),
+    ).fetchone()
+    if (not challenge or submission["ctfd_id"] != challenge["ctfd_id"]
+            or submission["connection_generation"] != submission["active_generation"]):
+        return True
+    return not (
+        submission["status"] in {"correct", "already_solved"}
+        or (submission["status"] == "network_error"
+            and submission["result_code"] == "remote_submission_correct")
+    )
 
 
 def _public_guidance(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -6753,6 +7151,7 @@ def _public_job(
         "id": row["id"],
         "job_mode": row["job_mode"],
         "writeup_locale": row["writeup_locale"],
+        "web_entry": row["web_entry"],
         "workspace_id": row["workspace_id"],
         "challenge_id": row["challenge_id"],
         "account_id": row["account_id"],
@@ -6927,6 +7326,21 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
             "output_bytes", "command_truncated", "output_truncated",
             "exit_code", "duration_ms",
         },
+        "provider_timing": common | {
+            "provider", "outcome", "turn_index", "total_ms", "first_event_ms",
+            "setup_ms", "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
+            "tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms",
+            "unattributed_ms", "max_provider_gap_ms", "event_count", "tool_count",
+            "provider_events_during_tool",
+            "retry_count", "unpaired_tool_count", "tool_overflow",
+            "tool_identity_incomplete", "timing_complete",
+            "credential_detected", "credential_hint_eligible",
+            "credential_steer_attempted", "credential_steer_accepted",
+            "credential_steer_rejected", "credential_next_turn_accepted",
+            "credential_followup_eligible", "credential_followup_steer_attempted",
+            "credential_followup_steer_accepted", "credential_followup_steer_rejected",
+            "credential_followup_next_turn_accepted",
+        },
         "agent": common | {"agent_id", "parent_id", "label", "status", "provider", "model"},
         "context_usage": common | {
             "agent_id", "state", "source", "used_tokens", "window_tokens", "observed_at",
@@ -6978,6 +7392,88 @@ def _validate_event(value: dict[str, Any], job_id: str, sequence: int) -> dict[s
                 raise ExchangeError("invalid_worker_event", "자동 추론 승격 이벤트를 확인할 수 없습니다.", category="safety")
         elif present:
             raise ExchangeError("invalid_worker_event", "worker 진행 이벤트 형식을 확인할 수 없습니다.", category="safety")
+    if kind == "provider_timing":
+        # Older workers omit these private diagnostics. `setup_ms` marks the
+        # split of pre-dispatch setup from the prior await-first-event bucket.
+        # Accept its absence only with the legacy bucket sum.
+        new_duration_fields = {
+            "tool_inflight_ms", "retry_inflight_ms", "unknown_identity_ms",
+        }
+        credential_fields = {
+            "credential_detected", "credential_hint_eligible",
+            "credential_steer_attempted", "credential_steer_accepted",
+            "credential_steer_rejected", "credential_next_turn_accepted",
+            "credential_followup_eligible", "credential_followup_steer_attempted",
+            "credential_followup_steer_accepted", "credential_followup_steer_rejected",
+            "credential_followup_next_turn_accepted",
+        }
+        present_new_fields = new_duration_fields & set(value)
+        has_new_buckets = present_new_fields == new_duration_fields
+        has_setup = "setup_ms" in value
+        duration_fields = (
+            "total_ms", "await_first_event_ms", "tool_ms", "retry_ms",
+            "provider_gap_ms", "unattributed_ms", "max_provider_gap_ms",
+        ) + (tuple(sorted(new_duration_fields)) if has_new_buckets else ()) + (
+            ("setup_ms",) if has_setup else ()
+        )
+        count_fields = ("event_count", "tool_count", "retry_count", "unpaired_tool_count")
+        first_event = value.get("first_event_ms")
+        if (
+            # A coordinator can ingest durable records from a worker that
+            # started before this private diagnostic field was introduced.
+            set(value) - {"provider_events_during_tool", "setup_ms"} - new_duration_fields - credential_fields
+            != allowed[kind] - {"provider_events_during_tool", "setup_ms"} - new_duration_fields - credential_fields
+            or present_new_fields not in (set(), new_duration_fields)
+            or (has_setup and not has_new_buckets)
+            or any(type(value.get(key)) is not int or value[key] not in (0, 1)
+                   for key in credential_fields & set(value))
+            or value.get("credential_steer_accepted", 0)
+               + value.get("credential_steer_rejected", 0) > value.get("credential_steer_attempted", 0)
+            or value.get("credential_followup_steer_accepted", 0)
+               + value.get("credential_followup_steer_rejected", 0) > value.get("credential_followup_steer_attempted", 0)
+            or value.get("provider") not in {"codex", "claude"}
+            or value.get("outcome") not in {"completed", "cancelled", "provider_failed", "worker_failed"}
+            or type(value.get("turn_index")) is not int
+            or not 1 <= value["turn_index"] <= 128
+            or any(type(value.get(key)) is not int or not 0 <= value[key] <= 2**63 - 1
+                   for key in duration_fields)
+            or any(type(value.get(key)) is not int or not 0 <= value[key] <= 2**31 - 1
+                   for key in count_fields)
+            or (first_event is not None and (
+                type(first_event) is not int or not 0 <= first_event <= value["total_ms"]
+            ))
+            or (has_setup and first_event is not None and (
+                value["setup_ms"] + value["await_first_event_ms"] > first_event
+            ))
+            or type(value.get("timing_complete")) is not bool
+            or type(value.get("tool_overflow")) is not bool
+            or type(value.get("tool_identity_incomplete")) is not bool
+            or value["unpaired_tool_count"] > 64
+            or ("provider_events_during_tool" in value and (
+                type(value["provider_events_during_tool"]) is not int
+                or not 0 <= value["provider_events_during_tool"] <= 2**31 - 1
+                or value["provider_events_during_tool"] > value["event_count"]
+            ))
+            or (value["timing_complete"] and (
+                value["tool_overflow"] or value["tool_identity_incomplete"]
+                or value["unpaired_tool_count"] > 0
+                or (has_new_buckets and (
+                    value["tool_inflight_ms"] > 0
+                    or value["retry_inflight_ms"] > 0
+                    or value["unknown_identity_ms"] > 0
+                ))
+            ))
+            or sum(value[key] for key in (
+                "await_first_event_ms", "tool_ms", "retry_ms", "provider_gap_ms",
+                "unattributed_ms",
+            ) + (tuple(sorted(new_duration_fields)) if has_new_buckets else ()) + (
+                ("setup_ms",) if has_setup else ()
+            )) != value["total_ms"]
+            or value["max_provider_gap_ms"] > value["provider_gap_ms"]
+            or (first_event is None and value["event_count"] != 0)
+            or (first_event is not None and value["event_count"] == 0)
+        ):
+            raise ExchangeError("invalid_worker_event", "Invalid provider timing.", category="safety")
     if kind == "activity":
         if "source" in value and not _is_worker_attachment_activity(value):
             raise ExchangeError("invalid_worker_event", "Invalid worker activity source.", category="safety")

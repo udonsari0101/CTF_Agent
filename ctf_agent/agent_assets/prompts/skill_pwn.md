@@ -179,7 +179,59 @@ gcc -shared -fPIC preload.c -o preload.so && LD_PRELOAD=./preload.so ./chall
 gdb -q ./chall -ex 'b *cmp_site' -ex run -ex 'x/s $rsi' -ex 'p/d (int)$rax' -ex 'p $rdi'
 ```
 
+## Full-system emulation: observe and reuse the guest
+
+Inspect the supplied launch script for the architecture, rootfs, serial channel, and expected readiness or test-completion markers. A guest running in the foreground can consume an entire shell-tool timeout. For a **noninteractive batch run**, use `ctf-guest` to detach it inside this job and poll its serial log with short bounded calls:
+
+```
+ctf-guest start vm -- qemu-system-ARCH -nographic ...
+ctf-guest wait vm --contains 'READY_MARKER_FROM_THIS_TARGET' --deadline 20
+ctf-guest status vm
+# Run a second input only if the guest exposes a separate socket or debug interface.
+ctf-guest stop vm
+```
+
+`start` records the process and log under `tmp/guests/vm/`. Run it from the challenge workdir. When a supplied `run.sh` resolves its kernel or initramfs relative to the script directory, pass `--cwd` with that directory relative to the challenge workdir; for example, `ctf-guest start --cwd extracted/chal/deploy vm -- ./run.sh`. The helper rejects paths outside the challenge workdir and symlink components. A wrapper that starts a separate session cannot be managed by this helper. `wait` looks for a **literal** marker in that run's log: exit 0 means it appeared, 3 means the guest is alive without it, and 4 means the process died. Repeat a short wait if the boot exceeds one tool call; inspect the saved serial log after a missing marker. Prefer a target-specific completion or failure marker over `sleep` for batch runs so a fast result ends the wait early. Readiness is only an emulator observation, never proof of a working exploit or Flag.
+
+For a QEMU serial console that accepts piped input, opt into a job-local FIFO. The default `start` still gives the guest no stdin. Use a unique response marker absent from the echoed input, and use the cursor printed by `send` so an old prompt or result cannot satisfy the next wait:
+
+```
+ctf-guest start --stdin fifo vm -- qemu-system-ARCH -nographic ...
+ctf-guest wait vm --contains 'SHELL_PROMPT_FROM_THIS_TARGET' --deadline 20
+ctf-guest send vm --text 'one harmless test input'  # note the printed cursor
+ctf-guest wait vm --after 'serial-BOOT_ID:OFFSET' --contains 'NEW_RESPONSE_MARKER' --deadline 10
+ctf-guest capture vm --after 'serial-BOOT_ID:OFFSET' --max-bytes 4096
+ctf-guest stop vm
+```
+
+Each `send` writes at most 4096 bytes and appends a newline unless `--no-newline` is set. Use `--hex` for raw bytes. `wait --after` scans only new serial output and its cursor is boot-specific; a stale cursor is rejected. If a very large serial log makes `wait` reject a scan, its error includes an end cursor. Use that cursor with `--after` to observe future output without restarting the guest; this skips older output, so preserve any earlier evidence you still need first.
+
+If a serial shell needs a locally built file, use the optional verified transfer instead of pasting a long base64 line. The source must be inside this challenge workdir and the destination must be an unused absolute guest path. Each call is bounded; repeat the same command after `upload=pending` until it says `upload=verified`. It never replaces an existing guest file or reports success without a matching guest SHA-256. It requires the guest shell to provide `base64`, `sha256sum`, and, when compression is selected, `gzip`:
+
+```
+ctf-guest upload vm --source tmp/probe.bin --dest /tmp/probe.bin --deadline 20
+# If the result says upload=pending, run the same command again.
+```
+
+Only use the uploaded file after `upload=verified`. If the source changed or the guest rebooted, inspect the partial result and use `--reset` to begin a new transfer. Run `ctf-guest upload-abort vm` to discard local transfer state and allow normal `send` calls again; a guest command already sent may still finish, so stop the guest if you need to guarantee no further write. A failed, pending, or aborted upload has not established that the guest received a valid file.
+
+The FIFO does not provide terminal control, so a guest that requires a host PTY still needs job-local `tmux`. Keep its socket in this job's `tmp/` directory and attach a serial log immediately:
+
+```
+mkdir -p tmp
+tmux -S "$PWD/tmp/guest.sock" new-session -d -s vm -c "<directory containing run.sh>" './run.sh'
+tmux -S "$PWD/tmp/guest.sock" pipe-pane -t vm -o "cat >> '$PWD/tmp/guest-serial.log'"
+tmux -S "$PWD/tmp/guest.sock" display-message -p -t vm '#{pane_pid}'
+tmux -S "$PWD/tmp/guest.sock" capture-pane -p -t vm -S -2000   # look for a real boot marker
+tmux -S "$PWD/tmp/guest.sock" send-keys -t vm 'one test input' Enter
+tmux -S "$PWD/tmp/guest.sock" capture-pane -p -t vm -S -2000   # inspect the response
+tmux -S "$PWD/tmp/guest.sock" kill-server                      # before a required fresh boot
+```
+
+Replace the run directory and input with the actual target. Run each command from the same challenge workdir so `$PWD/tmp/guest.sock` stays the same; each shell call is a new process, but the tmux server retains the PTY. `pipe-pane` writes the complete observed serial stream, while `capture-pane` shows recent screen history. If an initial marker appears before `pipe-pane` attaches, inspect `capture-pane`. Reuse the same guest only when its state still permits another independent input. If a changed initramfs or crashed guest needs a restart, stop the old process first. Before relying on a reused-guest result, confirm the exploit once from a fresh boot. Do cheap component tests outside the full VM where they preserve the relevant behavior, then reserve full boots for integration. A cross-architecture guest uses TCG. For a guest supported by the host CPU, consider KVM only when this job can open `/dev/kvm` read/write and the supplied launch configuration permits it; never assume device exposure or nested virtualization.
+
 ## Kernel pwn primer (challenge ships `bzImage` + `rootfs.cpio` + `run.sh`)
+
 ```
 # Optional extractor only if available: extract-vmlinux ./bzImage > vmlinux
 zcat rootfs.cpio | cpio -idv               # edit init → root shell for local dev, then repack

@@ -7,6 +7,7 @@ prompt regressions before a multi-GB image has to be built.
 from __future__ import annotations
 
 import re
+import hashlib
 import unittest
 import sys
 import tempfile
@@ -68,6 +69,80 @@ class ToolPlaybookContract(unittest.TestCase):
             self.assertIn("route-family hypothesis", core)
             self.assertIn("-moz-element(#id)", reference)
 
+    def test_web_quick_entry_keeps_full_asset_and_resolves_references(self) -> None:
+        from ctf_agent.agent_workspace import prepare_agent_workspace
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input"
+            source.mkdir()
+            default = prepare_agent_workspace(
+                root / "default", source, challenge_name="Web fixture",
+                challenge_text="Normal control first.", category="web", remote_mode="none",
+            )
+            quick = prepare_agent_workspace(
+                root / "quick", source, challenge_name="Web fixture",
+                challenge_text="Normal control first.", category="web", remote_mode="none",
+                web_entry="quick",
+            )
+            baseline = asset("skill_web.md").rstrip("\n") + "\n"
+            reference = asset("skill_web_reference.md").rstrip("\n") + "\n"
+            short = asset("skill_web_quick.md").rstrip("\n") + "\n"
+            self.assertEqual((default.skills / "web.md").read_text(encoding="utf-8"), baseline)
+            self.assertFalse((default.skills / "web_full.md").exists())
+            self.assertEqual(
+                hashlib.sha256((default.workdir / "AGENTS.md").read_text(encoding="utf-8").encode()).hexdigest(),
+                "0831ed3923465e1cb967de9c0b20925b8959dc2ae2e6f67aeefc7c3519edfffb",
+            )
+            self.assertEqual((quick.skills / "web_full.md").read_text(encoding="utf-8"), baseline)
+            for prepared in (default, quick):
+                self.assertEqual((prepared.skills / "web_reference.md").read_text(encoding="utf-8"), reference)
+            self.assertEqual((quick.skills / "web.md").read_text(encoding="utf-8"), short)
+            self.assertLess(len(short), len(baseline))
+            self.assertIn("## First observation", short)
+            self.assertIn("ctf-browser-act --steps tmp/browser-steps.json", short)
+            manual = (quick.workdir / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("see `../../skills/web_reference.md` for a working step example", manual)
+            self.assertIn("```bash", reference)
+            self.assertIn("ctf-browser-act --session login --steps", reference)
+            for text in (manual, short):
+                for target in re.findall(r"\.\./\.\./skills/([A-Za-z_]+\.md)", text):
+                    self.assertTrue((quick.skills / target).is_file(), target)
+            heading_count = 0
+            for row in short.splitlines():
+                if not row.startswith("|"):
+                    continue
+                named_file = None
+                for item in re.findall(
+                    r"`(\.\./\.\./skills/(?:web_full|web_reference)\.md|## [^`]+)`", row
+                ):
+                    if item.startswith("../../skills/"):
+                        named_file = item.removeprefix("../../skills/")
+                    else:
+                        self.assertIsNotNone(named_file, row)
+                        target_lines = (quick.skills / named_file).read_text(encoding="utf-8").splitlines()
+                        self.assertIn(item, target_lines, (named_file, item))
+                        heading_count += 1
+            self.assertGreaterEqual(heading_count, 7)
+
+    def test_default_pwn_manual_keeps_parent_content(self) -> None:
+        from ctf_agent.agent_workspace import prepare_agent_workspace
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input"
+            source.mkdir()
+            prepared = prepare_agent_workspace(
+                root / "job", source, challenge_name="Web fixture",
+                challenge_text="Normal control first.", category="pwn", remote_mode="none",
+            )
+            self.assertEqual(
+                hashlib.sha256((prepared.workdir / "AGENTS.md").read_text(encoding="utf-8").encode()).hexdigest(),
+                "cf77016b672ba902ee55a38540a3598f0f2501ef4eeea948d5866665882083a2",
+            )
+            self.assertFalse((prepared.skills / "web_full.md").exists())
+            self.assertTrue((prepared.skills / "web_reference.md").exists())
+
     def test_pwn_reference_is_staged_selectively_without_losing_sections(self) -> None:
         from ctf_agent.agent_workspace import prepare_agent_workspace
 
@@ -87,6 +162,11 @@ class ToolPlaybookContract(unittest.TestCase):
             self.assertIn("For local pwntools processes use pipes", early)
             self.assertIn("gdb -q -nx -batch", early)
             self.assertIn("Do not repeat a failed PTY/corefile approach", early)
+            self.assertIn("detach one guest with `ctf-guest`", early)
+            self.assertIn("ctf-guest start --stdin fifo NAME --", early)
+            self.assertIn("send NAME --text", early)
+            self.assertIn("wait NAME --after <send cursor>", early)
+            self.assertIn("job-local `tmux` if the guest requires a real PTY", early)
             self.assertEqual(quick, asset("skill_pwn_quick.md").rstrip("\n") + "\n")
             self.assertEqual(full, asset("skill_pwn.md").rstrip("\n") + "\n")
             self.assertLess(len(quick), len(full) // 4)
@@ -119,11 +199,17 @@ class ToolPlaybookContract(unittest.TestCase):
 
     def test_installed_fallbacks_match_build_and_smoke(self) -> None:
         dockerfile = (ROOT / "Dockerfile.toolchain").read_text(encoding="utf-8")
+        app_dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
         dependencies = (ROOT / "requirements-ctf.txt").read_text(encoding="utf-8")
         smoke = (ROOT / "deploy" / "image-smoke.py").read_text(encoding="utf-8")
         for executable in ("ffuf", "gp", "qemu-x86_64", "ghidra_headless", "jadx", "stegseek"):
             self.assertIn(executable, dockerfile + smoke)
             self.assertIn(executable, smoke, f"{executable} needs image smoke coverage")
+        self.assertIn("qemu-system-arm", dockerfile)
+        self.assertIn('("qemu-system-aarch64", ("--version",))', smoke)
+        self.assertIn("COPY --chown=0:0 --chmod=0555 deploy/ctf-guest ", app_dockerfile)
+        self.assertIn("!deploy/ctf-guest\n", dockerignore)
         for package in ("fpylll", "owiener", "pwntools", "sympy", "z3-solver", "pillow"):
             self.assertIn(package, dependencies.lower())
         self.assertIn("The image includes", asset("skill_forensics.md"))
@@ -160,6 +246,10 @@ class ToolPlaybookContract(unittest.TestCase):
         self.assertIn("seccomp-tools disasm filter.bpf", pwn)
         self.assertIn("may be denied by the container's host seccomp policy", pwn)
         self.assertIn("qemu-x86_64 -g 1234", pwn)
+        self.assertIn("## Full-system emulation: observe and reuse the guest", pwn)
+        self.assertIn("ctf-guest wait vm --contains", pwn)
+        self.assertIn("tmux -S \"$PWD/tmp/guest.sock\" send-keys", pwn)
+        self.assertIn("confirm the exploit once from a fresh boot", pwn)
 
         forensics = asset("skill_forensics.md")
         self.assertIn("command -v zsteg", forensics)

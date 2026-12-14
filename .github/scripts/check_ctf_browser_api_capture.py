@@ -4,17 +4,21 @@ from __future__ import annotations
 
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 import http.server
 from io import BytesIO, StringIO
+import json
 import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "deploy" / "ctf-browser-act"
@@ -57,6 +61,131 @@ class Request:
 class ApiCaptureTests(unittest.TestCase):
     def setUp(self) -> None:
         self.observations = {"api_json": [], "api_json_dropped_events": 0}
+
+    def _fake_cli(self, steps: list[dict], *, fail_final_wait: bool = False) -> tuple[int, str, str, str | None]:
+        """Run the real CLI control flow with a small scripted browser."""
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory) / "ctf-job-browser"
+            workdir = job / "competition" / "challenge" / "codex-workdir"
+            workdir.mkdir(parents=True)
+            (workdir / "tmp").mkdir()
+            (workdir / "steps.json").write_text(
+                json.dumps(steps), encoding="utf-8",
+            )
+
+            class Page:
+                url = "https://target.test/start"
+
+                def on(self, *_args: object) -> None:
+                    pass
+
+                def goto(self, url: str, **_kwargs: object) -> object:
+                    if "private-query-value" in url:
+                        raise PlaywrightTimeoutError(f'Page.goto: Timeout navigating to "{url}"')
+                    self.url = url
+                    return SimpleNamespace(status=200)
+
+                def locator(self, _selector: str) -> object:
+                    return SimpleNamespace(inner_text=lambda **_kwargs: "visible page")
+
+                def evaluate(self, _expression: str, _arg: object = None) -> object:
+                    return datetime(2026, 12, 13, tzinfo=timezone.utc)
+
+                def title(self) -> str:
+                    return "Page"
+
+                def is_closed(self) -> bool:
+                    return False
+
+                def wait_for_load_state(self, *_args: object, **_kwargs: object) -> None:
+                    if fail_final_wait:
+                        raise PlaywrightTimeoutError("Page.wait_for_load_state: Timeout 1000ms")
+
+                def wait_for_timeout(self, _milliseconds: int) -> None:
+                    pass
+
+            page = Page()
+            context = SimpleNamespace(
+                pages=[page], on=lambda *_args: None, close=lambda: None,
+            )
+
+            def make_runtime(_workdir: Path) -> Path:
+                runtime = workdir / "tmp" / "browser"
+                runtime.mkdir()
+                return runtime
+
+            guard = SimpleNamespace(
+                job_workdir=lambda _cwd: workdir,
+                _make_runtime=make_runtime,
+                _ensure_private_directory=lambda path: path.mkdir(parents=True, exist_ok=True),
+                browser_environment=lambda _runtime: {},
+                _runtime_parent=lambda _workdir: workdir / "tmp",
+                CHROMIUM="unused-in-scripted-browser",
+            )
+
+            @contextmanager
+            def scripted_playwright():
+                browser_type = SimpleNamespace(
+                    launch_persistent_context=lambda **_kwargs: context,
+                )
+                yield SimpleNamespace(chromium=browser_type)
+
+            stdout, stderr = StringIO(), StringIO()
+            prior_cwd = Path.cwd()
+            try:
+                os.chdir(workdir)
+                with patch.object(browser, "_load_browser_guard", return_value=guard), \
+                     patch.object(browser, "sync_playwright", side_effect=scripted_playwright), \
+                     redirect_stdout(stdout), redirect_stderr(stderr):
+                    status = browser.main([
+                        "--timeout=1000", "--steps=steps.json", "--output=tmp/result.json",
+                        "https://target.test/start",
+                    ])
+            finally:
+                os.chdir(prior_cwd)
+            saved = workdir / "tmp" / "result.json"
+            return status, stdout.getvalue(), stderr.getvalue(), (
+                saved.read_text(encoding="utf-8") if saved.is_file() else None
+            )
+
+    def test_step_error_redacts_query_values_in_json_and_stderr(self) -> None:
+        status, output, error, saved = self._fake_cli([
+            {"action": "goto", "url": "https://target.test/next?token=private-query-value"},
+        ])
+        self.assertEqual(status, 2)
+        self.assertIsNotNone(saved)
+        for value in (output, error, saved or ""):
+            self.assertNotIn("private-query-value", value)
+        self.assertIn('"action": "goto"', output)
+
+    def test_final_wait_error_preserves_bounded_partial_observations(self) -> None:
+        status, output, _error, saved = self._fake_cli([
+            {"action": "wait", "ms": 0},
+        ], fail_final_wait=True)
+        self.assertEqual(status, 2)
+        self.assertIsNotNone(saved)
+        self.assertIn('"action": "wait"', output)
+        self.assertEqual(json.loads(output), json.loads(saved or ""))
+
+    def test_step_file_is_bounded_like_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "oversized.json"
+            path.write_bytes(b"[" + b" " * (browser.MAX_STEPS_INPUT_BYTES - 2) + b"]")
+            self.assertEqual(browser._steps(path), [])
+            path.write_bytes(b"[" + b" " * browser.MAX_STEPS_INPUT_BYTES + b"]")
+            with self.assertRaisesRegex(ValueError, "128 KiB"):
+                browser._steps(path)
+
+    def test_evaluate_result_is_json_serializable(self) -> None:
+        status, output, error, saved = self._fake_cli([
+            {"action": "evaluate", "expression": "new Date()"},
+        ])
+        self.assertEqual(status, 0, error)
+        self.assertIsNotNone(saved)
+        self.assertEqual(json.loads(output), json.loads(saved or ""))
+        self.assertEqual(
+            json.loads(output)["actions"][1]["result"], "2026-12-13 00:00:00+00:00",
+        )
 
     def test_browser_steps_can_read_bounded_stdin(self) -> None:
         source = type("Stdin", (), {"buffer": BytesIO(b'[{"action":"wait","ms":10}]')})()
@@ -326,6 +455,229 @@ class ApiCaptureTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+    def _real_cli_click_json(self, *, redirect: bool) -> dict:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if redirect and self.path.startswith("/api-start?"):
+                    self.send_response(307)
+                    self.send_header("Location", "/api-final")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/api-start?") or self.path == "/api-final":
+                    time.sleep(0.8)
+                    body, mime = b'{"answer":"observed"}', "application/json"
+                else:
+                    body = b'<button id="go" onclick="fetch(\'/api-start?token=private\')">go</button>'
+                    mime = "text/html"
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                job = Path(directory) / "ctf-job-browser"
+                workdir = job / "competition" / "challenge" / "codex-workdir"
+                workdir.mkdir(parents=True)
+                (workdir / "steps.json").write_text(
+                    json.dumps([{"action": "click", "selector": "#go"}]), encoding="utf-8",
+                )
+                with sync_playwright() as playwright:
+                    executable = playwright.chromium.executable_path
+                self.assertTrue(Path(executable).is_file())
+
+                def make_runtime(_workdir: Path) -> Path:
+                    runtime = workdir / "browser-runtime"
+                    (runtime / "tmp").mkdir(parents=True)
+                    return runtime
+
+                guard = SimpleNamespace(
+                    job_workdir=lambda _cwd: workdir,
+                    _make_runtime=make_runtime,
+                    _ensure_private_directory=lambda path: path.mkdir(parents=True, exist_ok=True),
+                    browser_environment=lambda _runtime: os.environ.copy(),
+                    _runtime_parent=lambda _workdir: workdir,
+                    CHROMIUM=executable,
+                )
+                stdout, stderr = StringIO(), StringIO()
+                previous = Path.cwd()
+                try:
+                    os.chdir(workdir)
+                    with patch.object(browser, "_load_browser_guard", return_value=guard), \
+                         redirect_stdout(stdout), redirect_stderr(stderr):
+                        status = browser.main([
+                            "--capture-api-json", "--api-drain-ms=5000", "--steps=steps.json",
+                            f"http://127.0.0.1:{server.server_port}/",
+                        ])
+                finally:
+                    os.chdir(previous)
+                self.assertEqual(status, 0, stderr.getvalue())
+                result = json.loads(stdout.getvalue())
+                self.assertNotIn("token=private", stdout.getvalue())
+                return result
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_real_cli_drains_inflight_click_json_before_reporting(self) -> None:
+        result = self._real_cli_click_json(redirect=False)
+        self.assertEqual(result["api_json"][0]["body"], {"answer": "observed"})
+        self.assertGreaterEqual(result["api_capture_wait"]["initial_pending_requests"], 1)
+        self.assertEqual(result["api_capture_wait"]["watched_requests_remaining"], 0)
+        self.assertFalse(result["api_capture_wait"]["deadline_reached"])
+
+    def test_real_cli_drains_redirected_click_json(self) -> None:
+        result = self._real_cli_click_json(redirect=True)
+        self.assertEqual(result["api_json"][0]["body"], {"answer": "observed"})
+        self.assertGreaterEqual(result["api_capture_wait"]["initial_pending_requests"], 1)
+        self.assertEqual(result["api_capture_wait"]["watched_requests_remaining"], 0)
+        self.assertFalse(result["api_capture_wait"]["deadline_reached"])
+
+    def test_api_drain_has_no_browser_wait_without_pending_request(self) -> None:
+        class Page:
+            def wait_for_timeout(self, _milliseconds: int) -> None:
+                raise AssertionError("no browser wait is needed")
+
+        observations: dict = {}
+        browser._drain_pending_api_requests(Page(), {}, observations, 1000)
+        self.assertEqual(observations["api_capture_wait"]["pending_requests"], 0)
+        self.assertFalse(observations["api_capture_wait"]["deadline_reached"])
+
+    def test_api_drain_stops_at_cap_when_request_never_finishes(self) -> None:
+        class Page:
+            def wait_for_timeout(self, milliseconds: int) -> None:
+                time.sleep(milliseconds / 1000)
+
+        observations: dict = {}
+        start = time.monotonic()
+        browser._drain_pending_api_requests(Page(), {object(): "pending"}, observations, 80)
+        self.assertLess(time.monotonic() - start, 0.4)
+        self.assertEqual(observations["api_capture_wait"]["pending_requests"], 1)
+        self.assertTrue(observations["api_capture_wait"]["deadline_reached"])
+
+    def test_chained_request_does_not_extend_initial_drain(self) -> None:
+        first, chained = object(), object()
+        pending = {first: "initial"}
+
+        class Page:
+            calls = 0
+
+            def wait_for_timeout(self, _milliseconds: int) -> None:
+                self.calls += 1
+                pending.pop(first)
+                pending[chained] = "started after initial snapshot"
+
+        page = Page()
+        observations: dict = {}
+        browser._drain_pending_api_requests(page, pending, observations, 1000)
+        self.assertEqual(page.calls, 1)
+        self.assertEqual(observations["api_capture_wait"]["initial_pending_requests"], 1)
+        self.assertEqual(observations["api_capture_wait"]["watched_requests_remaining"], 0)
+        self.assertEqual(observations["api_capture_wait"]["pending_requests"], 1)
+        self.assertFalse(observations["api_capture_wait"]["deadline_reached"])
+
+    def test_redirect_hop_remains_in_initial_drain(self) -> None:
+        class RedirectRequest:
+            def __init__(self, previous=None) -> None:
+                self.redirected_from = previous
+
+        first = RedirectRequest()
+        second = RedirectRequest(first)
+        pending = {first: "initial"}
+
+        class Page:
+            calls = 0
+
+            def wait_for_timeout(self, _milliseconds: int) -> None:
+                self.calls += 1
+                if self.calls == 1:
+                    pending.pop(first)
+                    pending[second] = "redirect"
+                else:
+                    pending.pop(second)
+
+        page = Page()
+        observations: dict = {}
+        browser._drain_pending_api_requests(page, pending, observations, 1000)
+        self.assertEqual(page.calls, 2)
+        self.assertEqual(observations["api_capture_wait"]["watched_requests_remaining"], 0)
+        self.assertFalse(observations["api_capture_wait"]["deadline_reached"])
+
+    def test_finished_request_stays_pending_until_body_is_recorded(self) -> None:
+        callbacks = {}
+
+        class Context:
+            def on(self, name: str, callback) -> None:
+                callbacks[name] = callback
+
+        pending = browser._attach_api_capture(Context(), self.observations)
+        response = Response(b'{"answer":"recorded"}')
+        request = Request(response)
+        request.frame = SimpleNamespace(url="https://target.test/page")
+        original_body = response.body
+
+        def body() -> bytes:
+            self.assertIn(request, pending)
+            return original_body()
+
+        response.body = body
+        callbacks["request"](request)
+        callbacks["requestfinished"](request)
+        self.assertEqual(pending, {})
+        self.assertEqual(self.observations["api_json"][0]["body"], {"answer": "recorded"})
+
+    def test_api_drain_reports_page_close_without_failing_observation(self) -> None:
+        class Page:
+            def wait_for_timeout(self, _milliseconds: int) -> None:
+                raise browser.PlaywrightError("Target page, context or browser has been closed")
+
+        observations: dict = {}
+        browser._drain_pending_api_requests(Page(), {object(): "pending"}, observations, 1000)
+        self.assertEqual(observations["api_capture_wait"]["pending_requests"], 1)
+        self.assertTrue(observations["api_capture_wait"]["interrupted"])
+        self.assertFalse(observations["api_capture_wait"]["deadline_reached"])
+
+    def test_api_drain_option_requires_capture_mode(self) -> None:
+        stderr = StringIO()
+        guard = SimpleNamespace(job_workdir=lambda _cwd: Path.cwd())
+        with patch.object(browser, "_load_browser_guard", return_value=guard), \
+             redirect_stderr(stderr):
+            status = browser.main(["--api-drain-ms=100", "https://target.test/"])
+        self.assertEqual(status, 2)
+        self.assertIn("--api-drain-ms requires --capture-api-json", stderr.getvalue())
+
+    def test_cross_origin_long_poll_is_not_a_drain_dependency(self) -> None:
+        callbacks = {}
+
+        class Context:
+            def on(self, name: str, callback) -> None:
+                callbacks[name] = callback
+
+        pending = browser._attach_api_capture(Context(), self.observations)
+        request = type("Request", (), {
+            "resource_type": "fetch", "method": "GET",
+            "frame": SimpleNamespace(url="https://target.test/page"),
+            "url": "https://other.test/long-poll",
+        })()
+        callbacks["request"](request)
+        self.assertEqual(pending, {})
+
+        class Page:
+            def wait_for_timeout(self, _milliseconds: int) -> None:
+                raise AssertionError("cross-origin polling must not stall capture")
+
+        browser._drain_pending_api_requests(Page(), pending, self.observations, 1000)
+        self.assertEqual(self.observations["api_capture_wait"]["pending_requests"], 0)
 
     def test_delayed_origin_a_json_survives_origin_b_popup(self) -> None:
         started = threading.Event()

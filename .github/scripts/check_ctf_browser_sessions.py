@@ -131,6 +131,29 @@ class BrowserSessionTests(unittest.TestCase):
         self.assertTrue(named_runtime.exists())
         self.assertFalse((self.workdir.parents[2] / ".b").exists())
 
+    def test_normal_named_browser_call_invalidates_optional_storage_snapshot(self) -> None:
+        runtime = browser._persistent_runtime(self.workdir, "login")
+        state = runtime / "session-storage.json"
+        state.write_text('{"version":1,"origins":{}}', encoding="ascii")
+        state.chmod(0o600)
+
+        class FakeProcess:
+            pid = 1
+
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def wait(self):
+                return 0
+
+            def poll(self):
+                return 0
+
+        with patch.object(browser, "job_workdir", return_value=self.workdir), \
+                patch.object(browser.subprocess, "Popen", FakeProcess):
+            self.assertEqual(browser.run(["--session", "login", "--dump-dom"]), 0)
+        self.assertFalse(state.exists())
+
     @unittest.skipUnless(os.name == "posix", "flock is specific to the Linux worker")
     def test_same_session_is_locked_without_deleting_active_state(self) -> None:
         runtime = browser._persistent_runtime(self.workdir, "login")

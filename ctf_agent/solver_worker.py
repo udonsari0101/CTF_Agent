@@ -41,9 +41,9 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Protocol
 
 from .codex_native import native_codex_binary as _native_codex_binary
-from .agent_workspace import INITIAL_GOAL, NUDGE, POISON_REGOAL, _asset_text, normalize_categories, prepare_agent_workspace
+from .agent_workspace import INITIAL_GOAL, NUDGE, POISON_REGOAL, WEB_ENTRY_VARIANTS, _asset_text, normalize_categories, prepare_agent_workspace
 from .archive_workspace import ArchiveSafetyError
-from .flag_provenance import literal_in_supplied_inputs
+from .flag_provenance import scan_supplied_inputs
 from .solver_continuation import (
     ContinuationInput,
     ContinuationInvalid,
@@ -72,6 +72,7 @@ from .solver_retry import (
 from .request_remote import MAX_REQUEST_BYTES
 from .submit_flag import InvalidCandidate, validate_candidate
 from .solve_repeat import SolveRepeatObserver
+from .provider_timing import ProviderTurnTiming
 from .writeup_publication import (
     contains_internal_operation,
     public_solution_notes,
@@ -118,6 +119,10 @@ DRIVER_CLOSE_TIMEOUT_SECONDS = 15
 MODEL_WAIT_HEARTBEAT_SECONDS = 60
 MAX_PROVIDER_RETRY_SECONDS = 180
 MAX_PROVIDER_RETRY_EVENTS = 8
+MAX_PROVIDER_TIMING_TURNS = 128
+PROVIDER_RECOVERY_ITEM_TYPES = frozenset({
+    "reasoning", "agentMessage", "commandExecution", "webSearch", "fileChange",
+})
 MAX_CONSECUTIVE_CODEX_EXEC_CREATE_FAILURES = 3
 TERMINAL_PROVIDER_SIGNAL_GRACE_SECONDS = 0.5
 MAX_TERMINAL_PROVIDER_SIGNAL_EVENTS = 32
@@ -134,6 +139,26 @@ WEB_ROUTE_MISS_ADVISORY = (
     "route family; return to links, scripts, documented actions, or an observed "
     "response difference. Do not request a new remote solely because guessed "
     "routes are absent."
+)
+CREDENTIAL_OPPORTUNITY_ADVISORY = (
+    "The worker observed structured credential-like values in a live network "
+    "response, followed by several network requests without an observed "
+    "authenticated request. Do not dismiss the values merely because they "
+    "look like samples or one field is truncated. Check the first-party "
+    "protocol or response for their scope and required presentation format. "
+    "Then make at most one read-only authenticated request to an observed "
+    "in-scope endpoint and compare it with the unauthenticated control. "
+    "If no such endpoint is known, use a bounded first-party lookup. Never "
+    "send credentials to guessed or unrelated hosts."
+)
+CREDENTIAL_FOLLOWUP_ADVISORY = (
+    "The previously observed structured credentials still have no observed "
+    "provenance-linked use after six further root network results. Recheck the "
+    "first-party protocol and the credential scope now. If an observed in-scope "
+    "endpoint permits it, make one read-only authenticated request and compare "
+    "its response with the unauthenticated control. Otherwise record the exact "
+    "missing prerequisite and switch to a different falsifiable hypothesis. "
+    "Do not send credentials to guessed or unrelated hosts."
 )
 CODEX_ULTRA_MAX_SUBAGENTS = _nonnegative_int_setting("CTF_CODEX_ULTRA_MAX_SUBAGENTS", 2)
 if not 1 <= CODEX_ULTRA_MAX_SUBAGENTS <= 16:
@@ -753,6 +778,7 @@ class JobManifest:
     followup_source_job_id: str | None = None
     followup_prompt: str = field(default="", repr=False)
     challenge_input_sha256: str = ""
+    web_entry: str = "full"
 
     @classmethod
     def load(cls, active: Path) -> "JobManifest":
@@ -796,6 +822,7 @@ class JobManifest:
             "followup_source_job_id",
             "followup_prompt",
             "challenge_input_sha256",
+            "web_entry",
         }
         if set(payload) - allowed or payload.get("protocol") != EXCHANGE_PROTOCOL:
             raise WorkerRefusal("invalid_manifest", "작업 교환 형식을 확인할 수 없습니다.")
@@ -805,6 +832,7 @@ class JobManifest:
         related_context = payload.get("related_context", "")
         name, text = payload.get("challenge_name"), payload.get("challenge_text")
         category = payload.get("category", "")
+        web_entry = payload.get("web_entry", "full")
         flag_format = payload.get("flag_format", "")
         remote = payload.get("remote", "")
         remote_mode = payload.get("remote_mode", "endpoint" if remote else "unknown")
@@ -840,6 +868,8 @@ class JobManifest:
             raise WorkerRefusal("invalid_manifest", "후속 질문 문맥을 확인할 수 없습니다.")
         if writeup_locale not in {"ko", "en"}:
             raise WorkerRefusal("invalid_manifest", "write-up 언어를 확인할 수 없습니다.")
+        if not isinstance(web_entry, str) or web_entry not in WEB_ENTRY_VARIANTS:
+            raise WorkerRefusal("invalid_manifest", "웹 가이드 실험 설정을 확인할 수 없습니다.")
         if (not isinstance(related_context, str) or len(related_context.encode("utf-8")) > 32_768
                 or _CONTROL.search(related_context)):
             raise WorkerRefusal("invalid_manifest", "연관 문제 문맥을 확인할 수 없습니다.")
@@ -1113,6 +1143,7 @@ class JobManifest:
             followup_source_job_id=followup_source_job_id,
             followup_prompt=followup_prompt,
             challenge_input_sha256=challenge_input_sha256,
+            web_entry=web_entry,
         )
 
 
@@ -3281,6 +3312,9 @@ class CodexAppServer:
         self.reader_failure_code = "provider_stream_closed"
         self.provider_failure_phase = "startup"
         self.provider_retry_events = 0
+        self.timing_reporter: Callable[..., None] | None = None
+        self._provider_timing: ProviderTurnTiming | None = None
+        self._provider_timing_turns = 0
         self.same_session_retry_attempted = False
         self.stderr_task = None
         self.stderr_categories: set[str] = set()
@@ -3313,6 +3347,19 @@ class CodexAppServer:
         self._last_turn_max_requested = False
         self._discovery_command_execution_seen = False
         self._solve_tool_count = 0
+        # Child work may earn a bounded progress turn, but it must not satisfy
+        # root-only gates such as MAX_REQUIRED or remote-input review.
+        self._delegated_progress_count = 0
+        self._turn_delegated_child_threads: set[str] = set()
+        self._turn_delegated_tool_starts: set[str] = set()
+        self._turn_root_dispatch_starts: set[str] = set()
+        self._turn_open_spawn_starts: set[str] = set()
+        # Codex v1 can emit child tool events before the root spawn item names
+        # the new thread. Keep only paired event IDs until that handoff lands.
+        self._turn_unattributed_child_tools: dict[
+            tuple[str, str], tuple[bool | None, frozenset[str]]
+        ] = {}
+        self._delegated_progress_seen_ids: set[str] = set()
         self._first_solve_tool_at: float | None = None
         self._consecutive_exec_create_failures = 0
         self._exec_create_failure_keys: set[tuple[object, object]] = set()
@@ -3320,6 +3367,11 @@ class CodexAppServer:
         self._solve_repeat_observer = SolveRepeatObserver()
         self._route_hint_ready = asyncio.Event()
         self._route_hint_steer_attempted = False
+        self._credential_hint_ready = asyncio.Event()
+        self._credential_hint_steer_attempted = False
+        self._credential_followup_ready = asyncio.Event()
+        self._credential_followup_steer_attempted = False
+        self._credential_advisory_metrics: dict[str, int] = {}
         self.guidance_mailbox: GuidanceMailbox | None = None
         self.activity_reporter: Callable[..., Awaitable[None]] | None = None
         self.evidence_reporter: Callable[..., Awaitable[None]] | None = None
@@ -3345,6 +3397,77 @@ class CodexAppServer:
         if reporter is not None:
             reporter()
 
+    def _buffer_unattributed_child_tool_item(
+        self, method: object, source_thread_id: object, item: object,
+    ) -> None:
+        if (
+            not self._turn_open_spawn_starts
+            or not isinstance(source_thread_id, str)
+            or source_thread_id == self.thread_id
+            or source_thread_id in self.thread_agents
+            or source_thread_id in self._turn_delegated_child_threads
+            or not isinstance(item, Mapping)
+            or item.get("type") not in {"commandExecution", "webSearch"}
+        ):
+            return
+        activity_id = _provider_activity_id("codex", source_thread_id, item.get("id"))
+        if activity_id is None or activity_id in self._delegated_progress_seen_ids:
+            return
+        key = (source_thread_id, activity_id)
+        if method == "item/started":
+            if key not in self._turn_unattributed_child_tools and (
+                len(self._turn_unattributed_child_tools)
+                + len(self._turn_delegated_tool_starts)
+                + len(self._delegated_progress_seen_ids)
+            ) < MAX_LIVE_ACTIVITY_EVENTS:
+                self._turn_unattributed_child_tools[key] = (
+                    None, frozenset(self._turn_open_spawn_starts)
+                )
+        elif method == "item/completed" and key in self._turn_unattributed_child_tools:
+            success, spawn_ids = self._turn_unattributed_child_tools[key]
+            if success is None:
+                self._turn_unattributed_child_tools[key] = (
+                    not (item.get("type") == "commandExecution" and _codex_exec_create_failed(item)),
+                    spawn_ids,
+                )
+
+    def _attribute_delegated_child_thread(
+        self, child_thread: str, *, spawn_activity_id: str | None = None,
+    ) -> None:
+        self._turn_delegated_child_threads.add(child_thread)
+        if spawn_activity_id is None:
+            return
+        for (thread, activity_id), (success, spawn_ids) in tuple(
+            self._turn_unattributed_child_tools.items()
+        ):
+            if thread != child_thread or spawn_activity_id not in spawn_ids:
+                continue
+            self._turn_unattributed_child_tools.pop((thread, activity_id))
+            if activity_id in self._delegated_progress_seen_ids:
+                continue
+            if (
+                len(self._turn_delegated_tool_starts)
+                + len(self._delegated_progress_seen_ids)
+            ) >= MAX_LIVE_ACTIVITY_EVENTS:
+                continue
+            if success is None:
+                self._turn_delegated_tool_starts.add(activity_id)
+            else:
+                self._delegated_progress_seen_ids.add(activity_id)
+                if success:
+                    self._delegated_progress_count += 1
+
+    def _close_pending_delegated_spawn(self, spawn_activity_id: str) -> None:
+        self._turn_open_spawn_starts.discard(spawn_activity_id)
+        for key, (success, spawn_ids) in tuple(self._turn_unattributed_child_tools.items()):
+            if spawn_activity_id not in spawn_ids:
+                continue
+            remaining = spawn_ids - {spawn_activity_id}
+            if remaining:
+                self._turn_unattributed_child_tools[key] = success, remaining
+            else:
+                self._turn_unattributed_child_tools.pop(key)
+
     async def _report_activity(
         self,
         phase: str,
@@ -3364,13 +3487,25 @@ class CodexAppServer:
             not isinstance(activity_agent_id, str) or activity_agent_id not in self.agent_nodes
         ):
             activity_agent_id = None
+        timing = getattr(self, "_provider_timing", None)
+        if timing is not None and activity_agent_id == "root" and tool in {"shell", "web_search", "file", "tool"}:
+            if phase == "started":
+                timing.tool_started(activity_id)
+            elif phase == "completed":
+                timing.tool_completed(activity_id)
         if activity_agent_id == "root" and tool == "shell":
             repeat_observer = getattr(self, "_solve_repeat_observer", None)
             if repeat_observer is not None:
                 if phase == "started":
                     repeat_observer.started(activity_id, command)
                 elif phase == "completed":
+                    credential_seen_before = repeat_observer.has_credential_opportunity()
                     repeat_observer.completed(activity_id, output, exit_code)
+                    if (
+                        not credential_seen_before
+                        and repeat_observer.has_credential_opportunity()
+                    ):
+                        self._credential_advisory_metrics["credential_detected"] = 1
                     route_hint_ready = getattr(self, "_route_hint_ready", None)
                     if (
                         route_hint_ready is not None
@@ -3378,6 +3513,22 @@ class CodexAppServer:
                         and repeat_observer.has_route_hint()
                     ):
                         route_hint_ready.set()
+                    credential_hint_ready = getattr(self, "_credential_hint_ready", None)
+                    if (
+                        credential_hint_ready is not None
+                        and not getattr(self, "_credential_hint_steer_attempted", False)
+                        and repeat_observer.has_credential_hint()
+                    ):
+                        credential_hint_ready.set()
+                        self._credential_advisory_metrics["credential_hint_eligible"] = 1
+                    credential_followup_ready = getattr(self, "_credential_followup_ready", None)
+                    if (
+                        credential_followup_ready is not None
+                        and not getattr(self, "_credential_followup_steer_attempted", False)
+                        and repeat_observer.has_credential_followup()
+                    ):
+                        credential_followup_ready.set()
+                        self._credential_advisory_metrics["credential_followup_eligible"] = 1
         # This phase measures the first observable root tool result, not merely
         # a provider's completed marker. A silent command still has its exit
         # code; web/file completion markers without output do not qualify.
@@ -4451,23 +4602,30 @@ print(json.dumps(result,separators=(",",":")))
                         **self._sandbox_parameters("thread/resume", self.challenge,
                             network_access=getattr(manifest, "network_enabled", True))}
                 )
-                thread = restored.get("thread")
-                if (
-                    not isinstance(thread, dict)
-                    or thread.get("id") != original_id
-                    or thread.get("ephemeral") is True
+            except AppServerFailure as exc:
+                # Only the exact missing-rollout response proves that this
+                # saved thread cannot resume. Preserve its ID on other errors.
+                if not (
+                    isinstance(exc.payload, Mapping)
+                    and type(exc.payload.get("code")) is int
+                    and exc.payload.get("code") == -32600
+                    and exc.payload.get("message") == f"no rollout found for thread id {original_id}"
                 ):
+                    raise
+            else:
+                thread = restored.get("thread")
+                if not isinstance(thread, dict) or not isinstance(thread.get("id"), str):
                     raise AppServerFailure({"code": "invalid_response"})
-                self.thread_id = original_id
-                if self.continuation_event:
-                    self.continuation_event("session_resumed")
-                return original_id
-            except (AppServerFailure, WorkerRefusal):
-                # A corrupt or incompatible local provider history must not
-                # discard the restored files and bounded checkpoint.
-                self.resume_thread_id = None
-                if self.continuation_event:
-                    self.continuation_event("workspace_restored")
+                if thread.get("id") == original_id and thread.get("ephemeral") is not True:
+                    self.thread_id = original_id
+                    if self.continuation_event:
+                        self.continuation_event("session_resumed")
+                    return original_id
+                # A different thread or an ephemeral one cannot represent the
+                # saved local history. Continue with its restored workspace.
+            self.resume_thread_id = None
+            if self.continuation_event:
+                self.continuation_event("workspace_restored")
         # Do not send ``environments: []``.  In app-server v2 an explicit
         # empty list disables environment access and therefore removes the
         # built-in shell tools.  Omission selects the cwd-bound local
@@ -4664,7 +4822,65 @@ print(json.dumps(result,separators=(",",":")))
                 "codex", item.get("model") or prior.get("model"),
             )
 
+    def _begin_provider_timing(self) -> None:
+        # Private, value-free per-turn diagnostics. They are not exposed in the
+        # public activity stream and cannot contain observed credential text.
+        self._credential_advisory_metrics = {
+            "credential_detected": 0,
+            "credential_hint_eligible": 0,
+            "credential_steer_attempted": 0,
+            "credential_steer_accepted": 0,
+            "credential_steer_rejected": 0,
+            "credential_next_turn_accepted": 0,
+            "credential_followup_eligible": 0,
+            "credential_followup_steer_attempted": 0,
+            "credential_followup_steer_accepted": 0,
+            "credential_followup_steer_rejected": 0,
+            "credential_followup_next_turn_accepted": 0,
+        }
+        if self.timing_reporter is None or self._provider_timing_turns >= MAX_PROVIDER_TIMING_TURNS:
+            self._provider_timing = None
+            return
+        self._provider_timing = ProviderTurnTiming()
+        self._provider_timing_turns += 1
+
+    def _finish_provider_timing(self, outcome: str) -> None:
+        timing = self._provider_timing
+        self._provider_timing = None
+        if timing is None or self.timing_reporter is None:
+            return
+        try:
+            self.timing_reporter(
+                turn_index=self._provider_timing_turns,
+                **timing.finish(outcome),
+                **self._credential_advisory_metrics,
+            )
+        except Exception:
+            # Diagnostics must never change the solve's outcome.
+            pass
+
     async def _turn(
+        self, manifest: JobManifest, prompt: str, schema: dict[str, Any] | None,
+        cancelled: asyncio.Event, progress,
+    ) -> dict[str, Any]:
+        self._begin_provider_timing()
+        outcome = "completed"
+        try:
+            return await self._turn_impl(manifest, prompt, schema, cancelled, progress)
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except (AppServerFailure, WorkerRefusal):
+            outcome = "provider_failed"
+            raise
+        except BaseException:
+            outcome = "worker_failed"
+            raise
+        finally:
+            self._solve_repeat_observer.end_credential_turn()
+            self._finish_provider_timing(outcome)
+
+    async def _turn_impl(
         self,
         manifest: JobManifest,
         prompt: str,
@@ -4680,6 +4896,15 @@ print(json.dumps(result,separators=(",",":")))
         self._deferred_guidance_ids.clear()
         self._route_hint_steer_attempted = False
         self._route_hint_ready.clear()
+        self._credential_hint_steer_attempted = False
+        self._credential_hint_ready.clear()
+        self._credential_followup_steer_attempted = False
+        self._credential_followup_ready.clear()
+        self._turn_delegated_child_threads.clear()
+        self._turn_delegated_tool_starts.clear()
+        self._turn_root_dispatch_starts.clear()
+        self._turn_open_spawn_starts.clear()
+        self._turn_unattributed_child_tools.clear()
         thread_id = await self._thread(manifest)
         if cancelled.is_set():
             raise asyncio.CancelledError
@@ -4713,6 +4938,8 @@ print(json.dumps(result,separators=(",",":")))
             params["serviceTierForTurn"] = manifest.configuration.service_tier
         try:
             self.provider_failure_phase = "turn_start"
+            if self._provider_timing is not None:
+                self._provider_timing.request_dispatched()
             response = await self.request("turn/start", params)
         except AppServerFailure as exc:
             if self.guidance_mailbox is not None:
@@ -4728,6 +4955,11 @@ print(json.dumps(result,separators=(",",":")))
                 for guidance in initial_guidance:
                     self.guidance_mailbox.release(guidance)
             raise AppServerFailure({"code": "invalid_response"})
+        if CREDENTIAL_OPPORTUNITY_ADVISORY in prompt:
+            self._credential_advisory_metrics["credential_next_turn_accepted"] = 1
+        if CREDENTIAL_FOLLOWUP_ADVISORY in prompt:
+            self._solve_repeat_observer.take_credential_followup()
+            self._credential_advisory_metrics["credential_followup_next_turn_accepted"] = 1
         if self.guidance_mailbox is not None:
             for guidance in initial_guidance:
                 self.guidance_mailbox.delivered(guidance, "next_turn")
@@ -4742,11 +4974,90 @@ print(json.dumps(result,separators=(",",":")))
         last_provider_error: object = {"code": "provider_unavailable"}
         latest_rate_limit = self.rate_limit_context
         while True:
+            # A busy provider can keep the notification queue nonempty for an
+            # entire turn. Attempt the one-time steer between notifications,
+            # before dequeuing the next one, so no notification is discarded.
+            if (
+                self._credential_hint_ready.is_set()
+                and not self._credential_hint_steer_attempted
+                and not cancelled.is_set()
+                and not self._flag_interrupt_ready.is_set()
+                and not self.reader_stopped.is_set()
+                and not (
+                    self.guidance_mailbox is not None
+                    and self.guidance_mailbox.has_pending_same_turn(
+                        excluded=self._deferred_guidance_ids,
+                    )
+                )
+            ):
+                self._credential_hint_ready.clear()
+                self._credential_hint_steer_attempted = True
+                observer = self._solve_repeat_observer
+                if observer.has_credential_hint():
+                    self._credential_advisory_metrics["credential_steer_attempted"] = 1
+                    try:
+                        steered = await self.request(
+                            "turn/steer",
+                            {
+                                "threadId": thread_id,
+                                "expectedTurnId": self.turn_id,
+                                "input": [{"type": "text", "text": CREDENTIAL_OPPORTUNITY_ADVISORY}],
+                                "clientUserMessageId": secrets.token_hex(16),
+                            },
+                            timeout=10,
+                        )
+                    except (AppServerFailure, TimeoutError):
+                        self._credential_advisory_metrics["credential_steer_rejected"] = 1
+                    else:
+                        if steered.get("turnId") == self.turn_id:
+                            observer.acknowledge_credential_steer()
+                            self._credential_advisory_metrics["credential_steer_accepted"] = 1
+                        else:
+                            self._credential_advisory_metrics["credential_steer_rejected"] = 1
+            if (
+                self._credential_followup_ready.is_set()
+                and not self._credential_followup_steer_attempted
+                and not cancelled.is_set()
+                and not self._flag_interrupt_ready.is_set()
+                and not self.reader_stopped.is_set()
+                and not (
+                    self.guidance_mailbox is not None
+                    and self.guidance_mailbox.has_pending_same_turn(
+                        excluded=self._deferred_guidance_ids,
+                    )
+                )
+            ):
+                self._credential_followup_ready.clear()
+                self._credential_followup_steer_attempted = True
+                observer = self._solve_repeat_observer
+                if observer.has_credential_followup():
+                    self._credential_advisory_metrics["credential_followup_steer_attempted"] = 1
+                    try:
+                        steered = await self.request(
+                            "turn/steer",
+                            {
+                                "threadId": thread_id,
+                                "expectedTurnId": self.turn_id,
+                                "input": [{"type": "text", "text": CREDENTIAL_FOLLOWUP_ADVISORY}],
+                                "clientUserMessageId": secrets.token_hex(16),
+                            },
+                            timeout=10,
+                        )
+                    except (AppServerFailure, TimeoutError):
+                        self._credential_advisory_metrics["credential_followup_steer_rejected"] = 1
+                    else:
+                        if steered.get("turnId") == self.turn_id:
+                            observer.take_credential_followup()
+                            self._credential_advisory_metrics["credential_followup_steer_accepted"] = 1
+                        else:
+                            self._credential_advisory_metrics["credential_followup_steer_rejected"] = 1
             notification_task = asyncio.create_task(self.notifications.get())
             cancel_task = asyncio.create_task(cancelled.wait())
             reader_stopped_task = asyncio.create_task(self.reader_stopped.wait())
             flag_interrupt_task = asyncio.create_task(self._flag_interrupt_ready.wait())
             route_hint_task = asyncio.create_task(self._route_hint_ready.wait())
+            credential_hint_task = asyncio.create_task(self._credential_hint_ready.wait())
+            credential_followup_task = asyncio.create_task(self._credential_followup_ready.wait())
             guidance_task = (
                 asyncio.create_task(
                     self.guidance_mailbox.next(
@@ -4763,6 +5074,8 @@ print(json.dumps(result,separators=(",",":")))
                 reader_stopped_task,
                 flag_interrupt_task,
                 route_hint_task,
+                credential_hint_task,
+                credential_followup_task,
                 *((guidance_task,) if guidance_task is not None else ()),
             )
             done, pending = await asyncio.wait(
@@ -4837,6 +5150,16 @@ print(json.dumps(result,separators=(",",":")))
                     self.guidance_mailbox.delivered(guidance, "same_turn")
                 continue
             if (
+                (credential_hint_task in done or credential_followup_task in done)
+                and notification_task not in done
+                and reader_stopped_task not in done
+                and flag_interrupt_task not in done
+                and cancel_task not in done
+            ):
+                # The wakeup itself carries no provider notification. The
+                # next loop performs the steer before waiting again.
+                continue
+            if (
                 route_hint_task in done
                 and notification_task not in done
                 and reader_stopped_task not in done
@@ -4887,6 +5210,15 @@ print(json.dumps(result,separators=(",",":")))
             method, values = message.get("method"), message.get("params", {})
             if not isinstance(values, dict):
                 continue
+            timing = self._provider_timing
+            if (
+                timing is not None
+                and isinstance(method, str)
+                and (method.startswith(("item/", "turn/")) or method == "error")
+                and values.get("threadId", thread_id) == thread_id
+                and values.get("turnId", self.turn_id) == self.turn_id
+            ):
+                timing.provider_event()
             self._current_event_agent_id = "root"
             if method == "ctf/account-refresh-required":
                 self._record_refresh_account_match(values)
@@ -4942,6 +5274,9 @@ print(json.dumps(result,separators=(",",":")))
             elif method in ("item/started", "item/completed"):
                 source_thread_id = values.get("threadId", thread_id)
                 if source_thread_id != thread_id and source_thread_id not in self.thread_agents:
+                    self._buffer_unattributed_child_tool_item(
+                        method, source_thread_id, values.get("item"),
+                    )
                     continue
                 source_agent_id = (
                     "root" if source_thread_id == thread_id else self.thread_agents[source_thread_id]
@@ -4949,6 +5284,19 @@ print(json.dumps(result,separators=(",",":")))
                 self._current_event_agent_id = source_agent_id
                 item = values.get("item")
                 item_type = item.get("type") if isinstance(item, dict) else None
+                # A newly started root item means the provider has resumed
+                # producing this turn. Old completions, child activity and
+                # metadata updates do not prove recovery from the retry wait.
+                if (
+                    provider_retry_started is not None
+                    and method == "item/started"
+                    and values.get("threadId") == thread_id
+                    and values.get("turnId", self.turn_id) == self.turn_id
+                    and item_type in PROVIDER_RECOVERY_ITEM_TYPES
+                ):
+                    provider_retry_started = None
+                    if timing is not None:
+                        timing.retry_recovered()
                 exec_create_failure = (
                     method == "item/completed" and item_type == "commandExecution"
                     and _codex_exec_create_failed(item)
@@ -4979,6 +5327,25 @@ print(json.dumps(result,separators=(",",":")))
                     item.get("id") if isinstance(item, Mapping) else None,
                 )
                 if (
+                    source_thread_id in self._turn_delegated_child_threads
+                    and item_type in {"commandExecution", "webSearch"}
+                    and item_activity_id is not None
+                ):
+                    if (
+                        method == "item/started"
+                        and item_activity_id not in self._delegated_progress_seen_ids
+                        and (
+                            len(self._turn_delegated_tool_starts)
+                            + len(self._delegated_progress_seen_ids)
+                        ) < MAX_LIVE_ACTIVITY_EVENTS
+                    ):
+                        self._turn_delegated_tool_starts.add(item_activity_id)
+                    elif method == "item/completed" and item_activity_id in self._turn_delegated_tool_starts:
+                        self._turn_delegated_tool_starts.remove(item_activity_id)
+                        self._delegated_progress_seen_ids.add(item_activity_id)
+                        if not exec_create_failure:
+                            self._delegated_progress_count += 1
+                if (
                     method == "item/completed" and source_agent_id == "root"
                     and item_type in {"commandExecution", "webSearch"}
                     and not exec_create_failure
@@ -4993,6 +5360,43 @@ print(json.dumps(result,separators=(",",":")))
                     prior_children = set(self.thread_agents)
                     await self._track_codex_agent_item(item, source_thread_id, manifest)
                     receivers = item.get("receiverThreadIds") if isinstance(item, Mapping) else None
+                    collab_tool = item.get("tool") if isinstance(item, Mapping) else None
+                    current_root_dispatch = (
+                        source_thread_id == thread_id
+                        and values.get("turnId", self.turn_id) == self.turn_id
+                        and item_activity_id is not None
+                    )
+                    if (
+                        current_root_dispatch and method == "item/started"
+                        and len(self._turn_root_dispatch_starts) < MAX_LIVE_AGENT_EVENTS
+                    ):
+                        self._turn_root_dispatch_starts.add(item_activity_id)
+                        if collab_tool == "spawnAgent" and not receivers:
+                            self._turn_open_spawn_starts.add(item_activity_id)
+                    paired_completion = (
+                        current_root_dispatch and method == "item/completed"
+                        and item_activity_id in self._turn_root_dispatch_starts
+                    )
+                    if paired_completion:
+                        self._turn_root_dispatch_starts.remove(item_activity_id)
+                    if current_root_dispatch and (method == "item/started" or paired_completion):
+                        for child_thread in receivers[:MAX_LIVE_AGENT_NODES] if isinstance(receivers, list) else ():
+                            if (
+                                isinstance(child_thread, str)
+                                and child_thread in self.thread_agents
+                                and (collab_tool == "spawnAgent" or child_thread in prior_children)
+                            ):
+                                self._attribute_delegated_child_thread(
+                                    child_thread,
+                                    spawn_activity_id=(
+                                        item_activity_id if paired_completion
+                                        and collab_tool == "spawnAgent"
+                                        and item_activity_id in self._turn_open_spawn_starts
+                                        else None
+                                    ),
+                                )
+                    if paired_completion and item_activity_id in self._turn_open_spawn_starts:
+                        self._close_pending_delegated_spawn(item_activity_id)
                     reported_children: set[str] = set()
                     for child_thread in receivers if isinstance(receivers, list) else ():
                         if (
@@ -5019,6 +5423,16 @@ print(json.dumps(result,separators=(",",":")))
                     await self._track_codex_agent_item(item, source_thread_id, manifest)
                     child_thread = item.get("agentThreadId")
                     child_id = self.thread_agents.get(child_thread) if isinstance(child_thread, str) else None
+                    if (
+                        method == "item/started"
+                        and source_thread_id == thread_id
+                        and values.get("turnId", self.turn_id) == self.turn_id
+                        and item_activity_id is not None
+                        and item.get("kind") == "started"
+                        and isinstance(child_thread, str)
+                        and child_id is not None
+                    ):
+                        self._turn_delegated_child_threads.add(child_thread)
                     # Codex emits this instantaneous state as an item/started +
                     # item/completed pair with the same kind. Persist the node
                     # idempotently above, but show one activity row per state.
@@ -5136,7 +5550,10 @@ print(json.dumps(result,separators=(",",":")))
                     raise AppServerFailure({"code": "invalid_response"})
                 provider_retry_events += 1
                 self.provider_retry_events = provider_retry_events
-                provider_retry_started = provider_retry_started or loop.time()
+                if timing is not None:
+                    timing.retry_started()
+                if provider_retry_started is None:
+                    provider_retry_started = loop.time()
                 last_provider_error = failure_with_rate_limit(failure, latest_rate_limit)
                 await progress(provider_retry_progress(
                     failure,
@@ -5228,6 +5645,8 @@ print(json.dumps(result,separators=(",",":")))
         self._last_turn_soft_outcome = None
         self._discovery_command_execution_seen = False
         self._solve_tool_count = 0
+        self._delegated_progress_count = 0
+        self._delegated_progress_seen_ids = set()
         self._first_solve_tool_at = None
         self._consecutive_exec_create_failures = 0
         self._exec_create_failure_keys = set()
@@ -5319,7 +5738,10 @@ smallest observable path to a verified flag; do not split a still-unknown
 single chain across agents. Give each child a distinct question, an expected
 artifact or test, and a stop condition. Keep one owner for each file or remote
 action, collect results before opening another branch, and stop parallel
-branches that repeat the same evidence. Continue in this same workspace and
+branches that repeat the same evidence. On a resumed solve, include relevant
+verified dead ends from notes/NEXT.md in each child task, with the control
+conditions and reason to reopen them. A different actor, session, build, or
+action order may justify a new test. Continue in this same workspace and
 submit the verified flag through submit-flag yourself.
 """
         elif getattr(configuration, "provider", None) == "claude" and getattr(configuration, "ultracode", False):
@@ -5426,6 +5848,7 @@ is a fresh isolated job; do not repeat completed work.
             attempt += 1
             await progress("analyzing")
             prior_tool_count = self._solve_tool_count
+            prior_delegated_progress_count = self._delegated_progress_count
             prior_written_notes = _solver_notes(challenge)
             prior_private_notes = private_notes
             prompt = (recovery_prompt or (
@@ -5443,6 +5866,10 @@ is a fresh isolated job; do not repeat completed work.
                 )
             if current_attempt > 0 and repeat_observer is not None and repeat_observer.take_route_hint():
                 prompt += "\n\n" + WEB_ROUTE_MISS_ADVISORY
+            if current_attempt > 0 and repeat_observer is not None and repeat_observer.take_credential_hint():
+                prompt += "\n\n" + CREDENTIAL_OPPORTUNITY_ADVISORY
+            if current_attempt > 0 and repeat_observer is not None and repeat_observer.has_credential_followup():
+                prompt += "\n\n" + CREDENTIAL_FOLLOWUP_ADVISORY
             recovery_prompt = ""
             self._last_turn_max_requested = False
             try:
@@ -5489,6 +5916,8 @@ is a fresh isolated job; do not repeat completed work.
                 )
                 await progress("provider_retrying")
                 continue
+            if cancelled.is_set():
+                raise asyncio.CancelledError
             returned = ""
             interrupted_candidate = ""
             if self.structured_discovery:
@@ -5529,6 +5958,8 @@ is a fresh isolated job; do not repeat completed work.
             candidate = interrupted_candidate or _validated_flag_candidate(
                 challenge / ".flag-candidate"
             )
+            if candidate in rejected_flags:
+                candidate = None
             if candidate is None:
                 request_path = challenge / ".remote-request"
                 if (
@@ -5615,25 +6046,26 @@ is a fresh isolated job; do not repeat completed work.
                         retryable=False,
                         stage="solve",
                     )
-                if (
+                max_request_eligible = (
                     not reasoning_escalated
                     and getattr(manifest, "max_reasoning_available", False)
                     and effective_manifest.configuration.provider == "codex"
                     and effective_manifest.configuration.reasoning_effort not in {"max", "ultra"}
                     and objective_evidence
                     and _next_note_documented(challenge)
-                    and (
-                        _max_reasoning_requested(challenge)
-                        or getattr(self, "_last_turn_max_requested", False)
+                )
+                request_in_note = False
+                if max_request_eligible:
+                    request_in_note = _max_reasoning_requested(challenge)
+                    max_request_eligible = request_in_note or getattr(
+                        self, "_last_turn_max_requested", False
                     )
-                ):
+                if max_request_eligible:
                     if cancelled.is_set():
                         raise asyncio.CancelledError
-                    if (
-                        _max_reasoning_requested(challenge)
-                        and not _consume_max_reasoning_request(challenge)
-                    ):
-                        continue
+                    if request_in_note:
+                        max_request_eligible = _consume_max_reasoning_request(challenge)
+                if max_request_eligible:
                     written_notes = _solver_notes(challenge)
                     cycle_notes = (
                         f"{private_notes}\n\n# Agent work notes\n\n{written_notes}"
@@ -5669,7 +6101,10 @@ is a fresh isolated job; do not repeat completed work.
                     MAX_SOLVE_NUDGES > 0
                     and current_attempt == last_allowed_attempt
                     and progress_nudges < MAX_PROGRESS_NUDGES
-                    and self._solve_tool_count > prior_tool_count
+                    and (
+                        self._solve_tool_count > prior_tool_count
+                        or self._delegated_progress_count > prior_delegated_progress_count
+                    )
                     and (
                         written_notes != prior_written_notes
                         or private_notes != prior_private_notes
@@ -5682,8 +6117,17 @@ is a fresh isolated job; do not repeat completed work.
                     MAX_SOLVE_NUDGES > 0
                     and current_attempt == last_allowed_attempt
                     and self._last_turn_soft_outcome == "progress_only"
-                    and not self._discovery_command_execution_seen
+                    and (
+                        not self._discovery_command_execution_seen
+                        or (
+                            self._solve_tool_count == prior_tool_count
+                            and self._delegated_progress_count == prior_delegated_progress_count
+                        )
+                    )
                 ):
+                    # Earlier tool work cannot make a tool-free last turn into
+                    # a completed answer. A tool in this turn is real solver
+                    # work even when notes did not earn an extension.
                     raise WorkerRefusal(
                         "premature_progress_response",
                         "공급자가 마지막 문제 풀이 응답에서 진행 예정만 알리고 작업을 끝냈습니다.",
@@ -5691,8 +6135,6 @@ is a fresh isolated job; do not repeat completed work.
                         retryable=True,
                         stage="solve",
                     )
-                continue
-            if candidate in rejected_flags:
                 continue
             if returned and returned != candidate:
                 raise WorkerRefusal("flag_handoff_mismatch", "submit-flag와 풀이 결과의 Flag가 일치하지 않습니다.", stage="solve")
@@ -6022,6 +6464,9 @@ class ClaudePrintDriver(CodexAppServer):
         self._first_solve_tool_at: float | None = None
         self._solve_repeat_observer = SolveRepeatObserver()
         self.guidance_mailbox: GuidanceMailbox | None = None
+        self.timing_reporter: Callable[..., None] | None = None
+        self._provider_timing: ProviderTurnTiming | None = None
+        self._provider_timing_turns = 0
         self.activity_reporter: Callable[..., Awaitable[None]] | None = None
         self.evidence_reporter: Callable[..., Awaitable[None]] | None = None
         self.activity_events = 0
@@ -6524,6 +6969,13 @@ class ClaudePrintDriver(CodexAppServer):
             subagent_event = isinstance(event.get("parent_tool_use_id"), str)
             if event_session is not None and event_session != session and not subagent_event:
                 raise WorkerRefusal("provider_session_mismatch", "Claude 작업 세션이 실행 중 변경되었습니다.")
+            timing = getattr(self, "_provider_timing", None)
+            if timing is not None and not subagent_event:
+                timing.provider_event()
+                if event_type == "system" and event.get("subtype") == "api_retry":
+                    timing.retry_started()
+                elif event_type == "assistant" and timing.retry_active:
+                    timing.retry_recovered()
             if self._policy_refusal(event):
                 policy: dict[str, Any] = {
                     "code": "policy_security",
@@ -6836,6 +7288,23 @@ class ClaudePrintDriver(CodexAppServer):
         return result
 
     async def _turn(self, manifest: JobManifest, prompt: str, schema: dict[str, Any], cancelled: asyncio.Event, progress) -> dict[str, Any]:
+        self._begin_provider_timing()
+        outcome = "completed"
+        try:
+            return await self._turn_impl_claude(manifest, prompt, schema, cancelled, progress)
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except (AppServerFailure, WorkerRefusal):
+            outcome = "provider_failed"
+            raise
+        except BaseException:
+            outcome = "worker_failed"
+            raise
+        finally:
+            self._finish_provider_timing(outcome)
+
+    async def _turn_impl_claude(self, manifest: JobManifest, prompt: str, schema: dict[str, Any], cancelled: asyncio.Event, progress) -> dict[str, Any]:
         try:
             return await self._turn_once(manifest, prompt, schema, cancelled, progress)
         except AppServerFailure as exc:
@@ -6870,6 +7339,8 @@ class ClaudePrintDriver(CodexAppServer):
             return await self._turn_once(manifest, prompt, schema, cancelled, progress)
 
     async def _turn_once(self, manifest: JobManifest, prompt: str, schema: dict[str, Any], cancelled: asyncio.Event, progress) -> dict[str, Any]:
+        if self._provider_timing is not None:
+            self._provider_timing.request_preparing()
         if not (
             self.api_key is not None if self.auth_kind == "api_key"
             else self.credential_path is not None and self.credential_path.is_file()
@@ -6901,6 +7372,8 @@ class ClaudePrintDriver(CodexAppServer):
         try:
             if process.stdin is None:
                 raise AppServerFailure({"code": "provider_unavailable"})
+            if self._provider_timing is not None:
+                self._provider_timing.request_dispatched()
             process.stdin.write(encoded)
             drain_task = asyncio.create_task(process.stdin.drain())
             done, _ = await asyncio.wait((drain_task, cancel_task), return_when=asyncio.FIRST_COMPLETED)
@@ -7416,6 +7889,18 @@ class GuidanceMailbox:
             for path in self._paths()
         )
 
+    def has_pending_same_turn(self, *, excluded: set[str] | None = None) -> bool:
+        """Give a deliverable operator instruction priority over auto advice."""
+
+        skipped = excluded or set()
+        return any(
+            self._record(path).requested_delivery == "same_turn"
+            for path in self._paths()
+            if path.stem not in self.finished
+            and path.stem not in self.inflight
+            and path.stem not in skipped
+        )
+
     async def next(
         self,
         cancelled: asyncio.Event,
@@ -7624,6 +8109,14 @@ def _post_login_canary_profile(driver: CodexDriverProtocol) -> str:
         and os.environ.get("CTF_SOLVER_POST_LOGIN_ISOLATION_ONLY", "true") == "true"
         else "full"
     )
+
+
+def _snapshot_session_id(driver: object) -> str | None:
+    if isinstance(driver, ClaudePrintDriver):
+        return driver.session_id
+    if isinstance(driver, CodexAppServer):
+        return driver.thread_id or driver.resume_thread_id
+    return None
 
 
 class SolverWorker:
@@ -8326,6 +8819,7 @@ class SolverWorker:
                         remote=manifest.remote,
                         remote_mode=manifest.remote_mode,
                         remote_access=manifest.network_enabled,
+                        web_entry=manifest.web_entry,
                         readonly_source_view=(
                             self.input_root / "active" / "challenge"
                             if self.input_root is not None
@@ -8379,6 +8873,7 @@ class SolverWorker:
                                 remote=manifest.remote,
                                 remote_mode=manifest.remote_mode,
                                 remote_access=manifest.network_enabled,
+                                web_entry=manifest.web_entry,
                                 readonly_source_view=(
                                     self.input_root / "active" / "challenge"
                                     if self.input_root is not None else None
@@ -8522,6 +9017,9 @@ class SolverWorker:
 
             driver.activity_reporter = activity
             driver.evidence_reporter = evidence
+            driver.timing_reporter = lambda **details: writer.emit(
+                "provider_timing", provider=manifest.configuration.provider, **details,
+            )
             driver.agent_reporter = agent
             driver.context_reporter = context
 
@@ -8622,14 +9120,19 @@ class SolverWorker:
                         return False
                     if published_flag is not None:
                         return False
-                    if candidate in unverified_source_candidates or (
-                        manifest.remote_mode == "endpoint"
-                        and literal_in_supplied_inputs(
-                            scratch, candidate, manifest.challenge_text
-                        )
-                    ):
-                        unverified_source_candidates.add(candidate)
+                    if candidate in unverified_source_candidates:
                         return False
+                    if manifest.remote_mode == "endpoint":
+                        source_scan = scan_supplied_inputs(
+                            scratch, candidate, manifest.challenge_text,
+                            attachments_root=(
+                                self.input_root / "active" / "challenge" / "attachments"
+                                if self.input_root is not None else None
+                            ),
+                        )
+                        if source_scan.found:
+                            unverified_source_candidates.add(candidate)
+                            return False
                     written_notes = _solver_notes(scratch)
                     if written_notes and not notes:
                         notes = bounded_checkpoint_notes(written_notes)
@@ -9010,13 +9513,7 @@ class SolverWorker:
                             and job_root is not None
                             and driver is not None
                         ):
-                            session_id = (
-                                driver.session_id
-                                if isinstance(driver, ClaudePrintDriver)
-                                else driver.thread_id
-                                if isinstance(driver, CodexAppServer)
-                                else None
-                            )
+                            session_id = _snapshot_session_id(driver)
                             await asyncio.to_thread(
                                 capture_snapshot,
                                 active,
